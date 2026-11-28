@@ -34,7 +34,7 @@ INSTALLED_APPS = [
     # SkipTray Modules (uncomment / add as each module is created)
     "tenants",
     "accounts",
-    # "canteens",
+    "canteens",
     # "menu",
     # "orders",
     # "payments",
