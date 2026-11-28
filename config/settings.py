@@ -23,8 +23,8 @@ INSTALLED_APPS = [
     "rest_framework_simplejwt",
     "corsheaders",
     # SkipTray Modules (uncomment / add as each module is created)
-    # "tenants",
-    # "accounts",
+    "tenants",
+    "accounts",
     # "canteens",
     # "menu",
     # "orders",
@@ -41,7 +41,7 @@ MIDDLEWARE = [
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
     # Add after Module 01 (`tenants`) is created:
-    # "tenants.middleware.TenantMiddleware",
+    "tenants.middleware.TenantMiddleware",
 ]
 
 ROOT_URLCONF = "config.urls"
@@ -60,8 +60,11 @@ REST_FRAMEWORK = {
 }
 
 SIMPLE_JWT = {
-    "ACCESS_TOKEN_LIFETIME": timedelta(minutes=60),
+    "ACCESS_TOKEN_LIFETIME": timedelta(minutes=30),
     "REFRESH_TOKEN_LIFETIME": timedelta(days=7),
+    "ROTATE_REFRESH_TOKENS": True,
+    "BLACKLIST_AFTER_ROTATION": False,
+    "AUTH_HEADER_TYPES": ("Bearer",),
     "USER_ID_FIELD": "id",
     "USER_ID_CLAIM": "user_id",
 }
