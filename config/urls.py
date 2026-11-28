@@ -7,6 +7,6 @@ urlpatterns = [
     # path("api/accounts/", include("accounts.urls")),
     # path("api/canteens/", include("canteens.urls")),
     # path("api/menu/", include("menu.urls")),
-    # path("api/orders/", include("orders.urls")),
+    path("api/orders/", include("orders.urls")),
     # path("api/payments/", include("payments.urls")),
 ]

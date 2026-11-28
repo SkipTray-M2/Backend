@@ -36,12 +36,11 @@ INSTALLED_APPS = [
     "corsheaders",
 
     # SkipTray applications
-    # Uncomment these when the respective apps are created
-    # "tenants",
-    # "accounts",
-    # "canteens",
-    # "menu",
-    # "orders",
+    "tenants",
+    "accounts",
+    "canteens",
+    "menu",
+    "orders",
     # "payments",
 ]
 
@@ -191,7 +190,7 @@ SIMPLE_JWT = {
 # Uncomment ONLY after creating accounts.User and before
 # your first database migrations.
 
-# AUTH_USER_MODEL = "accounts.User"
+AUTH_USER_MODEL = "accounts.User"
 
 
 # --------------------------------------------------
