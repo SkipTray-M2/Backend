@@ -96,4 +96,7 @@ SIMPLE_JWT = {
     "USER_ID_CLAIM": "user_id",
 }
 
+STATIC_URL = "static/"
+DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+
 PAYMENT_WEBHOOK_SECRET = os.getenv("PAYMENT_WEBHOOK_SECRET", "skiptray-sandbox-secret")
