@@ -1,3 +1,4 @@
+from datetime import time
 from decimal import Decimal
 import uuid
 
@@ -21,8 +22,18 @@ class PaymentsModuleAPITests(APITestCase):
         self.tenant = Tenant.objects.create(name="SkipTray University", slug="skiptray-uni")
         self.other_tenant = Tenant.objects.create(name="Other University", slug="other-uni")
 
-        self.canteen = Canteen.objects.create(tenant=self.tenant, name="Main Canteen")
-        self.other_canteen = Canteen.objects.create(tenant=self.tenant, name="North Canteen")
+        self.canteen = Canteen.objects.create(
+            tenant=self.tenant,
+            name="Main Canteen",
+            opening_time=time(8, 0),
+            closing_time=time(22, 0),
+        )
+        self.other_canteen = Canteen.objects.create(
+            tenant=self.tenant,
+            name="North Canteen",
+            opening_time=time(8, 0),
+            closing_time=time(22, 0),
+        )
 
         self.student = User.objects.create_user(
             email="student@uni.edu",
@@ -75,6 +86,7 @@ class PaymentsModuleAPITests(APITestCase):
             canteen=self.canteen,
             user=self.student,
             status=OrderStatus.PENDING_PAYMENT,
+            subtotal_amount=Decimal("120.00"),
             total_amount=Decimal("120.00"),
             is_paid=False,
             pickup_token="PK-101",
@@ -249,6 +261,7 @@ class PaymentsModuleAPITests(APITestCase):
             canteen=self.canteen,
             user=self.student,
             status=OrderStatus.PLACED,
+            subtotal_amount=Decimal("80.00"),
             total_amount=Decimal("80.00"),
             is_paid=True,
             pickup_token="PK-201",

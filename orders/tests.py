@@ -18,6 +18,7 @@ class OrdersModuleAPITests(APITestCase):
     def setUp(self):
         Tenant = apps.get_model("tenants", "Tenant")
         Canteen = apps.get_model("canteens", "Canteen")
+        MenuCategory = apps.get_model("menu", "MenuCategory")
         MenuItem = apps.get_model("menu", "MenuItem")
         ItemOptionChoice = apps.get_model("menu", "ItemOptionChoice")
         OptionGroup = ItemOptionChoice._meta.get_field("group").related_model
@@ -53,8 +54,12 @@ class OrdersModuleAPITests(APITestCase):
             canteen_id=self.canteen_b.id,
         )
 
+        self.cat_a = MenuCategory.objects.create(canteen=self.canteen_a, name="Breakfast")
+        self.cat_b = MenuCategory.objects.create(canteen=self.canteen_b, name="Beverages")
+
         self.item_a1 = MenuItem.objects.create(
             canteen=self.canteen_a,
+            category=self.cat_a,
             name="Masala Dosa",
             price=Decimal("60.00"),
             prep_time_minutes=10,
@@ -64,6 +69,7 @@ class OrdersModuleAPITests(APITestCase):
         )
         self.item_b1 = MenuItem.objects.create(
             canteen=self.canteen_b,
+            category=self.cat_b,
             name="Cold Coffee",
             price=Decimal("45.00"),
             prep_time_minutes=5,
@@ -332,11 +338,14 @@ class OrdersModuleAPITests(APITestCase):
 
     def test_my_orders_canteen_queue_and_checkout_pickup_guards(self):
         Canteen = apps.get_model("canteens", "Canteen")
+        MenuCategory = apps.get_model("menu", "MenuCategory")
         MenuItem = apps.get_model("menu", "MenuItem")
 
         other_canteen = self._create_canteen(Canteen, self.other_tenant, "Other Campus Cafe")
+        other_cat = MenuCategory.objects.create(canteen=other_canteen, name="Snacks")
         other_item = MenuItem.objects.create(
             canteen=other_canteen,
+            category=other_cat,
             name="Cross Tenant Samosa",
             price=Decimal("20.00"),
             prep_time_minutes=5,

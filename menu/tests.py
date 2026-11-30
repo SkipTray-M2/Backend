@@ -1,3 +1,4 @@
+from datetime import time
 from decimal import Decimal
 
 from django.contrib.auth import get_user_model
@@ -26,16 +27,22 @@ class MenuModuleAPITests(APITestCase):
             tenant=self.tenant_a,
             name="Central Canteen",
             location_block="Block A",
+            opening_time=time(8, 0),
+            closing_time=time(22, 0),
         )
         self.canteen_a2 = Canteen.objects.create(
             tenant=self.tenant_a,
             name="Night Canteen",
             location_block="Hostel 2",
+            opening_time=time(8, 0),
+            closing_time=time(22, 0),
         )
         self.canteen_b1 = Canteen.objects.create(
             tenant=self.tenant_b,
             name="Beta Main Canteen",
             location_block="Science Block",
+            opening_time=time(8, 0),
+            closing_time=time(22, 0),
         )
 
         self.uni_admin_a = User.objects.create_user(
