@@ -35,8 +35,8 @@ INSTALLED_APPS = [
     "tenants",
     "accounts",
     "canteens",
-    # "menu",
-    # "orders",
+    "menu",
+    "orders",
     # "payments",
 ]
 
