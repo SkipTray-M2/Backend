@@ -9,6 +9,8 @@ from accounts.views import (
     TenantLoginView,
 )
 
+app_name = "accounts"
+
 urlpatterns = [
     path("register/", CampusRegisterView.as_view(), name="register"),
     path("login/", TenantLoginView.as_view(), name="login"),
