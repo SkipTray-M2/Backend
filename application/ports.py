@@ -48,7 +48,13 @@ class TenantRepository(Protocol):
 
 
 class AccountRepository(Protocol):
-    def list_uni_admins(self, *, tenant_id: UUID | None) -> list[dict[str, Any]]: ...
+    def list_uni_admins(
+        self,
+        *,
+        tenant_id: UUID | None,
+        page: int,
+        page_size: int,
+    ) -> dict[str, Any]: ...
 
     def create_uni_admin_profile(
         self,

@@ -81,7 +81,7 @@ class CanteenListCreateView(APIView):
         return [IsAuthenticated()]
 
     def get(self, request):
-        canteens = list_active_tenant_canteens(request=request)
+        canteens = list_active_tenant_canteens(request=request)[:100]
         return Response(
             CanteenSerializer(canteens, many=True).data,
             status=status.HTTP_200_OK,

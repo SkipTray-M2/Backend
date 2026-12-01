@@ -36,9 +36,20 @@ class ListUniAdminsUseCase:
     def __init__(self, account_repo: AccountRepository) -> None:
         self._account_repo = account_repo
 
-    def execute(self, *, actor_role: str, tenant_id: UUID | None = None) -> list[dict[str, Any]]:
+    def execute(
+        self,
+        *,
+        actor_role: str,
+        tenant_id: UUID | None = None,
+        page: int = 1,
+        page_size: int = 25,
+    ) -> dict[str, Any]:
         verify_super_admin_access(actor_role)
-        return self._account_repo.list_uni_admins(tenant_id=tenant_id)
+        return self._account_repo.list_uni_admins(
+            tenant_id=tenant_id,
+            page=max(1, page),
+            page_size=max(1, min(page_size, 100)),
+        )
 
 
 class ProvisionTenantAdminUseCase:

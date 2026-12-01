@@ -88,7 +88,7 @@ class MyOrdersView(APIView):
         if request_tenant is not None:
             queryset = queryset.filter(tenant=request_tenant)
         return Response(
-            OrderSerializer(queryset, many=True).data,
+            OrderSerializer(queryset[:100], many=True).data,
             status=status.HTTP_200_OK,
         )
 
@@ -123,7 +123,7 @@ class CanteenOrderQueueView(APIView):
             queryset = queryset.filter(status__in=ACTIVE_QUEUE_STATUSES)
 
         return Response(
-            OrderSerializer(queryset, many=True).data,
+            OrderSerializer(queryset[:100], many=True).data,
             status=status.HTTP_200_OK,
         )
 

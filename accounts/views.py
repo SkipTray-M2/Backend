@@ -1,8 +1,14 @@
 from uuid import UUID
 from rest_framework import status
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from rest_framework_simplejwt.exceptions import TokenError
+from rest_framework_simplejwt.tokens import RefreshToken
+from rest_framework_simplejwt.views import TokenRefreshView
+
+from accounts.models import User
 
 from accounts.permissions import IsSuperAdmin, IsUniAdmin
 from accounts.serializers import (
@@ -110,3 +116,19 @@ class SuspendUserView(APIView):
             UserProfileSerializer(target_user).data,
             status=status.HTTP_200_OK,
         )
+
+
+class TenantTokenRefreshView(TokenRefreshView):
+    """Reject refresh attempts for inactive or currently suspended users."""
+
+    def post(self, request, *args, **kwargs):
+        raw_refresh = request.data.get("refresh") if isinstance(request.data, dict) else None
+        if raw_refresh:
+            try:
+                token = RefreshToken(raw_refresh)
+                user = User.objects.filter(id=token.get("user_id")).first()
+                if user is not None and (not user.is_active or user.is_suspended):
+                    raise PermissionDenied("Your account is currently suspended.")
+            except TokenError:
+                pass
+        return super().post(request, *args, **kwargs)

@@ -82,6 +82,7 @@ MIDDLEWARE = [
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
+    "config.security.SecurityHeadersMiddleware",
     "tenants.middleware.TenantMiddleware",
 ]
 
@@ -155,7 +156,10 @@ REST_FRAMEWORK = {
         "pickup_verify": "10/minute",
     },
     "NUM_PROXIES": int(os.getenv("NUM_PROXIES", "0")),
+    "EXCEPTION_HANDLER": "config.security.global_exception_handler",
 }
+
+SECURE_REFERRER_POLICY = "strict-origin-when-cross-origin"
 
 SIMPLE_JWT = {
     "ACCESS_TOKEN_LIFETIME": timedelta(minutes=30),

@@ -229,6 +229,8 @@ class SuperAdminControlPlaneV1Tests(APITestCase):
         resp = self.client.get("/api/v1/accounts/me")
         self.assertEqual(resp.status_code, status.HTTP_200_OK)
         self.assertEqual(resp.data["role"], "SUPER_ADMIN")
+        self.assertIn("Content-Security-Policy", resp)
+        self.assertIn("Permissions-Policy", resp)
 
     def test_create_tenant_validation_conflict_and_audit(self):
         self._auth(self.super_token)
@@ -420,6 +422,7 @@ class SuperAdminControlPlaneV1Tests(APITestCase):
 
         listed = self.client.get(f"/api/v1/accounts/uni-admins?tenant_id={self.tenant.id}")
         self.assertEqual(listed.status_code, status.HTTP_200_OK)
+        self.assertEqual(listed.data["count"], 2)
         self.assertEqual(len(listed.data["results"]), 2)
 
     def test_metrics_tenants_and_audit_endpoints(self):

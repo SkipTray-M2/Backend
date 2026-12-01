@@ -193,8 +193,13 @@ class UniAdminListView(BaseSuperAdminAPIView):
     def get(self, request):
         uc = build_use_cases()["list_uni_admins"]
         tenant_id = _parse_optional_uuid(request.GET.get("tenant_id"), "tenant_id")
-        admins = uc.execute(actor_role=request.user.role, tenant_id=tenant_id)
-        return Response({"results": admins}, status=status.HTTP_200_OK)
+        data = uc.execute(
+            actor_role=request.user.role,
+            tenant_id=tenant_id,
+            page=_parse_int(request.GET.get("page"), 1, "page"),
+            page_size=_parse_int(request.GET.get("page_size"), 25, "page_size"),
+        )
+        return Response(data, status=status.HTTP_200_OK)
 
 
 class ProvisionUniAdminView(BaseSuperAdminAPIView):

@@ -279,11 +279,17 @@ class DjangoTenantRepository:
 
 
 class DjangoAccountRepository:
-    def list_uni_admins(self, *, tenant_id: UUID | None) -> list[dict[str, Any]]:
-        qs = PublicProfile.objects.filter(role=UNI_ADMIN_ROLE)
+    def list_uni_admins(
+        self,
+        *,
+        tenant_id: UUID | None,
+        page: int,
+        page_size: int,
+    ) -> dict[str, Any]:
+        qs = PublicProfile.objects.filter(role=UNI_ADMIN_ROLE).order_by("name")
         if tenant_id is not None:
             qs = qs.filter(tenant_id=tenant_id)
-        profiles = list(qs.order_by("name"))
+        total, profiles = _paginate_queryset(qs, page, page_size)
 
         tenant_ids = {p.tenant_id for p in profiles if p.tenant_id is not None}
         tenants_map = {
@@ -301,18 +307,23 @@ class DjangoAccountRepository:
                 )
                 auth_emails = {row[0]: row[1] for row in cursor.fetchall()}
 
-        return [
-            {
-                "id": p.id,
-                "name": p.name,
-                "email": auth_emails.get(str(p.id)),
-                "role": p.role,
-                "tenant_id": p.tenant_id,
-                "tenant": tenants_map.get(p.tenant_id),
-                "must_change_password": p.must_change_password,
-            }
-            for p in profiles
-        ]
+        return {
+            "count": total,
+            "page": page,
+            "page_size": page_size,
+            "results": [
+                {
+                    "id": p.id,
+                    "name": p.name,
+                    "email": auth_emails.get(str(p.id)),
+                    "role": p.role,
+                    "tenant_id": p.tenant_id,
+                    "tenant": tenants_map.get(p.tenant_id),
+                    "must_change_password": p.must_change_password,
+                }
+                for p in profiles
+            ],
+        }
 
     def create_uni_admin_profile(
         self,

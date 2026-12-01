@@ -155,6 +155,14 @@ class MultiTenantAuthAndRBACTests(APITestCase):
         )
         self.assertEqual(blocked_login.status_code, status.HTTP_403_FORBIDDEN)
 
+        # Suspended user cannot refresh an existing refresh token
+        refresh_resp = self.client.post(
+            reverse("accounts:token_refresh"),
+            {"refresh": login_resp.data["tokens"]["refresh"]},
+            format="json",
+        )
+        self.assertEqual(refresh_resp.status_code, status.HTTP_403_FORBIDDEN)
+
         # Unsuspend and verify login works again
         self.client.force_authenticate(user=self.super_admin)
         unsuspend_resp = self.client.patch(
