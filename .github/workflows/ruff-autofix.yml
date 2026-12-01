@@ -1,0 +1,50 @@
+name: Ruff Auto-Fix
+
+on:
+  workflow_dispatch:
+    inputs:
+      unsafe_fixes:
+        description: "Include unsafe fixes (--unsafe-fixes)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  ruff-autofix:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install Ruff
+        run: pip install ruff
+
+      - name: Run Ruff auto-fix
+        run: |
+          if [ "${{ inputs.unsafe_fixes }}" = "true" ]; then
+            ruff check --fix --unsafe-fixes --extend-exclude "*/migrations/*" . || true
+          else
+            ruff check --fix --extend-exclude "*/migrations/*" . || true
+          fi
+          ruff format --extend-exclude "*/migrations/*" .
+
+      - name: Commit and push fixes
+        run: |
+          if git diff --quiet; then
+            echo "No lint or formatting changes to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "style: apply ruff auto-fixes"
+          git push
