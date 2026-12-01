@@ -1,0 +1,454 @@
+"""Tests for PRD 5B Super Admin Platform Control Plane (/api/v1/)."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone as dt_timezone
+from unittest.mock import patch
+import uuid
+
+from django.db import connection
+from django.test import override_settings
+import jwt
+from rest_framework import status
+from rest_framework.test import APITestCase
+
+from domain.common.exceptions import EmailExistsException
+from infrastructure.persistence.models import (
+    PublicAdminProvisioningAuditLog,
+    PublicCanteen,
+    PublicOrder,
+    PublicOrderSecurityAuditLog,
+    PublicProfile,
+    PublicTenant,
+    PublicTenantSettings,
+)
+
+TEST_JWT_SECRET = "test-only-hs256-secret-32-bytes-minimum!"
+
+_DDL_STATEMENTS = [
+    """
+    CREATE TABLE IF NOT EXISTS tenants (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        slug TEXT NOT NULL UNIQUE,
+        is_active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS tenant_settings (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL UNIQUE,
+        display_name TEXT NOT NULL,
+        logo_url TEXT NOT NULL DEFAULT '',
+        primary_color TEXT NOT NULL DEFAULT '#1B365D',
+        timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata'
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS profiles (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        id_number TEXT NULL,
+        role TEXT NOT NULL DEFAULT 'STUDENT',
+        strike_count INTEGER NOT NULL DEFAULT 0,
+        suspended_until TEXT NULL,
+        tenant_id TEXT NULL,
+        canteen_id TEXT NULL,
+        avatar_url TEXT NULL,
+        must_change_password INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS canteens (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        is_active INTEGER NOT NULL DEFAULT 1
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS orders (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        canteen_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS admin_provisioning_audit_log (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        actor_id TEXT NOT NULL,
+        target_user_id TEXT NULL,
+        canteen_id TEXT NULL,
+        action TEXT NOT NULL,
+        target_role TEXT NULL,
+        ip_address TEXT NULL,
+        metadata TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS order_security_audit_log (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        canteen_id TEXT NOT NULL,
+        order_id TEXT NOT NULL,
+        actor_id TEXT NOT NULL,
+        action_type TEXT NOT NULL,
+        attempt_count INTEGER NOT NULL DEFAULT 0,
+        ip_address TEXT NULL,
+        metadata TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL
+    )
+    """,
+]
+
+
+class FakeSupabaseGateway:
+    def __init__(self, *, existing_emails: set[str] | None = None) -> None:
+        self.existing_emails = existing_emails or set()
+        self.created_users: list[dict] = []
+        self.deleted_user_ids: list[uuid.UUID] = []
+        self.revoked_user_ids: list[uuid.UUID] = []
+
+    def create_user(self, *, email: str, password: str, name: str) -> uuid.UUID:
+        if email in self.existing_emails:
+            raise EmailExistsException(email)
+        self.existing_emails.add(email)
+        uid = uuid.uuid4()
+        self.created_users.append({"id": uid, "email": email, "name": name})
+        return uid
+
+    def delete_user(self, user_id: uuid.UUID) -> None:
+        self.deleted_user_ids.append(user_id)
+
+    def revoke_sessions_for_users(self, user_ids: list[uuid.UUID]) -> None:
+        self.revoked_user_ids.extend(user_ids)
+
+
+def _make_supabase_jwt(user_id: uuid.UUID, email: str = "root@skiptray.com") -> str:
+    now = datetime.now(tz=dt_timezone.utc)
+    payload = {
+        "sub": str(user_id),
+        "email": email,
+        "aud": "authenticated",
+        "iat": int(now.timestamp()),
+        "exp": int((now + timedelta(minutes=30)).timestamp()),
+    }
+    return jwt.encode(payload, TEST_JWT_SECRET, algorithm="HS256")
+
+
+@override_settings(SUPABASE_JWT_SECRET=TEST_JWT_SECRET, SUPABASE_URL="")
+class SuperAdminControlPlaneV1Tests(APITestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        with connection.cursor() as cursor:
+            for ddl in _DDL_STATEMENTS:
+                cursor.execute(ddl)
+
+    @classmethod
+    def tearDownClass(cls):
+        with connection.cursor() as cursor:
+            for table in (
+                "order_security_audit_log",
+                "admin_provisioning_audit_log",
+                "orders",
+                "canteens",
+                "profiles",
+                "tenant_settings",
+                "tenants",
+            ):
+                cursor.execute(f"DROP TABLE IF EXISTS {table}")
+        super().tearDownClass()
+
+    def setUp(self):
+        self.super_admin_id = uuid.uuid4()
+        PublicProfile.objects.create(
+            id=self.super_admin_id,
+            name="Platform Root",
+            role="SUPER_ADMIN",
+        )
+        self.super_token = _make_supabase_jwt(self.super_admin_id, "super@skiptray.com")
+
+        self.uni_admin_id = uuid.uuid4()
+        self.tenant = PublicTenant.objects.create(
+            id=uuid.uuid4(),
+            name="Anna University",
+            slug="anna-univ",
+            is_active=True,
+        )
+        PublicTenantSettings.objects.create(
+            id=uuid.uuid4(),
+            tenant=self.tenant,
+            display_name="Anna Univ Dining",
+            logo_url="https://cdn.skiptray.com/anna.png",
+            primary_color="#4F46E5",
+            timezone="Asia/Kolkata",
+        )
+        PublicProfile.objects.create(
+            id=self.uni_admin_id,
+            name="Uni Admin",
+            role="UNI_ADMIN",
+            tenant_id=self.tenant.id,
+            must_change_password=True,
+        )
+        self.uni_token = _make_supabase_jwt(self.uni_admin_id, "admin@annauniv.edu")
+
+    def tearDown(self):
+        PublicOrderSecurityAuditLog.objects.all().delete()
+        PublicAdminProvisioningAuditLog.objects.all().delete()
+        PublicOrder.objects.all().delete()
+        PublicCanteen.objects.all().delete()
+        PublicProfile.objects.all().delete()
+        PublicTenantSettings.objects.all().delete()
+        PublicTenant.objects.all().delete()
+
+    def _auth(self, token: str) -> None:
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+
+    def test_auth_and_super_admin_rbac_gate(self):
+        # Unauthenticated -> 401
+        resp = self.client.get("/api/v1/accounts/me")
+        self.assertEqual(resp.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(resp.data["code"], "UNAUTHORIZED")
+
+        # UNI_ADMIN -> 403
+        self._auth(self.uni_token)
+        resp = self.client.get("/api/v1/accounts/me")
+        self.assertEqual(resp.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(resp.data["code"], "FORBIDDEN")
+
+        # SUPER_ADMIN -> 200
+        self._auth(self.super_token)
+        resp = self.client.get("/api/v1/accounts/me")
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp.data["role"], "SUPER_ADMIN")
+
+    def test_create_tenant_validation_conflict_and_audit(self):
+        self._auth(self.super_token)
+
+        # Invalid slug regex
+        bad = self.client.post(
+            "/api/v1/tenants/",
+            {
+                "name": "Bad Slug Univ",
+                "slug": "AB",
+                "display_name": "Bad",
+                "primary_color": "#4F46E5",
+                "timezone": "Asia/Kolkata",
+            },
+            format="json",
+        )
+        self.assertEqual(bad.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(bad.data["code"], "INVALID_SLUG")
+
+        # Duplicate slug -> 409 SLUG_EXISTS
+        dup = self.client.post(
+            "/api/v1/tenants/",
+            {
+                "name": "Duplicate Anna",
+                "slug": "anna-univ",
+                "display_name": "Dup",
+                "primary_color": "#4F46E5",
+                "timezone": "Asia/Kolkata",
+            },
+            format="json",
+        )
+        self.assertEqual(dup.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(dup.data["code"], "SLUG_EXISTS")
+
+        # Valid creation
+        ok = self.client.post(
+            "/api/v1/tenants/",
+            {
+                "name": "IIT Madras",
+                "slug": "iit-madras",
+                "display_name": "IITM Dining",
+                "logo_url": "https://cdn.skiptray.com/iitm.png",
+                "primary_color": "#1e40af",
+                "timezone": "Asia/Kolkata",
+            },
+            format="json",
+        )
+        self.assertEqual(ok.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(ok.data["settings"]["primary_color"], "#1E40AF")
+        self.assertTrue(
+            PublicAdminProvisioningAuditLog.objects.filter(
+                tenant_id=ok.data["id"],
+                action="TENANT_CREATED",
+            ).exists()
+        )
+
+    def test_update_tenant_settings_override(self):
+        self._auth(self.super_token)
+
+        bad_tz = self.client.put(
+            f"/api/v1/tenants/{self.tenant.id}/settings",
+            {
+                "display_name": "Anna Updated",
+                "primary_color": "#4F46E5",
+                "timezone": "Mars/Olympus",
+            },
+            format="json",
+        )
+        self.assertEqual(bad_tz.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(bad_tz.data["code"], "INVALID_TIMEZONE")
+
+        ok = self.client.put(
+            f"/api/v1/tenants/{self.tenant.id}/settings",
+            {
+                "display_name": "Anna Updated",
+                "logo_url": "",
+                "primary_color": "#0F172A",
+                "timezone": "UTC",
+            },
+            format="json",
+        )
+        self.assertEqual(ok.status_code, status.HTTP_200_OK)
+        self.assertEqual(ok.data["settings"]["display_name"], "Anna Updated")
+        self.assertTrue(
+            PublicAdminProvisioningAuditLog.objects.filter(
+                tenant_id=self.tenant.id,
+                action="TENANT_SETTINGS_UPDATED",
+            ).exists()
+        )
+
+    def test_toggle_tenant_status_revokes_sessions(self):
+        self._auth(self.super_token)
+        gateway = FakeSupabaseGateway()
+
+        with patch("interface.v1.views.build_use_cases") as mock_builder:
+            from interface.v1.container import build_use_cases
+
+            mock_builder.return_value = build_use_cases(auth_gateway=gateway)
+            resp = self.client.patch(
+                f"/api/v1/tenants/{self.tenant.id}/status",
+                {"is_active": False},
+                format="json",
+            )
+
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertFalse(resp.data["is_active"])
+        self.assertIn(self.uni_admin_id, gateway.revoked_user_ids)
+        self.assertNotIn(self.super_admin_id, gateway.revoked_user_ids)
+        self.assertTrue(
+            PublicAdminProvisioningAuditLog.objects.filter(
+                tenant_id=self.tenant.id,
+                action="TENANT_STATUS_TOGGLED",
+            ).exists()
+        )
+
+    def test_delete_tenant_cascade_guard_and_teardown(self):
+        self._auth(self.super_token)
+        canteen = PublicCanteen.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant.id,
+            name="Main Canteen",
+            is_active=True,
+        )
+        active_order = PublicOrder.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant.id,
+            canteen_id=canteen.id,
+            user_id=self.uni_admin_id,
+            status="PREPARING",
+            created_at="2026-12-01T08:00:00Z",
+        )
+
+        # Blocked by active order -> 409 ACTIVE_ORDERS_EXIST
+        blocked = self.client.delete(f"/api/v1/tenants/{self.tenant.id}")
+        self.assertEqual(blocked.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(blocked.data["code"], "ACTIVE_ORDERS_EXIST")
+        self.assertEqual(blocked.data["active_count"], 1)
+
+        # Mark order collected -> cascade delete succeeds -> 204
+        PublicOrder.objects.filter(id=active_order.id).update(status="COLLECTED")
+        gateway = FakeSupabaseGateway()
+        with patch("interface.v1.views.build_use_cases") as mock_builder:
+            from interface.v1.container import build_use_cases
+
+            mock_builder.return_value = build_use_cases(auth_gateway=gateway)
+            deleted = self.client.delete(f"/api/v1/tenants/{self.tenant.id}")
+
+        self.assertEqual(deleted.status_code, status.HTTP_204_NO_CONTENT)
+        self.assertFalse(PublicTenant.objects.filter(id=self.tenant.id).exists())
+        self.assertFalse(PublicCanteen.objects.filter(id=canteen.id).exists())
+        self.assertIn(self.uni_admin_id, gateway.deleted_user_ids)
+        self.assertTrue(PublicProfile.objects.filter(id=self.super_admin_id).exists())
+
+    def test_provision_uni_admin_and_list(self):
+        self._auth(self.super_token)
+        gateway = FakeSupabaseGateway(existing_emails={"taken@annauniv.edu"})
+
+        with patch("interface.v1.views.build_use_cases") as mock_builder:
+            from interface.v1.container import build_use_cases
+
+            mock_builder.return_value = build_use_cases(auth_gateway=gateway)
+
+            dup = self.client.post(
+                "/api/v1/accounts/provision-uni-admin",
+                {
+                    "tenant_id": str(self.tenant.id),
+                    "name": "Taken User",
+                    "email": "taken@annauniv.edu",
+                    "password": "TempPassword123!",
+                },
+                format="json",
+            )
+            self.assertEqual(dup.status_code, status.HTTP_409_CONFLICT)
+            self.assertEqual(dup.data["code"], "EMAIL_EXISTS")
+
+            ok = self.client.post(
+                "/api/v1/accounts/provision-uni-admin",
+                {
+                    "tenant_id": str(self.tenant.id),
+                    "name": "Dean Dining",
+                    "email": "dean@annauniv.edu",
+                    "password": "TempPassword123!",
+                },
+                format="json",
+            )
+            self.assertEqual(ok.status_code, status.HTTP_201_CREATED)
+            self.assertEqual(ok.data["role"], "UNI_ADMIN")
+            self.assertTrue(ok.data["must_change_password"])
+
+        listed = self.client.get(f"/api/v1/accounts/uni-admins?tenant_id={self.tenant.id}")
+        self.assertEqual(listed.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(listed.data["results"]), 2)
+
+    def test_metrics_tenants_and_audit_endpoints(self):
+        self._auth(self.super_token)
+        canteen = PublicCanteen.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant.id,
+            name="North Canteen",
+            is_active=True,
+        )
+        PublicOrderSecurityAuditLog.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant.id,
+            canteen_id=canteen.id,
+            order_id=uuid.uuid4(),
+            actor_id=self.uni_admin_id,
+            action_type="OTP_LOCKED",
+            attempt_count=5,
+        )
+
+        metrics = self.client.get("/api/v1/platform/metrics")
+        self.assertEqual(metrics.status_code, status.HTTP_200_OK)
+        self.assertEqual(metrics.data["total_tenants"], 1)
+        self.assertEqual(metrics.data["total_canteens"], 1)
+
+        tenants = self.client.get("/api/v1/tenants/?q=anna&is_active=true")
+        self.assertEqual(tenants.status_code, status.HTTP_200_OK)
+        self.assertEqual(tenants.data["count"], 1)
+
+        sec_audit = self.client.get(f"/api/v1/audit/security?tenant_id={self.tenant.id}&action_type=OTP_LOCKED")
+        self.assertEqual(sec_audit.status_code, status.HTTP_200_OK)
+        self.assertEqual(sec_audit.data["count"], 1)

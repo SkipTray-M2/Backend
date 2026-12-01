@@ -1,0 +1,106 @@
+"""Use cases for listing and provisioning UNI_ADMIN accounts."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Callable
+from uuid import UUID
+
+from application.common.uow import UnitOfWork
+from application.ports import (
+    AccountRepository,
+    AuditLogRepository,
+    SupabaseAuthGateway,
+    TenantRepository,
+)
+from domain.accounts.policies import (
+    UNI_ADMIN_ROLE,
+    validate_uni_admin_inputs,
+    verify_super_admin_access,
+)
+from domain.common.exceptions import NotFoundDomainException, ValidationDomainException
+
+
+@dataclass(frozen=True)
+class ProvisionTenantAdminCommand:
+    actor_id: UUID
+    actor_role: str
+    ip_address: str | None
+    tenant_id: UUID
+    name: str
+    email: str
+    password: str
+
+
+class ListUniAdminsUseCase:
+    def __init__(self, account_repo: AccountRepository) -> None:
+        self._account_repo = account_repo
+
+    def execute(self, *, actor_role: str, tenant_id: UUID | None = None) -> list[dict[str, Any]]:
+        verify_super_admin_access(actor_role)
+        return self._account_repo.list_uni_admins(tenant_id=tenant_id)
+
+
+class ProvisionTenantAdminUseCase:
+    def __init__(
+        self,
+        uow_factory: Callable[[], UnitOfWork],
+        tenant_repo: TenantRepository,
+        account_repo: AccountRepository,
+        audit_repo: AuditLogRepository,
+        auth_gateway: SupabaseAuthGateway,
+    ) -> None:
+        self._uow_factory = uow_factory
+        self._tenant_repo = tenant_repo
+        self._account_repo = account_repo
+        self._audit_repo = audit_repo
+        self._auth_gateway = auth_gateway
+
+    def execute(self, cmd: ProvisionTenantAdminCommand) -> dict[str, Any]:
+        verify_super_admin_access(cmd.actor_role)
+        normalized_email, cleaned_name = validate_uni_admin_inputs(
+            email=cmd.email,
+            name=cmd.name,
+            password=cmd.password,
+        )
+
+        tenant = self._tenant_repo.get_by_id(cmd.tenant_id)
+        if tenant is None:
+            raise NotFoundDomainException("Target university tenant not found.", code="TENANT_NOT_FOUND")
+        if not tenant["is_active"]:
+            raise ValidationDomainException(
+                "Cannot provision a UNI_ADMIN for a suspended tenant.",
+                code="TENANT_INACTIVE",
+            )
+
+        auth_user_id = self._auth_gateway.create_user(
+            email=normalized_email,
+            password=cmd.password,
+            name=cleaned_name,
+        )
+
+        try:
+            with self._uow_factory():
+                profile = self._account_repo.create_uni_admin_profile(
+                    user_id=auth_user_id,
+                    name=cleaned_name,
+                    tenant_id=cmd.tenant_id,
+                )
+                self._audit_repo.record_provisioning_event(
+                    tenant_id=cmd.tenant_id,
+                    actor_id=cmd.actor_id,
+                    target_user_id=auth_user_id,
+                    action="UNI_ADMIN_PROVISIONED",
+                    target_role=UNI_ADMIN_ROLE,
+                    ip_address=cmd.ip_address,
+                    metadata={"email": normalized_email},
+                )
+        except Exception:
+            try:
+                self._auth_gateway.delete_user(auth_user_id)
+            except Exception:
+                pass
+            raise
+
+        profile["email"] = normalized_email
+        return profile
