@@ -27,8 +27,8 @@ class VerifyPickupTokenRequestSerializer(serializers.Serializer):
 class PickupTokenSerializer(serializers.ModelSerializer):
     order_number = serializers.CharField(source="order.order_number", read_only=True)
     order_status = serializers.CharField(source="order.status", read_only=True)
-    customer_id = serializers.UUIDField(source="order.customer_id", read_only=True)
-    customer_name = serializers.CharField(source="order.customer.full_name", read_only=True)
+    customer_id = serializers.UUIDField(source="order.user_id", read_only=True)
+    customer_name = serializers.CharField(source="order.user.full_name", read_only=True)
     canteen_name = serializers.CharField(source="canteen.name", read_only=True)
 
     class Meta:

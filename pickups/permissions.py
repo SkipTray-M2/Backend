@@ -61,5 +61,5 @@ class IsOrderOwner(BasePermission):
         tenant_id = getattr(request_tenant, "id", None) or request.user.tenant_id
         return (
             str(obj.tenant_id) == str(tenant_id)
-            and str(obj.customer_id) == str(request.user.id)
+            and str(obj.user_id) == str(request.user.id)
         )

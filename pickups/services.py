@@ -158,7 +158,7 @@ def get_student_pickup_token(*, actor, order_id, tenant=None) -> PickupToken:
     except Order.DoesNotExist as exc:
         raise NotFound("Order not found.") from exc
 
-    if str(order.customer_id) != str(actor.id):
+    if str(order.user_id) != str(actor.id):
         raise PermissionDenied("You can only view pickup tokens for your own orders.")
 
     try:
@@ -184,7 +184,6 @@ def get_student_pickup_token(*, actor, order_id, tenant=None) -> PickupToken:
     return token
 
 
-@transaction.atomic
 def verify_pickup_token(
     *,
     actor,
@@ -209,87 +208,92 @@ def verify_pickup_token(
     if not user_can_operate_canteen(actor, canteen.id, tenant_id=actor.tenant_id):
         raise PermissionDenied("You are not authorized to verify pickups at this canteen.")
 
-    base_qs = PickupToken.objects.select_for_update().select_related("order", "canteen").filter(
-        tenant_id=actor.tenant_id,
-        canteen_id=canteen.id,
-    )
+    rejection_error: str | None = None
+    token: PickupToken | None = None
 
-    if qr_payload:
-        token = base_qs.filter(qr_payload=qr_payload).first()
-    else:
-        # Prefer ACTIVE token if historical expired/cancelled tokens reused the same 6-digit code
-        token = (
-            base_qs.filter(otp_code=otp_code, status=PickupTokenStatus.ACTIVE).first()
-            or base_qs.filter(otp_code=otp_code).order_by("-created_at").first()
+    with transaction.atomic():
+        base_qs = PickupToken.objects.select_for_update().select_related("order", "canteen").filter(
+            tenant_id=actor.tenant_id,
+            canteen_id=canteen.id,
         )
 
-    if not token:
-        raise NotFound("Invalid pickup token or OTP for this canteen.")
+        if qr_payload:
+            token = base_qs.filter(qr_payload=qr_payload).first()
+        else:
+            # Prefer ACTIVE token if historical expired/cancelled tokens reused the same 6-digit code
+            token = (
+                base_qs.filter(otp_code=otp_code, status=PickupTokenStatus.ACTIVE).first()
+                or base_qs.filter(otp_code=otp_code).order_by("-created_at").first()
+            )
 
-    now = timezone.now()
+        if not token:
+            raise NotFound("Invalid pickup token or OTP for this canteen.")
 
-    if token.status == PickupTokenStatus.VERIFIED:
-        PickupAuditLog.objects.create(
-            tenant_id=token.tenant_id,
-            pickup_token=token,
-            actor=actor,
-            action=PickupAction.FAILED_ATTEMPT,
-            notes="Verification rejected: token was already verified.",
-        )
-        raise ValidationError("This pickup token has already been verified.")
+        now = timezone.now()
 
-    if token.status == PickupTokenStatus.CANCELLED:
-        PickupAuditLog.objects.create(
-            tenant_id=token.tenant_id,
-            pickup_token=token,
-            actor=actor,
-            action=PickupAction.FAILED_ATTEMPT,
-            notes="Verification rejected: token is cancelled.",
-        )
-        raise ValidationError("This pickup token has been cancelled.")
+        if token.status == PickupTokenStatus.VERIFIED:
+            PickupAuditLog.objects.create(
+                tenant_id=token.tenant_id,
+                pickup_token=token,
+                actor=actor,
+                action=PickupAction.FAILED_ATTEMPT,
+                notes="Verification rejected: token was already verified.",
+            )
+            rejection_error = "This pickup token has already been verified."
+        elif token.status == PickupTokenStatus.CANCELLED:
+            PickupAuditLog.objects.create(
+                tenant_id=token.tenant_id,
+                pickup_token=token,
+                actor=actor,
+                action=PickupAction.FAILED_ATTEMPT,
+                notes="Verification rejected: token is cancelled.",
+            )
+            rejection_error = "This pickup token has been cancelled."
+        elif token.status == PickupTokenStatus.EXPIRED or now > token.expires_at:
+            if token.status != PickupTokenStatus.EXPIRED:
+                token.status = PickupTokenStatus.EXPIRED
+                token.save(update_fields=["status", "updated_at"])
 
-    if token.status == PickupTokenStatus.EXPIRED or now > token.expires_at:
-        if token.status != PickupTokenStatus.EXPIRED:
-            token.status = PickupTokenStatus.EXPIRED
-            token.save(update_fields=["status", "updated_at"])
+            PickupAuditLog.objects.create(
+                tenant_id=token.tenant_id,
+                pickup_token=token,
+                actor=actor,
+                action=PickupAction.EXPIRED,
+                notes=f"Verification rejected: token expired at {token.expires_at.isoformat()}.",
+            )
+            rejection_error = "This pickup token has expired. Please reissue a new token."
+        else:
+            order = Order.objects.select_for_update().get(id=token.order_id)
+            if order.status != "READY_FOR_PICKUP":
+                PickupAuditLog.objects.create(
+                    tenant_id=token.tenant_id,
+                    pickup_token=token,
+                    actor=actor,
+                    action=PickupAction.FAILED_ATTEMPT,
+                    notes=f"Verification rejected: underlying order status is '{order.status}'.",
+                )
+                rejection_error = (
+                    f"Cannot complete pickup because order status is '{order.status}'."
+                )
+            else:
+                token.status = PickupTokenStatus.VERIFIED
+                token.verified_at = now
+                token.verified_by = actor
+                token.save(update_fields=["status", "verified_at", "verified_by", "updated_at"])
 
-        PickupAuditLog.objects.create(
-            tenant_id=token.tenant_id,
-            pickup_token=token,
-            actor=actor,
-            action=PickupAction.EXPIRED,
-            notes=f"Verification rejected: token expired at {token.expires_at.isoformat()}.",
-        )
-        raise ValidationError("This pickup token has expired. Please reissue a new token.")
+                order.status = "COMPLETED"
+                order.save(update_fields=["status"])
 
-    order = Order.objects.select_for_update().get(id=token.order_id)
-    if order.status != "READY_FOR_PICKUP":
-        PickupAuditLog.objects.create(
-            tenant_id=token.tenant_id,
-            pickup_token=token,
-            actor=actor,
-            action=PickupAction.FAILED_ATTEMPT,
-            notes=f"Verification rejected: underlying order status is '{order.status}'.",
-        )
-        raise ValidationError(
-            f"Cannot complete pickup because order status is '{order.status}'."
-        )
+                PickupAuditLog.objects.create(
+                    tenant_id=token.tenant_id,
+                    pickup_token=token,
+                    actor=actor,
+                    action=PickupAction.VERIFIED,
+                    notes=f"Pickup verified at counter; order {order.order_number} marked COMPLETED.",
+                )
 
-    token.status = PickupTokenStatus.VERIFIED
-    token.verified_at = now
-    token.verified_by = actor
-    token.save(update_fields=["status", "verified_at", "verified_by", "updated_at"])
-
-    order.status = "COMPLETED"
-    order.save(update_fields=["status"])
-
-    PickupAuditLog.objects.create(
-        tenant_id=token.tenant_id,
-        pickup_token=token,
-        actor=actor,
-        action=PickupAction.VERIFIED,
-        notes=f"Pickup verified at counter; order {order.order_number} marked COMPLETED.",
-    )
+    if rejection_error is not None:
+        raise ValidationError(rejection_error)
 
     return token
 
@@ -307,7 +311,7 @@ def get_canteen_pickup_queue(*, actor, canteen_id, tenant=None):
 
     now = timezone.now()
     return (
-        PickupToken.objects.select_related("order", "order__customer", "canteen")
+        PickupToken.objects.select_related("order", "order__user", "canteen")
         .filter(
             tenant_id=actor.tenant_id,
             canteen_id=canteen.id,

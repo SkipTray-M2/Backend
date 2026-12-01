@@ -83,18 +83,22 @@ class PickupsModuleAPITests(APITestCase):
         self.ready_order = Order.objects.create(
             tenant=self.tenant_a,
             canteen=self.canteen_a,
-            customer=self.student_a,
+            user=self.student_a,
             order_number="ORD-A-1001",
             status="READY_FOR_PICKUP",
+            subtotal_amount=Decimal("120.00"),
             total_amount=Decimal("120.00"),
+            pickup_token="ORD-PICKUP-A-1001",
         )
         self.preparing_order = Order.objects.create(
             tenant=self.tenant_a,
             canteen=self.canteen_a,
-            customer=self.student_a,
+            user=self.student_a,
             order_number="ORD-A-1002",
             status="PREPARING",
+            subtotal_amount=Decimal("85.00"),
             total_amount=Decimal("85.00"),
+            pickup_token="ORD-PICKUP-A-1002",
         )
 
     def test_issue_pickup_token_succeeds_for_ready_order_and_logs_audit(self):
@@ -135,7 +139,7 @@ class PickupsModuleAPITests(APITestCase):
         self.client.force_authenticate(user=self.student_a)
         resp_owner = self.client.get(my_token_url)
         self.assertEqual(resp_owner.status_code, status.HTTP_200_OK)
-        self.assertEqual(resp_owner.data["order"], str(self.ready_order.id))
+        self.assertEqual(str(resp_owner.data["order"]), str(self.ready_order.id))
 
         # Another student in same tenant is denied
         self.client.force_authenticate(user=self.other_student_a)
