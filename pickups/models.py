@@ -31,7 +31,7 @@ class PickupToken(models.Model):
     order = models.OneToOneField(
         "orders.Order",
         on_delete=models.CASCADE,
-        related_name="pickup_token",
+        related_name="pickup_token_record",
     )
     otp_code = models.CharField(max_length=6)
     qr_payload = models.CharField(max_length=128, unique=True)
