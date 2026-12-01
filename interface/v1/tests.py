@@ -32,7 +32,7 @@ def _build_ddl_statements(is_postgres: bool) -> list[str]:
     json_type = "JSONB" if is_postgres else "TEXT"
     json_default = "'{}'::jsonb" if is_postgres else "'{}'"
 
-    return [
+    statements = [
         f"""
         CREATE TABLE IF NOT EXISTS tenants (
             id {uuid_type} PRIMARY KEY,
@@ -114,6 +114,13 @@ def _build_ddl_statements(is_postgres: bool) -> list[str]:
         )
         """,
     ]
+    if is_postgres:
+        statements = [
+            "CREATE SCHEMA IF NOT EXISTS auth",
+            "CREATE TABLE IF NOT EXISTS auth.users (id UUID PRIMARY KEY, email TEXT)",
+            *statements,
+        ]
+    return statements
 
 
 class FakeSupabaseGateway:
@@ -162,6 +169,8 @@ class SuperAdminControlPlaneV1Tests(APITestCase):
     @classmethod
     def tearDownClass(cls):
         with connection.cursor() as cursor:
+            if connection.vendor == "postgresql":
+                cursor.execute("DROP TABLE IF EXISTS auth.users")
             for table in (
                 "order_security_audit_log",
                 "admin_provisioning_audit_log",

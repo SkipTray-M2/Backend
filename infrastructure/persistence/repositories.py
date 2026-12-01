@@ -134,9 +134,11 @@ class DjangoTenantRepository:
         }
 
     def get_by_id(self, tenant_id: UUID, *, for_update: bool = False) -> dict[str, Any] | None:
-        qs = PublicTenant.objects.select_related("v2_settings").filter(id=tenant_id)
+        qs = PublicTenant.objects.filter(id=tenant_id)
         if for_update and connection.features.has_select_for_update:
             qs = qs.select_for_update()
+        else:
+            qs = qs.select_related("v2_settings")
         tenant = qs.first()
         if tenant is None:
             return None
