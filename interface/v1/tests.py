@@ -25,88 +25,95 @@ from infrastructure.persistence.models import (
 
 TEST_JWT_SECRET = "test-only-hs256-secret-32-bytes-minimum!"
 
-_DDL_STATEMENTS = [
-    """
-    CREATE TABLE IF NOT EXISTS tenants (
-        id TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        slug TEXT NOT NULL UNIQUE,
-        is_active BOOLEAN NOT NULL DEFAULT TRUE,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS tenant_settings (
-        id TEXT PRIMARY KEY,
-        tenant_id TEXT NOT NULL UNIQUE,
-        display_name TEXT NOT NULL,
-        logo_url TEXT NOT NULL DEFAULT '',
-        primary_color TEXT NOT NULL DEFAULT '#1B365D',
-        timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata'
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS profiles (
-        id TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        id_number TEXT NULL,
-        role TEXT NOT NULL DEFAULT 'STUDENT',
-        strike_count INTEGER NOT NULL DEFAULT 0,
-        suspended_until TEXT NULL,
-        tenant_id TEXT NULL,
-        canteen_id TEXT NULL,
-        avatar_url TEXT NULL,
-        must_change_password BOOLEAN NOT NULL DEFAULT FALSE
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS canteens (
-        id TEXT PRIMARY KEY,
-        tenant_id TEXT NOT NULL,
-        name TEXT NOT NULL,
-        is_active INTEGER NOT NULL DEFAULT 1
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS orders (
-        id TEXT PRIMARY KEY,
-        tenant_id TEXT NOT NULL,
-        canteen_id TEXT NOT NULL,
-        user_id TEXT NOT NULL,
-        status TEXT NOT NULL,
-        created_at TEXT NOT NULL
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS admin_provisioning_audit_log (
-        id TEXT PRIMARY KEY,
-        tenant_id TEXT NOT NULL,
-        actor_id TEXT NOT NULL,
-        target_user_id TEXT NULL,
-        canteen_id TEXT NULL,
-        action TEXT NOT NULL,
-        target_role TEXT NULL,
-        ip_address TEXT NULL,
-        metadata TEXT NOT NULL DEFAULT '{}',
-        created_at TEXT NOT NULL
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS order_security_audit_log (
-        id TEXT PRIMARY KEY,
-        tenant_id TEXT NOT NULL,
-        canteen_id TEXT NOT NULL,
-        order_id TEXT NOT NULL,
-        actor_id TEXT NOT NULL,
-        action_type TEXT NOT NULL,
-        attempt_count INTEGER NOT NULL DEFAULT 0,
-        ip_address TEXT NULL,
-        metadata TEXT NOT NULL DEFAULT '{}',
-        created_at TEXT NOT NULL
-    )
-    """,
-]
+def _build_ddl_statements(is_postgres: bool) -> list[str]:
+    uuid_type = "UUID" if is_postgres else "TEXT"
+    dt_type = "TIMESTAMPTZ" if is_postgres else "TEXT"
+    inet_type = "INET" if is_postgres else "TEXT"
+    json_type = "JSONB" if is_postgres else "TEXT"
+    json_default = "'{}'::jsonb" if is_postgres else "'{}'"
+
+    return [
+        f"""
+        CREATE TABLE IF NOT EXISTS tenants (
+            id {uuid_type} PRIMARY KEY,
+            name TEXT NOT NULL,
+            slug TEXT NOT NULL UNIQUE,
+            is_active BOOLEAN NOT NULL DEFAULT TRUE,
+            created_at {dt_type} NOT NULL,
+            updated_at {dt_type} NOT NULL
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS tenant_settings (
+            id {uuid_type} PRIMARY KEY,
+            tenant_id {uuid_type} NOT NULL UNIQUE,
+            display_name TEXT NOT NULL,
+            logo_url TEXT NOT NULL DEFAULT '',
+            primary_color TEXT NOT NULL DEFAULT '#1B365D',
+            timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata'
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS profiles (
+            id {uuid_type} PRIMARY KEY,
+            name TEXT NOT NULL,
+            id_number TEXT NULL,
+            role TEXT NOT NULL DEFAULT 'STUDENT',
+            strike_count INTEGER NOT NULL DEFAULT 0,
+            suspended_until {dt_type} NULL,
+            tenant_id {uuid_type} NULL,
+            canteen_id {uuid_type} NULL,
+            avatar_url TEXT NULL,
+            must_change_password BOOLEAN NOT NULL DEFAULT FALSE
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS canteens (
+            id {uuid_type} PRIMARY KEY,
+            tenant_id {uuid_type} NOT NULL,
+            name TEXT NOT NULL,
+            is_active BOOLEAN NOT NULL DEFAULT TRUE
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS orders (
+            id {uuid_type} PRIMARY KEY,
+            tenant_id {uuid_type} NOT NULL,
+            canteen_id {uuid_type} NOT NULL,
+            user_id {uuid_type} NOT NULL,
+            status TEXT NOT NULL,
+            created_at {dt_type} NOT NULL
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS admin_provisioning_audit_log (
+            id {uuid_type} PRIMARY KEY,
+            tenant_id {uuid_type} NOT NULL,
+            actor_id {uuid_type} NOT NULL,
+            target_user_id {uuid_type} NULL,
+            canteen_id {uuid_type} NULL,
+            action TEXT NOT NULL,
+            target_role TEXT NULL,
+            ip_address {inet_type} NULL,
+            metadata {json_type} NOT NULL DEFAULT {json_default},
+            created_at {dt_type} NOT NULL
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS order_security_audit_log (
+            id {uuid_type} PRIMARY KEY,
+            tenant_id {uuid_type} NOT NULL,
+            canteen_id {uuid_type} NOT NULL,
+            order_id {uuid_type} NOT NULL,
+            actor_id {uuid_type} NOT NULL,
+            action_type TEXT NOT NULL,
+            attempt_count INTEGER NOT NULL DEFAULT 0,
+            ip_address {inet_type} NULL,
+            metadata {json_type} NOT NULL DEFAULT {json_default},
+            created_at {dt_type} NOT NULL
+        )
+        """,
+    ]
 
 
 class FakeSupabaseGateway:
@@ -149,7 +156,7 @@ class SuperAdminControlPlaneV1Tests(APITestCase):
     def setUpClass(cls):
         super().setUpClass()
         with connection.cursor() as cursor:
-            for ddl in _DDL_STATEMENTS:
+            for ddl in _build_ddl_statements(connection.vendor == "postgresql"):
                 cursor.execute(ddl)
 
     @classmethod
