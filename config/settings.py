@@ -53,6 +53,7 @@ INSTALLED_APPS = [
     "orders",
     "payments",
     "infrastructure",
+    "pickups",
 ]
 
 AUTH_USER_MODEL = "accounts.User"
