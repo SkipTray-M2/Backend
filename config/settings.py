@@ -35,9 +35,10 @@ INSTALLED_APPS = [
     "tenants",
     "accounts",
     "canteens",
-    # "menu",
-    # "orders",
-    # "payments",
+    "menu",
+    "orders",
+    "payments",
+    "pickups",
 ]
 
 AUTH_USER_MODEL = "accounts.User"
