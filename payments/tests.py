@@ -280,3 +280,57 @@ class PaymentsModuleAPITests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(len(response.data), 1)
         self.assertEqual(response.data[0]["order_number"], "ORD-1001")
+
+    def test_verify_payment_rejects_non_owner_and_amount_mismatch(self):
+        tx = PaymentTransaction.objects.create(
+            tenant=self.tenant,
+            order=self.order,
+            user=self.student,
+            provider=PaymentProvider.RAZORPAY,
+            gateway_order_id="gw_ord_sec_001",
+            amount=self.order.total_amount,
+            status=PaymentStatus.INITIATED,
+        )
+        valid_sig = compute_payment_signature(tx.gateway_order_id, "gw_pay_sec_001")
+
+        # Non-owner cannot verify another user's payment
+        self.client.force_authenticate(user=self.other_student)
+        non_owner_resp = self.client.post(
+            "/api/payments/verify/",
+            {
+                "gateway_order_id": tx.gateway_order_id,
+                "gateway_payment_id": "gw_pay_sec_001",
+                "signature": valid_sig,
+            },
+            format="json",
+            **self._auth_headers(),
+        )
+        self.assertEqual(non_owner_resp.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Owner with tampered amount in raw_payload is rejected
+        self.client.force_authenticate(user=self.student)
+        tamper_resp = self.client.post(
+            "/api/payments/verify/",
+            {
+                "gateway_order_id": tx.gateway_order_id,
+                "gateway_payment_id": "gw_pay_sec_001",
+                "signature": valid_sig,
+                "raw_payload": {"amount": "1.00", "currency": "INR"},
+            },
+            format="json",
+            **self._auth_headers(),
+        )
+        self.assertEqual(tamper_resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+    @override_settings(PAYMENT_WEBHOOK_SECRET=None)
+    def test_webhook_fails_closed_without_secret(self):
+        resp = self.client.post(
+            "/api/payments/webhook/",
+            {
+                "gateway_order_id": "gw_ord_missing_secret",
+                "gateway_payment_id": "gw_pay_001",
+                "signature": "abc",
+            },
+            format="json",
+        )
+        self.assertIn(resp.status_code, {status.HTTP_400_BAD_REQUEST, status.HTTP_404_NOT_FOUND})

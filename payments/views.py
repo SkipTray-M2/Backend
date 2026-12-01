@@ -35,6 +35,7 @@ class InitiatePaymentView(APIView):
 
 class VerifyPaymentView(APIView):
     permission_classes = [IsAuthenticated]
+    throttle_scope = "payment"
 
     def post(self, request):
         serializer = VerifyPaymentSerializer(data=request.data)
@@ -44,6 +45,8 @@ class VerifyPaymentView(APIView):
             gateway_payment_id=serializer.validated_data["gateway_payment_id"],
             signature=serializer.validated_data["signature"],
             raw_payload=serializer.validated_data.get("raw_payload"),
+            actor=request.user,
+            request=request,
         )
         return Response(receipt, status=status.HTTP_200_OK)
 
@@ -51,6 +54,7 @@ class VerifyPaymentView(APIView):
 class PaymentWebhookView(APIView):
     authentication_classes = []
     permission_classes = [AllowAny]
+    throttle_scope = "payment"
 
     def post(self, request):
         serializer = VerifyPaymentSerializer(data=request.data)

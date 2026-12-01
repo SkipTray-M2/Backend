@@ -23,6 +23,7 @@ from accounts.services import (
 
 class CampusRegisterView(APIView):
     permission_classes = [AllowAny]
+    throttle_scope = "register"
 
     def post(self, request):
         serializer = CampusRegisterSerializer(data=request.data)
@@ -43,6 +44,7 @@ class CampusRegisterView(APIView):
 
 class TenantLoginView(APIView):
     permission_classes = [AllowAny]
+    throttle_scope = "login"
 
     def post(self, request):
         serializer = TenantLoginSerializer(data=request.data)

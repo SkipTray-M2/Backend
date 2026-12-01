@@ -1,3 +1,4 @@
+from decimal import Decimal, InvalidOperation
 import hashlib
 import hmac
 import uuid
@@ -11,7 +12,10 @@ from payments.models import PaymentProvider, PaymentStatus, PaymentTransaction, 
 
 
 def _get_webhook_secret() -> str:
-    return getattr(settings, "PAYMENT_WEBHOOK_SECRET", "skiptray-sandbox-secret")
+    secret = getattr(settings, "PAYMENT_WEBHOOK_SECRET", None)
+    if not secret:
+        raise ValidationError("Payment webhook secret is not configured.")
+    return secret
 
 
 def compute_payment_signature(gateway_order_id: str, gateway_payment_id: str) -> str:
@@ -88,8 +92,10 @@ def verify_and_capture_payment(
     gateway_payment_id: str,
     signature: str = "",
     raw_payload: dict | None = None,
+    actor=None,
+    request=None,
 ) -> dict:
-    """Verify HMAC-SHA256 signature, capture payment idempotently, and place the order."""
+    """Verify HMAC-SHA256 signature, ownership, amount/currency, and capture payment idempotently."""
     tx = (
         PaymentTransaction.objects.select_for_update()
         .select_related("order")
@@ -99,9 +105,28 @@ def verify_and_capture_payment(
     if tx is None:
         raise NotFound("Payment transaction not found.")
 
+    if actor is not None:
+        if str(tx.user_id) != str(actor.id):
+            raise PermissionDenied("You do not have permission to verify this payment.")
+        tenant = getattr(request, "tenant", None) if request is not None else None
+        if tenant is not None and str(tx.tenant_id) != str(tenant.id):
+            raise PermissionDenied("Payment does not belong to the active tenant.")
+
     expected_signature = compute_payment_signature(gateway_order_id, gateway_payment_id)
     if not hmac.compare_digest(expected_signature, signature or ""):
         raise ValidationError("Invalid payment signature.")
+
+    if isinstance(raw_payload, dict):
+        if "amount" in raw_payload and raw_payload["amount"] is not None:
+            try:
+                payload_amount = Decimal(str(raw_payload["amount"])).quantize(Decimal("0.01"))
+            except (InvalidOperation, ValueError) as exc:
+                raise ValidationError("Invalid payment amount in payload.") from exc
+            if payload_amount != tx.amount:
+                raise ValidationError("Payment amount mismatch.")
+        if "currency" in raw_payload and raw_payload["currency"] is not None:
+            if str(raw_payload["currency"]).strip().upper() != tx.currency.upper():
+                raise ValidationError("Payment currency mismatch.")
 
     order = Order.objects.select_for_update().get(pk=tx.order_id)
 

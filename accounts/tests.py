@@ -1,5 +1,6 @@
 import uuid
 from datetime import timedelta
+from django.core.cache import cache
 from django.urls import reverse
 from django.utils import timezone
 from rest_framework import status
@@ -11,6 +12,7 @@ from tenants.models import Tenant, TenantSettings
 
 class MultiTenantAuthAndRBACTests(APITestCase):
     def setUp(self):
+        cache.clear()
         self.tenant_a = Tenant.objects.create(name="Anna University", slug="anna-univ")
         TenantSettings.objects.create(tenant=self.tenant_a, display_name="Anna Univ Dining")
 

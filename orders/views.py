@@ -144,6 +144,7 @@ class OrderStatusUpdateView(APIView):
 
 class VerifyPickupView(APIView):
     permission_classes = [IsCanteenOrderOperator]
+    throttle_scope = "pickup_verify"
 
     def post(self, request, canteen_id):
         serializer = VerifyPickupSerializer(data=request.data)
