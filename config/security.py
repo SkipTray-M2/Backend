@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 
+from django.http import HttpResponse, JsonResponse
 from rest_framework import status
 from rest_framework.response import Response
 from rest_framework.views import exception_handler as drf_exception_handler
@@ -41,3 +42,22 @@ class SecurityHeadersMiddleware:
             response.setdefault("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
         response.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
         return response
+
+
+def robots_txt_view(_request) -> HttpResponse:
+    return HttpResponse(
+        "User-agent: *\nDisallow: /api/\nDisallow: /admin/\n",
+        content_type="text/plain",
+    )
+
+
+def sitemap_xml_view(_request) -> HttpResponse:
+    return HttpResponse(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"></urlset>\n',
+        content_type="application/xml",
+    )
+
+
+def json_404_handler(_request, _exception=None) -> JsonResponse:
+    return JsonResponse({"error": "Not found.", "code": "NOT_FOUND"}, status=404)

@@ -1,7 +1,13 @@
 from django.contrib import admin
 from django.urls import include, path
 
+from config.security import robots_txt_view, sitemap_xml_view
+
+handler404 = "config.security.json_404_handler"
+
 urlpatterns = [
+    path("robots.txt", robots_txt_view, name="robots-txt"),
+    path("sitemap.xml", sitemap_xml_view, name="sitemap-xml"),
     path("admin/", admin.site.urls),
     path("api/accounts/", include(("accounts.urls", "accounts"), namespace="accounts")),
     path("api/canteens/", include("canteens.urls")),

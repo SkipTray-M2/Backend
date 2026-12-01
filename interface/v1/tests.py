@@ -455,3 +455,17 @@ class SuperAdminControlPlaneV1Tests(APITestCase):
         sec_audit = self.client.get(f"/api/v1/audit/security?tenant_id={self.tenant.id}&action_type=OTP_LOCKED")
         self.assertEqual(sec_audit.status_code, status.HTTP_200_OK)
         self.assertEqual(sec_audit.data["count"], 1)
+
+    def test_robots_sitemap_and_issuer_pinning(self):
+        robots = self.client.get("/robots.txt")
+        self.assertEqual(robots.status_code, status.HTTP_200_OK)
+        self.assertIn(b"Disallow: /api/", robots.content)
+
+        sitemap = self.client.get("/sitemap.xml")
+        self.assertEqual(sitemap.status_code, status.HTTP_200_OK)
+        self.assertIn(b"<urlset", sitemap.content)
+
+        with override_settings(SUPABASE_URL="https://proj.supabase.co"):
+            self._auth(self.super_token)
+            rejected = self.client.get("/api/v1/accounts/me")
+            self.assertEqual(rejected.status_code, status.HTTP_401_UNAUTHORIZED)

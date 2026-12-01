@@ -100,6 +100,9 @@ class SupabaseJWTAuthentication(BaseAuthentication):
         alg = header.get("alg", "")
         jwt_secret = getattr(settings, "SUPABASE_JWT_SECRET", "")
         supabase_url = getattr(settings, "SUPABASE_URL", "")
+        decode_kwargs = {"audience": "authenticated"}
+        if supabase_url:
+            decode_kwargs["issuer"] = f"{supabase_url}/auth/v1"
 
         try:
             if alg == "HS256":
@@ -109,7 +112,7 @@ class SupabaseJWTAuthentication(BaseAuthentication):
                     token,
                     jwt_secret,
                     algorithms=["HS256"],
-                    audience="authenticated",
+                    **decode_kwargs,
                 )
 
             if alg in {"RS256", "ES256"}:
@@ -121,7 +124,7 @@ class SupabaseJWTAuthentication(BaseAuthentication):
                     token,
                     signing_key.key,
                     algorithms=[alg],
-                    audience="authenticated",
+                    **decode_kwargs,
                 )
 
             raise AuthenticationFailed("Unsupported JWT algorithm.")
