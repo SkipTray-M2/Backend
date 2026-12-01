@@ -88,7 +88,7 @@ class PickupsModuleAPITests(APITestCase):
             status="READY_FOR_PICKUP",
             subtotal_amount=Decimal("120.00"),
             total_amount=Decimal("120.00"),
-            pickup_token="ORD-PICKUP-A-1001",
+            pickup_token="ORD-PICKUP-A-1001",  # gitleaks:allow
         )
         self.preparing_order = Order.objects.create(
             tenant=self.tenant_a,
@@ -98,7 +98,7 @@ class PickupsModuleAPITests(APITestCase):
             status="PREPARING",
             subtotal_amount=Decimal("85.00"),
             total_amount=Decimal("85.00"),
-            pickup_token="ORD-PICKUP-A-1002",
+            pickup_token="ORD-PICKUP-A-1002",  # gitleaks:allow
         )
 
     def test_issue_pickup_token_succeeds_for_ready_order_and_logs_audit(self):

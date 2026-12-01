@@ -31,7 +31,7 @@ _DDL_STATEMENTS = [
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
         slug TEXT NOT NULL UNIQUE,
-        is_active INTEGER NOT NULL DEFAULT 1,
+        is_active BOOLEAN NOT NULL DEFAULT TRUE,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
     )
@@ -57,7 +57,7 @@ _DDL_STATEMENTS = [
         tenant_id TEXT NULL,
         canteen_id TEXT NULL,
         avatar_url TEXT NULL,
-        must_change_password INTEGER NOT NULL DEFAULT 0
+        must_change_password BOOLEAN NOT NULL DEFAULT FALSE
     )
     """,
     """
