@@ -57,6 +57,42 @@ jobs:
         continue-on-error: true
         run: ruff check --extend-exclude "*/migrations/*" .
 
+      - name: Clean Architecture boundary check
+        run: |
+          python - <<'EOF'
+          import ast
+          import pathlib
+          import sys
+
+          FORBIDDEN_IN_DOMAIN = {
+              "django", "rest_framework", "application", "infrastructure", "interface",
+              "accounts", "canteens", "menu", "orders", "payments", "pickups", "tenants",
+          }
+          FORBIDDEN_IN_APPLICATION = {
+              "django", "rest_framework", "infrastructure", "interface",
+              "accounts", "canteens", "menu", "orders", "payments", "pickups", "tenants",
+          }
+
+          violations = []
+          for layer, forbidden in (("domain", FORBIDDEN_IN_DOMAIN), ("application", FORBIDDEN_IN_APPLICATION)):
+              for path in sorted(pathlib.Path(layer).rglob("*.py")):
+                  tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+                  for node in ast.walk(tree):
+                      modules = []
+                      if isinstance(node, ast.Import):
+                          modules = [alias.name.split(".")[0] for alias in node.names]
+                      elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+                          modules = [node.module.split(".")[0]]
+                      for mod in modules:
+                          if mod in forbidden:
+                              violations.append(f"{path}:{node.lineno}: forbidden import '{mod}' in {layer}/")
+
+          if violations:
+              print("\n".join(violations))
+              sys.exit(1)
+          print("Clean Architecture boundaries OK.")
+          EOF
+
       - name: Audit Python dependencies
         run: pip-audit -r requirements.txt
 

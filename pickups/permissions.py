@@ -1,25 +1,25 @@
 from rest_framework.permissions import BasePermission
 
+from domain.pickups.policies import PickupActor, can_operate_canteen
+
 
 def user_can_operate_canteen(user, canteen_id, tenant_id=None) -> bool:
     """
     Returns True if `user` is an active UNI_ADMIN within the target tenant,
     or an active CANTEEN_ADMIN / STAFF assigned directly to `canteen_id`.
     """
-    if not user or not getattr(user, "is_authenticated", False) or not user.is_active:
+    if not user:
         return False
-
-    effective_tenant_id = tenant_id or getattr(user, "tenant_id", None)
-    if not effective_tenant_id or str(user.tenant_id) != str(effective_tenant_id):
-        return False
-
-    if user.role == "UNI_ADMIN":
-        return True
-
-    if user.role in ("CANTEEN_ADMIN", "STAFF"):
-        return bool(user.canteen_id) and str(user.canteen_id) == str(canteen_id)
-
-    return False
+    actor = PickupActor(
+        id=getattr(user, "id", None),
+        role=getattr(user, "role", ""),
+        is_authenticated=bool(getattr(user, "is_authenticated", False)),
+        is_active=bool(getattr(user, "is_active", False)),
+        tenant_id=getattr(user, "tenant_id", None),
+        canteen_id=getattr(user, "canteen_id", None),
+        suspended_until=getattr(user, "suspended_until", None),
+    )
+    return can_operate_canteen(actor, canteen_id, tenant_id=tenant_id)
 
 
 class IsCanteenCounterOperator(BasePermission):

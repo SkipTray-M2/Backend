@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from django.conf import settings
+
 from application.accounts.use_cases import (
     ListUniAdminsUseCase,
     ProvisionTenantAdminUseCase,
@@ -9,6 +11,12 @@ from application.accounts.use_cases import (
 from application.audit.use_cases import (
     ListProvisioningAuditLogsUseCase,
     ListSecurityAuditLogsUseCase,
+)
+from application.pickups.use_cases import (
+    GetCanteenPickupQueueUseCase,
+    GetStudentPickupTokenUseCase,
+    IssuePickupTokenUseCase,
+    VerifyPickupTokenUseCase,
 )
 from application.tenants.use_cases import (
     CreateTenantUseCase,
@@ -18,6 +26,7 @@ from application.tenants.use_cases import (
     ToggleTenantStatusUseCase,
     UpdateTenantSettingsUseCase,
 )
+from infrastructure.persistence.pickup_repository import DjangoPickupRepository
 from infrastructure.persistence.repositories import (
     DjangoAccountRepository,
     DjangoAuditLogRepository,
@@ -50,4 +59,18 @@ def build_use_cases(auth_gateway=None):
         ),
         "list_provisioning_audit": ListProvisioningAuditLogsUseCase(audit_repo),
         "list_security_audit": ListSecurityAuditLogsUseCase(audit_repo),
+    }
+
+
+def build_pickup_use_cases():
+    pickup_repo = DjangoPickupRepository()
+    return {
+        "issue_pickup_token": IssuePickupTokenUseCase(
+            DjangoUnitOfWork,
+            pickup_repo,
+            settings.SECRET_KEY,
+        ),
+        "get_student_pickup_token": GetStudentPickupTokenUseCase(DjangoUnitOfWork, pickup_repo),
+        "verify_pickup_token": VerifyPickupTokenUseCase(DjangoUnitOfWork, pickup_repo),
+        "get_canteen_pickup_queue": GetCanteenPickupQueueUseCase(pickup_repo),
     }
