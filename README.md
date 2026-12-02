@@ -66,3 +66,5 @@ All backend modules must follow the 4-layer Clean Architecture layout already us
    ```
 
 > **Reference:** Previous non-Clean-Architecture implementations are archived on branch `legacy/archive-modules` for domain/business-rule reference.
+
+adi god
