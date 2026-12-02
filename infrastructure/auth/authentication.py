@@ -100,7 +100,7 @@ class SupabaseJWTAuthentication(BaseAuthentication):
         alg = header.get("alg", "")
         jwt_secret = getattr(settings, "SUPABASE_JWT_SECRET", "")
         supabase_url = getattr(settings, "SUPABASE_URL", "")
-        decode_kwargs = {"audience": "authenticated"}
+        decode_kwargs = {"audience": "authenticated", "leeway": 60}
         if supabase_url:
             decode_kwargs["issuer"] = f"{supabase_url}/auth/v1"
 

@@ -31,11 +31,11 @@ jobs:
       - name: Run Ruff auto-fix
         run: |
           if [ "${{ inputs.unsafe_fixes }}" = "true" ]; then
-            ruff check --fix --unsafe-fixes --extend-exclude "*/migrations/*" . || true
+            ruff check --fix --unsafe-fixes --extend-exclude "*/migrations/*,supabase/*" . || true
           else
-            ruff check --fix --extend-exclude "*/migrations/*" . || true
+            ruff check --fix --extend-exclude "*/migrations/*,supabase/*" . || true
           fi
-          ruff format --extend-exclude "*/migrations/*" .
+          ruff format --extend-exclude "*/migrations/*,supabase/*" .
 
       - name: Commit and push fixes
         run: |

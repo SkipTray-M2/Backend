@@ -34,6 +34,7 @@ CORS_ALLOWED_ORIGINS = [
 if DEBUG and "http://localhost:5173" not in CORS_ALLOWED_ORIGINS:
     CORS_ALLOWED_ORIGINS.append("http://localhost:5173")
 CORS_ALLOW_ALL_ORIGINS = False
+CORS_PREFLIGHT_MAX_AGE = 86400
 
 INSTALLED_APPS = [
     "django.contrib.admin",

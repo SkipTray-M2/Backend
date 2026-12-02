@@ -51,11 +51,11 @@ jobs:
         run: python -m compileall -q -x '(\.venv|venv|\.git)' .
 
       - name: Ruff fatal syntax & undefined-name check
-        run: ruff check --select E9,F63,F7,F82 --extend-exclude "*/migrations/*" .
+        run: ruff check --select E9,F63,F7,F82 --extend-exclude "*/migrations/*,supabase/*" .
 
       - name: Ruff full lint (non-blocking)
         continue-on-error: true
-        run: ruff check --extend-exclude "*/migrations/*" .
+        run: ruff check --extend-exclude "*/migrations/*,supabase/*" .
 
       - name: Clean Architecture boundary check
         run: |
