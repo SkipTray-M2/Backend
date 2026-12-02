@@ -46,17 +46,8 @@ INSTALLED_APPS = [
     "rest_framework_simplejwt",
     "corsheaders",
     # SkipTray Modules
-    "tenants",
-    "accounts",
-    "canteens",
-    "menu",
-    "orders",
-    "payments",
     "infrastructure",
-    "pickups",
 ]
-
-AUTH_USER_MODEL = "accounts.User"
 
 TEMPLATES = [
     {
@@ -84,7 +75,6 @@ MIDDLEWARE = [
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
     "config.security.SecurityHeadersMiddleware",
-    "tenants.middleware.TenantMiddleware",
 ]
 
 ROOT_URLCONF = "config.urls"

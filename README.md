@@ -33,3 +33,36 @@
 
 - Protect `main` and `staging`: require PR + at least 1 review + passing status checks; disallow force-push and direct commits.
 - Protect `dev`: require PR + passing status checks; disallow force-push.
+
+---
+
+## Clean Architecture & Module Integration Guide
+
+All backend modules must follow the 4-layer Clean Architecture layout already used by `domain/`, `application/`, `infrastructure/`, and `interface/v1/`.
+
+### Layer Rules (Enforced by CI)
+
+| Layer | Path | Allowed Dependencies | Forbidden Imports |
+| :--- | :--- | :--- | :--- |
+| **Domain** | `domain/<module>/` | Python stdlib, `domain/common/` | `django`, `rest_framework`, `application`, `infrastructure`, `interface` |
+| **Application** | `application/<module>/` | `domain/`, `application/common/` | `django`, `rest_framework`, `infrastructure`, `interface` |
+| **Infrastructure** | `infrastructure/` | `domain/`, `application/`, Django ORM, external SDKs | `interface` |
+| **Interface** | `interface/v1/` | `domain/`, `application/`, `infrastructure/`, DRF | — |
+
+### Checklist After Building a Module
+
+1. **Wire Dependencies:** Add your repository/gateway and use-case factory to `interface/v1/container.py`.
+2. **Expose Routes:** Register endpoints in `interface/v1/urls.py` (or mount a new prefix in `config/urls.py`).
+3. **Register Django Settings (only if needed):**
+   - If using Django-managed models/migrations, add the app to `INSTALLED_APPS` in `config/settings.py` and commit migrations (`python manage.py makemigrations`).
+   - If implementing custom auth (`User`) or tenant middleware, configure `AUTH_USER_MODEL` / `MIDDLEWARE` in `config/settings.py`.
+4. **Error Mapping:** Raise `DomainException` subclasses from `domain/common/exceptions.py` in `domain/` and `application/`—`interface/v1/exceptions.py` maps them to `{ error, code }` JSON responses automatically.
+5. **Add Tests:** Add unit tests for `domain/` & `application/` and API tests (PostgreSQL-compatible DDL if using unmanaged tables—use `UUID`, `TIMESTAMPTZ`, `JSONB`, `BOOLEAN` on Postgres).
+6. **Verify Before Opening PR:**
+   ```powershell
+   .\.venv\Scripts\python.exe manage.py check
+   .\.venv\Scripts\python.exe manage.py makemigrations --check --dry-run
+   .\.venv\Scripts\python.exe manage.py test
+   ```
+
+> **Reference:** Previous non-Clean-Architecture implementations are archived on branch `legacy/archive-modules` for domain/business-rule reference.
