@@ -74,3 +74,14 @@ class ActiveOrdersExistException(DomainException):
 class UpstreamAuthException(DomainException):
     def __init__(self, message: str = "Failed to communicate with identity provider.") -> None:
         super().__init__(message, code="SUPABASE_AUTH_ERROR", http_status=502)
+
+
+class ConflictDomainException(DomainException):
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "CONFLICT",
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message, code=code, http_status=409, extra=extra)
