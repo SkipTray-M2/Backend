@@ -111,3 +111,65 @@ class PublicOrderSecurityAuditLog(models.Model):
     class Meta:
         managed = False
         db_table = "order_security_audit_log"
+
+
+class PublicQuickMenuItem(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4)
+    tenant_id = models.UUIDField()
+    canteen_id = models.UUIDField()
+    name = models.CharField(max_length=100)
+    is_special = models.BooleanField(default=False)
+    special_tag = models.CharField(max_length=32, null=True, blank=True)
+    special_expires_at = models.DateTimeField(null=True, blank=True)
+    is_sold_out = models.BooleanField(default=False)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        managed = False
+        db_table = "menu_items"
+
+
+class PublicHandoverOrder(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4)
+    tenant_id = models.UUIDField()
+    canteen_id = models.UUIDField()
+    user_id = models.UUIDField()
+    status = models.CharField(max_length=32)
+    collected_at = models.DateTimeField(null=True, blank=True)
+    otp_used_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField()
+
+    class Meta:
+        managed = False
+        db_table = "orders"
+
+
+class PublicOrderOtpChallenge(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4)
+    order_id = models.UUIDField()
+    otp_hash = models.TextField()
+    status = models.CharField(max_length=24, default="ACTIVE")
+    attempts = models.IntegerField(default=0)
+    max_attempts = models.IntegerField(default=5)
+    expires_at = models.DateTimeField()
+    verified_at = models.DateTimeField(null=True, blank=True)
+    verified_by = models.UUIDField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        managed = False
+        db_table = "order_otp_challenges"
+
+
+class PublicOrderCollectionOverride(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4)
+    tenant_id = models.UUIDField()
+    canteen_id = models.UUIDField()
+    order_id = models.UUIDField()
+    actor_id = models.UUIDField()
+    reason = models.TextField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        managed = False
+        db_table = "order_collection_overrides"
