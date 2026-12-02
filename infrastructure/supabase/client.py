@@ -70,6 +70,33 @@ class SupabaseAdminClient:
             logger.error("Supabase Admin create_user error: %s", type(exc).__name__)
             raise UpstreamAuthException("Failed to communicate with Supabase Auth.") from exc
 
+    def update_user_password(self, *, user_id: UUID, new_password: str) -> None:
+        if not self._base_url or not self._service_role_key:
+            raise UpstreamAuthException("Supabase Admin credentials are not configured.")
+
+        url = f"{self._base_url}/auth/v1/admin/users/{user_id}"
+        payload = json.dumps({"password": new_password}).encode("utf-8")
+
+        req = urllib_request.Request(
+            url,
+            data=payload,
+            method="PUT",
+            headers={
+                "Content-Type": "application/json",
+                "apikey": self._service_role_key,
+                "Authorization": f"Bearer {self._service_role_key}",
+            },
+        )
+        try:
+            with urllib_request.urlopen(req, timeout=10):
+                return
+        except urllib_error.HTTPError as exc:
+            logger.error("Supabase Admin update_user_password failed with HTTP %s", exc.code)
+            raise UpstreamAuthException("Failed to update user password in Supabase Auth.") from exc
+        except Exception as exc:
+            logger.error("Supabase Admin update_user_password error: %s", type(exc).__name__)
+            raise UpstreamAuthException("Failed to communicate with Supabase Auth.") from exc
+
     def delete_user(self, user_id: UUID) -> None:
         if not self._base_url or not self._service_role_key:
             return

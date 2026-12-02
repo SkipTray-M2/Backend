@@ -1,0 +1,57 @@
+"""Multi-canteen list, create, and safe deletion views for PRD 4B."""
+
+from __future__ import annotations
+
+from rest_framework import status
+from rest_framework.response import Response
+
+from application.canteens.create_canteen import CreateCanteenCommand
+from application.canteens.delete_canteen import DeleteCanteenCommand
+from interface.api.v1.uni_admin.base import BaseUniAdminAPIView, resolve_request_tenant
+from interface.api.v1.uni_admin.serializers import CreateCanteenSerializer
+from interface.v1.container import build_use_cases
+from interface.v1.views import _client_ip, _parse_uuid
+
+
+class CanteenListCreateView(BaseUniAdminAPIView):
+    def get(self, request):
+        tenant = resolve_request_tenant(request)
+        canteens = build_use_cases()["uni_list_canteens"].execute(
+            actor_role=request.user.role,
+            actor_tenant_id=request.user.tenant_id,
+            resolved_tenant_id=tenant["id"],
+        )
+        return Response({"results": canteens}, status=status.HTTP_200_OK)
+
+    def post(self, request):
+        tenant = resolve_request_tenant(request)
+        serializer = CreateCanteenSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        cmd = CreateCanteenCommand(
+            actor_id=request.user.id,
+            actor_role=request.user.role,
+            actor_tenant_id=request.user.tenant_id,
+            resolved_tenant_id=tenant["id"],
+            name=serializer.validated_data["name"],
+            code=serializer.validated_data.get("code") or None,
+            ip_address=_client_ip(request),
+        )
+        canteen = build_use_cases()["uni_create_canteen"].execute(cmd)
+        return Response(canteen, status=status.HTTP_201_CREATED)
+
+
+class CanteenDeleteView(BaseUniAdminAPIView):
+    def delete(self, request, canteen_id):
+        tenant = resolve_request_tenant(request)
+        cid = _parse_uuid(canteen_id, "canteen_id")
+        cmd = DeleteCanteenCommand(
+            actor_id=request.user.id,
+            actor_role=request.user.role,
+            actor_tenant_id=request.user.tenant_id,
+            resolved_tenant_id=tenant["id"],
+            canteen_id=cid,
+            ip_address=_client_ip(request),
+        )
+        build_use_cases()["uni_delete_canteen"].execute(cmd)
+        return Response(status=status.HTTP_204_NO_CONTENT)

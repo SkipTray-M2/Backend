@@ -111,3 +111,43 @@ class PublicOrderSecurityAuditLog(models.Model):
     class Meta:
         managed = False
         db_table = "order_security_audit_log"
+
+
+class PublicLunchSlotConfig(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4)
+    canteen_id = models.UUIDField()
+    slot_label = models.CharField(max_length=64)
+    max_orders = models.IntegerField(default=50)
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        managed = False
+        db_table = "lunch_slot_configs"
+
+
+class PublicCanteenTaxConfig(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4)
+    canteen_id = models.UUIDField()
+    tax_name = models.CharField(max_length=64)
+    tax_rate = models.DecimalField(max_digits=5, decimal_places=2, default=0)
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        managed = False
+        db_table = "canteen_tax_configs"
+
+
+class PublicStrikeAudit(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4)
+    tenant_id = models.UUIDField()
+    student_id = models.UUIDField()
+    actor_id = models.UUIDField()
+    action = models.CharField(max_length=64)
+    previous_strikes = models.IntegerField(default=0)
+    new_strikes = models.IntegerField(default=0)
+    reason = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        managed = False
+        db_table = "strike_audit"
