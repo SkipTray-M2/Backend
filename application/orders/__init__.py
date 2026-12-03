@@ -1,1 +1,1 @@
-
+"""Order application use cases."""

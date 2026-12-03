@@ -28,9 +28,13 @@ TEST_JWT_SECRET = "test-only-hs256-secret-32-bytes-minimum!"
 def _build_ddl_statements(is_postgres: bool) -> list[str]:
     uuid_type = "UUID" if is_postgres else "TEXT"
     dt_type = "TIMESTAMPTZ" if is_postgres else "TEXT"
+    date_type = "DATE" if is_postgres else "TEXT"
     inet_type = "INET" if is_postgres else "TEXT"
     json_type = "JSONB" if is_postgres else "TEXT"
     json_default = "'{}'::jsonb" if is_postgres else "'{}'"
+    json_list_default = "'[]'::jsonb" if is_postgres else "'[]'"
+    num_type = "NUMERIC(10,2)" if is_postgres else "REAL"
+    gst_type = "NUMERIC(5,2)" if is_postgres else "REAL"
 
     statements = [
         f"""
@@ -81,7 +85,224 @@ def _build_ddl_statements(is_postgres: bool) -> list[str]:
             tenant_id {uuid_type} NOT NULL,
             canteen_id {uuid_type} NOT NULL,
             user_id {uuid_type} NOT NULL,
+            payment_id {uuid_type} NULL,
+            status TEXT NOT NULL DEFAULT 'PLACED',
+            order_number INTEGER NOT NULL DEFAULT 1,
+            pickup_time TEXT NOT NULL DEFAULT '12:00',
+            requested_pickup_time {dt_type} NULL,
+            estimated_prep_duration_minutes INTEGER DEFAULT 12,
+            planned_prep_start_time {dt_type} NULL,
+            target_ready_by_time {dt_type} NULL,
+            preparation_started_at {dt_type} NULL,
+            accepted_at {dt_type} NULL,
+            ready_at {dt_type} NULL,
+            collected_at {dt_type} NULL,
+            otp_used_at {dt_type} NULL,
+            idempotency_key {uuid_type} NULL UNIQUE,
+            is_takeaway BOOLEAN DEFAULT FALSE,
+            is_test BOOLEAN DEFAULT FALSE,
+            total_tax_amount {num_type} NULL,
+            cancellation_reason TEXT NULL,
+            created_at {dt_type} NOT NULL
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS lunch_slot_configs (
+            id {uuid_type} PRIMARY KEY,
+            canteen_id {uuid_type} UNIQUE,
+            tenant_id {uuid_type} NULL,
+            service_start_time TEXT NOT NULL DEFAULT '12:00',
+            service_end_time TEXT NOT NULL DEFAULT '14:00',
+            slot_duration_minutes INTEGER NOT NULL DEFAULT 15,
+            min_notice_minutes INTEGER NOT NULL DEFAULT 30,
+            is_lunch_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+            is_sunday_closed BOOLEAN NOT NULL DEFAULT TRUE,
+            disabled_slots {json_type} NOT NULL DEFAULT {json_list_default},
+            slot_capacities {json_type} NOT NULL DEFAULT {json_default},
+            custom_slots {json_type} NOT NULL DEFAULT {json_list_default},
+            default_prep_time_minutes INTEGER DEFAULT 10,
+            max_concurrent_orders INTEGER DEFAULT 15,
+            order_cutoff_minutes INTEGER DEFAULT 15,
+            slot_mode TEXT NOT NULL DEFAULT 'FIXED',
+            created_at {dt_type} NULL,
+            updated_at {dt_type} NULL
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS canteen_tax_configs (
+            id {uuid_type} PRIMARY KEY,
+            tenant_id {uuid_type} NOT NULL,
+            canteen_id {uuid_type} NOT NULL UNIQUE,
+            gst_rate_percent {gst_type} NOT NULL DEFAULT 5.00,
+            is_tax_inclusive BOOLEAN NOT NULL DEFAULT TRUE,
+            gstin TEXT NULL,
+            updated_at {dt_type} NULL
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS canteen_daily_sequences (
+            canteen_id {uuid_type} NOT NULL,
+            seq_date {date_type} NOT NULL,
+            last_value INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (canteen_id, seq_date)
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS inv_products (
+            id {uuid_type} PRIMARY KEY,
+            tenant_id {uuid_type} NOT NULL,
+            canteen_id {uuid_type} NULL,
+            product_name TEXT NOT NULL,
+            category TEXT NULL,
+            product_type TEXT NOT NULL DEFAULT 'PREPARED',
+            sku TEXT NULL,
+            purchase_price {num_type} NULL,
+            selling_price {num_type} NOT NULL DEFAULT 0.00,
+            current_stock INTEGER DEFAULT 0,
+            min_stock INTEGER DEFAULT 0,
+            expiry_date {date_type} NULL,
+            created_at {dt_type} NOT NULL,
+            updated_at {dt_type} NULL
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS inv_transactions (
+            id {uuid_type} PRIMARY KEY,
+            tenant_id {uuid_type} NOT NULL,
+            canteen_id {uuid_type} NULL,
+            product_id {uuid_type} NOT NULL,
+            transaction_type TEXT NOT NULL,
+            quantity INTEGER NOT NULL,
+            reference_id {uuid_type} NULL,
+            notes TEXT NULL,
+            created_by {uuid_type} NULL,
+            created_at {dt_type} NOT NULL
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS inv_daily_food (
+            id {uuid_type} PRIMARY KEY,
+            tenant_id {uuid_type} NOT NULL,
+            canteen_id {uuid_type} NULL,
+            product_id {uuid_type} NOT NULL,
+            record_date {date_type} NOT NULL,
+            opening_quantity INTEGER NOT NULL DEFAULT 0,
+            sold_quantity INTEGER NOT NULL DEFAULT 0,
+            wasted_quantity INTEGER NOT NULL DEFAULT 0,
+            created_by {uuid_type} NULL,
+            created_at {dt_type} NULL,
+            updated_at {dt_type} NULL
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS menu_items (
+            id {uuid_type} PRIMARY KEY,
+            tenant_id {uuid_type} NOT NULL,
+            canteen_id {uuid_type} NOT NULL,
+            name TEXT NOT NULL,
+            veg_non_veg TEXT NOT NULL DEFAULT 'VEG',
+            is_sold_out BOOLEAN NOT NULL DEFAULT FALSE,
+            price {num_type} NOT NULL DEFAULT 0,
+            prep_time_minutes INTEGER DEFAULT 10,
+            category TEXT DEFAULT 'Meals',
+            gst_rate_percent {gst_type} NULL,
+            hsn_code TEXT DEFAULT '996331',
+            is_special BOOLEAN NOT NULL DEFAULT FALSE,
+            special_tag TEXT NULL,
+            special_expires_at {dt_type} NULL,
+            inv_product_id {uuid_type} NULL,
+            created_at {dt_type} NOT NULL,
+            updated_at {dt_type} NULL
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS order_items (
+            id {uuid_type} PRIMARY KEY,
+            order_id {uuid_type} NOT NULL,
+            menu_item_id {uuid_type} NOT NULL,
+            quantity INTEGER NOT NULL,
+            unit_price {num_type} NULL
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS order_otp_challenges (
+            id {uuid_type} PRIMARY KEY,
+            order_id {uuid_type} NOT NULL,
+            user_id {uuid_type} NOT NULL,
+            tenant_id {uuid_type} NOT NULL,
+            canteen_id {uuid_type} NOT NULL,
+            otp_hash TEXT NULL,
+            created_at {dt_type} NOT NULL,
+            expires_at {dt_type} NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            max_attempts INTEGER NOT NULL DEFAULT 5,
+            resend_available_at {dt_type} NOT NULL,
+            status TEXT NOT NULL DEFAULT 'ACTIVE',
+            verified_at {dt_type} NULL,
+            verified_by {uuid_type} NULL
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS item_reviews (
+            id {uuid_type} PRIMARY KEY,
+            tenant_id {uuid_type} NOT NULL,
+            order_id {uuid_type} NOT NULL,
+            menu_item_id {uuid_type} NOT NULL,
+            user_id {uuid_type} NOT NULL,
+            rating INTEGER NOT NULL,
+            feedback_text TEXT NULL,
+            admin_reply TEXT NULL,
+            created_at {dt_type} NOT NULL
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS user_favorites (
+            id {uuid_type} PRIMARY KEY,
+            tenant_id {uuid_type} NOT NULL,
+            user_id {uuid_type} NOT NULL,
+            canteen_id {uuid_type} NOT NULL,
+            favorite_type TEXT NOT NULL,
+            menu_item_id {uuid_type} NULL,
+            preset_name TEXT NULL,
+            preset_items {json_type} NULL,
+            created_at {dt_type} NOT NULL
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS user_devices (
+            id {uuid_type} PRIMARY KEY,
+            tenant_id {uuid_type} NOT NULL,
+            user_id {uuid_type} NOT NULL,
+            push_token TEXT NOT NULL UNIQUE,
+            platform TEXT NOT NULL,
+            is_active BOOLEAN NOT NULL DEFAULT TRUE,
+            updated_at {dt_type} NULL
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS user_notifications (
+            id TEXT PRIMARY KEY,
+            user_id {uuid_type} NOT NULL,
+            order_id {uuid_type} NULL,
+            order_number INTEGER NULL,
             status TEXT NOT NULL,
+            title TEXT NOT NULL,
+            message TEXT NOT NULL,
+            read BOOLEAN NOT NULL DEFAULT FALSE,
+            created_at {dt_type} NOT NULL
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS strike_audit (
+            id {uuid_type} PRIMARY KEY,
+            tenant_id {uuid_type} NOT NULL,
+            actor_id {uuid_type} NOT NULL,
+            student_id {uuid_type} NOT NULL,
+            order_id {uuid_type} NULL,
+            action TEXT NOT NULL,
+            strikes_before INTEGER NULL,
+            strikes_after INTEGER NULL,
+            suspended_until_after {dt_type} NULL,
             created_at {dt_type} NOT NULL
         )
         """,

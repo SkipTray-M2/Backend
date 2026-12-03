@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import date, datetime
+from decimal import Decimal
 from typing import Any
 from uuid import UUID
 import uuid
@@ -10,7 +12,18 @@ from django.db import connection
 from django.db.models import Count, Q
 from django.utils import timezone
 
-from domain.accounts.policies import CANTEEN_ADMIN_ROLE, SUPER_ADMIN_ROLE, UNI_ADMIN_ROLE
+from domain.accounts.policies import (
+    CANTEEN_ADMIN_ROLE,
+    STAFF_ROLE,
+    SUPER_ADMIN_ROLE,
+    UNI_ADMIN_ROLE,
+)
+from domain.canteens.entities import (
+    CanteenTaxConfigEntity,
+    InventoryProductEntity,
+    MenuItemEntity,
+)
+from domain.canteens.scheduling import IST, LunchSlotConfigEntity
 from domain.tenants.entities import (
     ACTIVE_ORDER_STATUSES,
     TenantEntity,
@@ -21,14 +34,30 @@ from infrastructure.persistence.models import (
     PublicAdminProvisioningAuditLog,
     PublicCanteen,
     PublicCanteenTaxConfig,
+    PublicInvDailyFood,
+    PublicInvProduct,
+    PublicInvTransaction,
+    PublicItemReview,
     PublicLunchSlotConfig,
+    PublicMenuItem,
     PublicOrder,
+    PublicOrderItem,
+    PublicOrderOtpChallenge,
     PublicOrderSecurityAuditLog,
     PublicProfile,
     PublicStrikeAudit,
     PublicTenant,
     PublicTenantSettings,
+    PublicUserDevice,
+    PublicUserFavorite,
+    PublicUserNotification,
 )
+
+
+def _lock_qs(queryset, for_update: bool):
+    if for_update and connection.vendor != "sqlite":
+        return queryset.select_for_update()
+    return queryset
 
 
 def _serialize_tenant_row(tenant: PublicTenant, settings: PublicTenantSettings | None, *, canteens_count: int = 0, profiles_count: int = 0) -> dict[str, Any]:
@@ -381,6 +410,110 @@ class DjangoAccountRepository:
             "must_change_password": profile.must_change_password,
         }
 
+    def get_profile(self, user_id: UUID, *, for_update: bool = False) -> dict[str, Any] | None:
+        qs = _lock_qs(PublicProfile.objects.filter(id=user_id), for_update)
+        p = qs.first()
+        if p is None:
+            return None
+        return {
+            "id": p.id,
+            "name": p.name,
+            "id_number": p.id_number,
+            "role": p.role,
+            "strike_count": p.strike_count,
+            "suspended_until": p.suspended_until,
+            "tenant_id": p.tenant_id,
+            "canteen_id": p.canteen_id,
+            "must_change_password": p.must_change_password,
+        }
+
+    def update_profile_strikes(
+        self,
+        *,
+        user_id: UUID,
+        strike_count: int,
+        suspended_until: datetime | None,
+    ) -> dict[str, Any]:
+        PublicProfile.objects.filter(id=user_id).update(
+            strike_count=strike_count,
+            suspended_until=suspended_until,
+        )
+        return self.get_profile(user_id)  # type: ignore[return-value]
+
+    def record_strike_audit(
+        self,
+        *,
+        tenant_id: UUID,
+        actor_id: UUID,
+        student_id: UUID,
+        order_id: UUID,
+        action: str,
+        strikes_before: int,
+        strikes_after: int,
+        suspended_until_after: datetime | None,
+    ) -> None:
+        PublicStrikeAudit.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=tenant_id,
+            actor_id=actor_id,
+            student_id=student_id,
+            order_id=order_id,
+            action=action,
+            strikes_before=strikes_before,
+            strikes_after=strikes_after,
+            suspended_until_after=suspended_until_after,
+            created_at=timezone.now(),
+        )
+
+    def list_canteen_staff(self, *, tenant_id: UUID, canteen_id: UUID) -> list[dict[str, Any]]:
+        profiles = list(
+            PublicProfile.objects.filter(
+                tenant_id=tenant_id,
+                canteen_id=canteen_id,
+                role=STAFF_ROLE,
+            ).order_by("name")
+        )
+        return [
+            {
+                "id": p.id,
+                "name": p.name,
+                "id_number": p.id_number,
+                "role": p.role,
+                "tenant_id": p.tenant_id,
+                "canteen_id": p.canteen_id,
+                "must_change_password": p.must_change_password,
+            }
+            for p in profiles
+        ]
+
+    def create_staff_profile(
+        self,
+        *,
+        user_id: UUID,
+        name: str,
+        id_number: str | None,
+        tenant_id: UUID,
+        canteen_id: UUID,
+    ) -> dict[str, Any]:
+        profile = PublicProfile.objects.create(
+            id=user_id,
+            name=name,
+            id_number=id_number,
+            role=STAFF_ROLE,
+            tenant_id=tenant_id,
+            canteen_id=canteen_id,
+            must_change_password=True,
+        )
+        return {
+            "id": profile.id,
+            "name": profile.name,
+            "id_number": profile.id_number,
+            "role": profile.role,
+            "tenant_id": profile.tenant_id,
+            "canteen_id": profile.canteen_id,
+            "must_change_password": profile.must_change_password,
+        }
+
     def complete_password_setup(self, *, user_id: UUID) -> None:
         PublicProfile.objects.filter(id=user_id).update(must_change_password=False)
 
@@ -442,6 +575,30 @@ class DjangoAccountRepository:
             suspended_until=None,
         )
 
+    def upsert_device_token(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: UUID,
+        push_token: str,
+        platform: str,
+    ) -> dict[str, Any]:
+        obj, _ = PublicUserDevice.objects.update_or_create(
+            user_id=user_id,
+            push_token=push_token,
+            defaults={
+                "tenant_id": tenant_id,
+                "platform": platform,
+                "updated_at": timezone.now(),
+            },
+        )
+        return {
+            "id": obj.id,
+            "user_id": obj.user_id,
+            "push_token": obj.push_token,
+            "platform": obj.platform,
+        }
+
 
 class DjangoCanteenRepository:
     def list_by_tenant(self, tenant_id: UUID) -> list[dict[str, Any]]:
@@ -488,8 +645,6 @@ class DjangoCanteenRepository:
             tenant_id=tenant_id,
             canteen_id=canteen.id,
             slot_mode="FIXED",
-            timezone="Asia/Kolkata",
-            slots=[],
         )
         PublicCanteenTaxConfig.objects.create(
             id=uuid.uuid4(),
@@ -517,6 +672,129 @@ class DjangoCanteenRepository:
         PublicCanteenTaxConfig.objects.filter(canteen_id=canteen_id).delete()
         PublicCanteen.objects.filter(id=canteen_id).delete()
 
+    def get_canteen(self, canteen_id: UUID, *, tenant_id: UUID | None = None) -> dict[str, Any] | None:
+        qs = PublicCanteen.objects.filter(id=canteen_id)
+        if tenant_id is not None:
+            qs = qs.filter(tenant_id=tenant_id)
+        c = qs.first()
+        if c is None:
+            return None
+        return {
+            "id": c.id,
+            "tenant_id": c.tenant_id,
+            "name": c.name,
+            "is_active": c.is_active,
+        }
+
+    def get_lunch_slot_config(self, canteen_id: UUID, *, for_update: bool = False) -> dict[str, Any] | None:
+        qs = _lock_qs(PublicLunchSlotConfig.objects.filter(canteen_id=canteen_id), for_update)
+        obj = qs.first()
+        return _serialize_lunch_config(obj) if obj else None
+
+    def upsert_lunch_slot_config(
+        self,
+        *,
+        tenant_id: UUID,
+        canteen_id: UUID,
+        config: LunchSlotConfigEntity,
+    ) -> dict[str, Any]:
+        obj, _ = PublicLunchSlotConfig.objects.update_or_create(
+            canteen_id=canteen_id,
+            defaults={
+                "tenant_id": tenant_id,
+                "is_lunch_enabled": config.is_lunch_enabled,
+                "is_sunday_closed": config.is_sunday_closed,
+                "slot_mode": config.slot_mode,
+                "service_start_time": config.service_start_time,
+                "service_end_time": config.service_end_time,
+                "slot_duration_minutes": config.slot_duration_minutes,
+                "custom_slots": list(config.custom_slots),
+                "disabled_slots": list(config.disabled_slots),
+                "slot_capacities": dict(config.slot_capacities),
+                "max_concurrent_orders": config.max_concurrent_orders,
+                "min_notice_minutes": config.min_notice_minutes,
+                "order_cutoff_minutes": config.order_cutoff_minutes,
+                "updated_at": timezone.now(),
+            },
+        )
+        return _serialize_lunch_config(obj)
+
+    def get_tax_config(self, canteen_id: UUID) -> dict[str, Any] | None:
+        obj = PublicCanteenTaxConfig.objects.filter(canteen_id=canteen_id).first()
+        if obj is None:
+            return None
+        return {
+            "id": obj.id,
+            "tenant_id": obj.tenant_id,
+            "canteen_id": obj.canteen_id,
+            "gst_rate_percent": str(obj.gst_rate_percent),
+            "is_tax_inclusive": obj.is_tax_inclusive,
+            "gstin": obj.gstin,
+        }
+
+    def upsert_tax_config(
+        self,
+        *,
+        tenant_id: UUID,
+        canteen_id: UUID,
+        config: CanteenTaxConfigEntity,
+    ) -> dict[str, Any]:
+        obj, _ = PublicCanteenTaxConfig.objects.update_or_create(
+            canteen_id=canteen_id,
+            defaults={
+                "tenant_id": tenant_id,
+                "gst_rate_percent": config.gst_rate_percent,
+                "is_tax_inclusive": config.is_tax_inclusive,
+                "gstin": config.gstin,
+                "updated_at": timezone.now(),
+            },
+        )
+        return {
+            "id": obj.id,
+            "tenant_id": obj.tenant_id,
+            "canteen_id": obj.canteen_id,
+            "gst_rate_percent": str(obj.gst_rate_percent),
+            "is_tax_inclusive": obj.is_tax_inclusive,
+            "gstin": obj.gstin,
+        }
+
+    def get_slot_order_counts(self, canteen_id: UUID, target_date: date) -> dict[str, int]:
+        start_ist = datetime.combine(target_date, datetime.min.time(), tzinfo=IST)
+        end_ist = datetime.combine(target_date, datetime.max.time(), tzinfo=IST)
+        rows = (
+            PublicOrder.objects.filter(
+                canteen_id=canteen_id,
+                created_at__gte=start_ist,
+                created_at__lte=end_ist,
+            )
+            .exclude(status__in=("CANCELLED", "REJECTED"))
+            .values("pickup_time")
+            .annotate(total=Count("id"))
+        )
+        return {row["pickup_time"]: int(row["total"]) for row in rows}
+
+    def count_concurrent_active_orders(self, canteen_id: UUID) -> int:
+        return PublicOrder.objects.filter(
+            canteen_id=canteen_id,
+            status__in=ACTIVE_ORDER_STATUSES,
+        ).count()
+
+    def list_active_orders_for_canteen(self, canteen_id: UUID) -> list[dict[str, Any]]:
+        orders = PublicOrder.objects.filter(
+            canteen_id=canteen_id,
+            status__in=ACTIVE_ORDER_STATUSES,
+        ).order_by("created_at")
+        return [
+            {
+                "id": o.id,
+                "status": o.status,
+                "prep_time_minutes": o.estimated_prep_duration_minutes,
+                "accepted_at": o.accepted_at,
+                "target_ready_by_time": o.target_ready_by_time,
+                "created_at": o.created_at,
+            }
+            for o in orders
+        ]
 
 class DjangoAuditLogRepository:
     def record_provisioning_event(
@@ -653,7 +931,6 @@ class DjangoAuditLogRepository:
         qs = PublicStrikeAudit.objects.filter(tenant_id=tenant_id).order_by("-created_at")
         if student_id is not None:
             qs = qs.filter(student_id=student_id)
-
         total, items = _paginate_queryset(qs, page, page_size)
         return {
             "count": total,
@@ -675,3 +952,691 @@ class DjangoAuditLogRepository:
                 for item in items
             ],
         }
+
+    def record_security_event(
+        self,
+        *,
+        tenant_id: UUID,
+        canteen_id: UUID,
+        order_id: UUID,
+        actor_id: UUID,
+        action_type: str,
+        attempt_count: int = 0,
+        ip_address: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        PublicOrderSecurityAuditLog.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=tenant_id,
+            canteen_id=canteen_id,
+            order_id=order_id,
+            actor_id=actor_id,
+            action_type=action_type,
+            attempt_count=attempt_count,
+            ip_address=ip_address,
+            metadata=metadata or {},
+            created_at=timezone.now(),
+        )
+
+
+def _serialize_lunch_config(obj: PublicLunchSlotConfig) -> dict[str, Any]:
+    return {
+        "id": obj.id,
+        "tenant_id": obj.tenant_id,
+        "canteen_id": obj.canteen_id,
+        "is_lunch_enabled": obj.is_lunch_enabled,
+        "is_sunday_closed": obj.is_sunday_closed,
+        "slot_mode": obj.slot_mode,
+        "service_start_time": obj.service_start_time,
+        "service_end_time": obj.service_end_time,
+        "slot_duration_minutes": obj.slot_duration_minutes,
+        "custom_slots": list(obj.custom_slots or []),
+        "disabled_slots": list(obj.disabled_slots or []),
+        "slot_capacities": dict(obj.slot_capacities or {}),
+        "default_prep_time_minutes": obj.default_prep_time_minutes,
+        "max_concurrent_orders": obj.max_concurrent_orders,
+        "min_notice_minutes": obj.min_notice_minutes,
+        "order_cutoff_minutes": obj.order_cutoff_minutes,
+    }
+
+
+def _serialize_menu_item(obj: PublicMenuItem) -> dict[str, Any]:
+    return {
+        "id": obj.id,
+        "tenant_id": obj.tenant_id,
+        "canteen_id": obj.canteen_id,
+        "name": obj.name,
+        "price": str(obj.price),
+        "veg_non_veg": obj.veg_non_veg,
+        "category": obj.category,
+        "prep_time_minutes": obj.prep_time_minutes,
+        "gst_rate_percent": str(obj.gst_rate_percent) if obj.gst_rate_percent is not None else None,
+        "hsn_code": obj.hsn_code,
+        "is_special": obj.is_special,
+        "special_tag": obj.special_tag,
+        "special_expires_at": obj.special_expires_at,
+        "inv_product_id": obj.inv_product_id,
+        "is_sold_out": obj.is_sold_out,
+    }
+
+
+def _serialize_inv_product(obj: PublicInvProduct) -> dict[str, Any]:
+    return {
+        "id": obj.id,
+        "tenant_id": obj.tenant_id,
+        "canteen_id": obj.canteen_id,
+        "product_name": obj.product_name,
+        "category": obj.category,
+        "product_type": obj.product_type,
+        "sku": obj.sku,
+        "purchase_price": str(obj.purchase_price) if obj.purchase_price is not None else None,
+        "selling_price": str(obj.selling_price),
+        "current_stock": int(obj.current_stock),
+        "min_stock": int(obj.min_stock),
+    }
+
+
+def _serialize_order(obj: PublicOrder, items: list[PublicOrderItem]) -> dict[str, Any]:
+    return {
+        "id": obj.id,
+        "tenant_id": obj.tenant_id,
+        "canteen_id": obj.canteen_id,
+        "user_id": obj.user_id,
+        "order_number": obj.order_number,
+        "status": obj.status,
+        "pickup_time": obj.pickup_time,
+        "requested_pickup_time": obj.requested_pickup_time,
+        "target_ready_by_time": obj.target_ready_by_time,
+        "accepted_at": obj.accepted_at,
+        "prep_time_minutes": obj.estimated_prep_duration_minutes,
+        "is_takeaway": obj.is_takeaway,
+        "idempotency_key": str(obj.idempotency_key) if obj.idempotency_key else None,
+        "cancellation_reason": obj.cancellation_reason,
+        "total_tax_amount": str(obj.total_tax_amount) if obj.total_tax_amount is not None else "0.00",
+        "created_at": obj.created_at,
+        "items": [
+            {
+                "id": it.id,
+                "menu_item_id": it.menu_item_id,
+                "quantity": it.quantity,
+                "unit_price": str(it.unit_price) if it.unit_price is not None else "0.00",
+            }
+            for it in items
+        ],
+    }
+
+
+class DjangoMenuRepository:
+    def list_menu_items(self, canteen_id: UUID) -> list[dict[str, Any]]:
+        return [
+            _serialize_menu_item(m)
+            for m in PublicMenuItem.objects.filter(canteen_id=canteen_id).order_by("category", "name")
+        ]
+
+    def get_menu_items_by_ids(self, item_ids: list[UUID], *, for_update: bool = False) -> list[dict[str, Any]]:
+        if not item_ids:
+            return []
+        qs = _lock_qs(PublicMenuItem.objects.filter(id__in=item_ids).order_by("id"), for_update)
+        return [_serialize_menu_item(m) for m in qs]
+
+    def upsert_menu_item(
+        self,
+        *,
+        tenant_id: UUID,
+        canteen_id: UUID,
+        item_id: UUID | None,
+        entity: MenuItemEntity,
+    ) -> dict[str, Any]:
+        defaults = {
+            "tenant_id": tenant_id,
+            "canteen_id": canteen_id,
+            "name": entity.name,
+            "price": entity.price,
+            "veg_non_veg": entity.veg_non_veg,
+            "category": entity.category,
+            "prep_time_minutes": entity.prep_time_minutes,
+            "gst_rate_percent": entity.gst_rate_percent,
+            "hsn_code": entity.hsn_code or "996331",
+            "inv_product_id": entity.inv_product_id,
+            "is_sold_out": entity.is_sold_out,
+            "updated_at": timezone.now(),
+        }
+        if item_id is not None:
+            PublicMenuItem.objects.filter(id=item_id, canteen_id=canteen_id).update(**defaults)
+            obj = PublicMenuItem.objects.get(id=item_id)
+        else:
+            obj = PublicMenuItem.objects.create(id=uuid.uuid4(), created_at=timezone.now(), **defaults)
+        return _serialize_menu_item(obj)
+
+    def partial_update_menu_item(
+        self,
+        *,
+        canteen_id: UUID,
+        item_id: UUID,
+        updates: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        updated = PublicMenuItem.objects.filter(id=item_id, canteen_id=canteen_id).update(
+            **updates,
+            updated_at=timezone.now(),
+        )
+        if not updated:
+            return None
+        return _serialize_menu_item(PublicMenuItem.objects.get(id=item_id))
+
+    def delete_menu_item(self, *, canteen_id: UUID, item_id: UUID) -> bool:
+        deleted, _ = PublicMenuItem.objects.filter(id=item_id, canteen_id=canteen_id).delete()
+        return deleted > 0
+
+    def sync_sold_out_for_product(self, *, product_id: UUID, is_sold_out: bool) -> None:
+        PublicMenuItem.objects.filter(inv_product_id=product_id).update(
+            is_sold_out=is_sold_out,
+            updated_at=timezone.now(),
+        )
+
+
+class DjangoInventoryRepository:
+    def list_products(self, canteen_id: UUID) -> list[dict[str, Any]]:
+        return [
+            _serialize_inv_product(p)
+            for p in PublicInvProduct.objects.filter(canteen_id=canteen_id).order_by("product_name")
+        ]
+
+    def create_product(
+        self,
+        *,
+        tenant_id: UUID,
+        canteen_id: UUID,
+        entity: InventoryProductEntity,
+    ) -> dict[str, Any]:
+        now = timezone.now()
+        obj = PublicInvProduct.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=tenant_id,
+            canteen_id=canteen_id,
+            product_name=entity.product_name,
+            category=entity.category,
+            product_type=entity.product_type,
+            sku=entity.sku,
+            purchase_price=entity.purchase_price,
+            selling_price=entity.selling_price,
+            current_stock=entity.current_stock,
+            min_stock=entity.min_stock,
+            created_at=now,
+            updated_at=now,
+        )
+        return _serialize_inv_product(obj)
+
+    def get_products_by_ids(self, product_ids: list[UUID], *, for_update: bool = False) -> list[dict[str, Any]]:
+        if not product_ids:
+            return []
+        qs = _lock_qs(PublicInvProduct.objects.filter(id__in=product_ids).order_by("id"), for_update)
+        return [_serialize_inv_product(p) for p in qs]
+
+    def update_product_stock(self, *, product_id: UUID, new_stock: int) -> dict[str, Any]:
+        PublicInvProduct.objects.filter(id=product_id).update(
+            current_stock=new_stock,
+            updated_at=timezone.now(),
+        )
+        return _serialize_inv_product(PublicInvProduct.objects.get(id=product_id))
+
+    def append_transaction(
+        self,
+        *,
+        tenant_id: UUID,
+        canteen_id: UUID,
+        product_id: UUID,
+        transaction_type: str,
+        quantity: int,
+        notes: str,
+        created_by: UUID,
+    ) -> dict[str, Any]:
+        obj = PublicInvTransaction.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=tenant_id,
+            canteen_id=canteen_id,
+            product_id=product_id,
+            transaction_type=transaction_type,
+            quantity=quantity,
+            notes=notes,
+            created_by=created_by,
+            created_at=timezone.now(),
+        )
+        return {
+            "id": obj.id,
+            "product_id": obj.product_id,
+            "transaction_type": obj.transaction_type,
+            "quantity": obj.quantity,
+            "notes": obj.notes,
+            "created_by": obj.created_by,
+            "created_at": obj.created_at,
+        }
+
+    def list_ledger(
+        self,
+        *,
+        canteen_id: UUID,
+        product_id: UUID | None,
+        page: int,
+        page_size: int,
+    ) -> dict[str, Any]:
+        qs = PublicInvTransaction.objects.filter(canteen_id=canteen_id).order_by("-created_at")
+        if product_id is not None:
+            qs = qs.filter(product_id=product_id)
+        total, items = _paginate_queryset(qs, page, page_size)
+        return {
+            "count": total,
+            "page": page,
+            "page_size": page_size,
+            "results": [
+                {
+                    "id": tx.id,
+                    "product_id": tx.product_id,
+                    "transaction_type": tx.transaction_type,
+                    "quantity": tx.quantity,
+                    "notes": tx.notes,
+                    "created_by": tx.created_by,
+                    "created_at": tx.created_at,
+                }
+                for tx in items
+            ],
+        }
+
+    def upsert_daily_food(
+        self,
+        *,
+        tenant_id: UUID,
+        canteen_id: UUID,
+        product_id: UUID,
+        record_date: date,
+        opening_quantity: int,
+        sold_quantity: int,
+        wasted_quantity: int,
+    ) -> dict[str, Any]:
+        obj, _ = PublicInvDailyFood.objects.update_or_create(
+            product_id=product_id,
+            record_date=record_date,
+            defaults={
+                "tenant_id": tenant_id,
+                "canteen_id": canteen_id,
+                "opening_quantity": opening_quantity,
+                "sold_quantity": sold_quantity,
+                "wasted_quantity": wasted_quantity,
+                "updated_at": timezone.now(),
+            },
+        )
+        return {
+            "id": obj.id,
+            "product_id": obj.product_id,
+            "record_date": obj.record_date.isoformat(),
+            "opening_quantity": obj.opening_quantity,
+            "sold_quantity": obj.sold_quantity,
+            "wasted_quantity": obj.wasted_quantity,
+        }
+
+
+class DjangoOrderRepository:
+    def get_by_idempotency_key(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: UUID,
+        idempotency_key: str,
+    ) -> dict[str, Any] | None:
+        order = PublicOrder.objects.filter(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            idempotency_key=idempotency_key,
+        ).first()
+        if order is None:
+            return None
+        items = list(PublicOrderItem.objects.filter(order_id=order.id))
+        return _serialize_order(order, items)
+
+    def get_order_by_id(self, order_id: UUID, *, for_update: bool = False) -> dict[str, Any] | None:
+        qs = _lock_qs(PublicOrder.objects.filter(id=order_id), for_update)
+        order = qs.first()
+        if order is None:
+            return None
+        items = list(PublicOrderItem.objects.filter(order_id=order.id))
+        return _serialize_order(order, items)
+
+    def list_active_orders_for_user(self, *, tenant_id: UUID, user_id: UUID) -> list[dict[str, Any]]:
+        orders = list(
+            PublicOrder.objects.filter(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                status__in=ACTIVE_ORDER_STATUSES,
+            ).order_by("-created_at")
+        )
+        if not orders:
+            return []
+        order_ids = [o.id for o in orders]
+        items_by_order: dict[UUID, list[PublicOrderItem]] = {}
+        for it in PublicOrderItem.objects.filter(order_id__in=order_ids):
+            items_by_order.setdefault(it.order_id, []).append(it)
+        return [_serialize_order(o, items_by_order.get(o.id, [])) for o in orders]
+
+    def next_daily_order_number(self, *, canteen_id: UUID, order_date: date) -> int:
+        cid_val = canteen_id.hex if connection.vendor == "sqlite" else str(canteen_id)
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO canteen_daily_sequences (canteen_id, seq_date, last_value)
+                VALUES (%s, %s, 1)
+                ON CONFLICT (canteen_id, seq_date)
+                DO UPDATE SET last_value = canteen_daily_sequences.last_value + 1
+                RETURNING last_value
+                """,
+                [cid_val, order_date.isoformat()],
+            )
+            row = cursor.fetchone()
+            return int(row[0])
+
+    def create_order_with_items(
+        self,
+        *,
+        tenant_id: UUID,
+        canteen_id: UUID,
+        user_id: UUID,
+        order_number: int,
+        pickup_time: str,
+        requested_pickup_time: str,
+        target_ready_by_time: datetime,
+        prep_time_minutes: int,
+        is_takeaway: bool,
+        idempotency_key: str,
+        subtotal_amount: Decimal,
+        total_tax_amount: Decimal,
+        total_amount: Decimal,
+        items: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        now = timezone.now()
+        order = PublicOrder.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=tenant_id,
+            canteen_id=canteen_id,
+            user_id=user_id,
+            order_number=order_number,
+            status="PLACED",
+            pickup_time=pickup_time,
+            requested_pickup_time=target_ready_by_time,
+            estimated_prep_duration_minutes=prep_time_minutes,
+            target_ready_by_time=target_ready_by_time,
+            is_takeaway=is_takeaway,
+            idempotency_key=UUID(idempotency_key),
+            total_tax_amount=total_tax_amount,
+            created_at=now,
+        )
+        created_items = [
+            PublicOrderItem.objects.create(
+                id=uuid.uuid4(),
+                order_id=order.id,
+                menu_item_id=it["menu_item_id"],
+                quantity=it["quantity"],
+                unit_price=it["unit_price"],
+            )
+            for it in items
+        ]
+        result = _serialize_order(order, created_items)
+        result["subtotal_amount"] = str(subtotal_amount)
+        result["total_amount"] = str(total_amount)
+        return result
+
+    def update_order_status(
+        self,
+        *,
+        order_id: UUID,
+        status: str,
+        cancellation_reason: str | None = None,
+    ) -> dict[str, Any]:
+        updates: dict[str, Any] = {"status": status}
+        if cancellation_reason is not None:
+            updates["cancellation_reason"] = cancellation_reason
+        PublicOrder.objects.filter(id=order_id).update(**updates)
+        return self.get_order_by_id(order_id)  # type: ignore[return-value]
+
+    def get_otp_challenge(self, order_id: UUID, *, for_update: bool = False) -> dict[str, Any] | None:
+        qs = _lock_qs(
+            PublicOrderOtpChallenge.objects.filter(order_id=order_id, status="ACTIVE").order_by("-created_at"),
+            for_update,
+        )
+        obj = qs.first()
+        if obj is None:
+            return None
+        return {
+            "id": obj.id,
+            "order_id": obj.order_id,
+            "otp_hash": obj.otp_hash,
+            "attempts": obj.attempts,
+            "max_attempts": obj.max_attempts,
+            "expires_at": obj.expires_at,
+            "resend_available_at": obj.resend_available_at,
+        }
+
+    def upsert_otp_challenge(
+        self,
+        *,
+        tenant_id: UUID,
+        canteen_id: UUID,
+        user_id: UUID,
+        order_id: UUID,
+        otp_hash: str,
+        expires_at: datetime,
+        resend_available_at: datetime,
+        max_attempts: int,
+    ) -> dict[str, Any]:
+        existing = PublicOrderOtpChallenge.objects.filter(order_id=order_id, status="ACTIVE").first()
+        if existing is not None:
+            existing.otp_hash = otp_hash
+            existing.attempts = 0
+            existing.max_attempts = max_attempts
+            existing.expires_at = expires_at
+            existing.resend_available_at = resend_available_at
+            existing.save(update_fields=["otp_hash", "attempts", "max_attempts", "expires_at", "resend_available_at"])
+            obj = existing
+        else:
+            obj = PublicOrderOtpChallenge.objects.create(
+                id=uuid.uuid4(),
+                tenant_id=tenant_id,
+                canteen_id=canteen_id,
+                user_id=user_id,
+                order_id=order_id,
+                otp_hash=otp_hash,
+                attempts=0,
+                max_attempts=max_attempts,
+                expires_at=expires_at,
+                resend_available_at=resend_available_at,
+                status="ACTIVE",
+                created_at=timezone.now(),
+            )
+        return {
+            "id": obj.id,
+            "order_id": obj.order_id,
+            "expires_at": obj.expires_at,
+            "resend_available_at": obj.resend_available_at,
+        }
+
+
+class DjangoFavoriteRepository:
+    def list_favorites(self, *, tenant_id: UUID, user_id: UUID) -> list[dict[str, Any]]:
+        rows = PublicUserFavorite.objects.filter(tenant_id=tenant_id, user_id=user_id).order_by("-created_at")
+        return [
+            {
+                "id": f.id,
+                "favorite_type": f.favorite_type,
+                "canteen_id": f.canteen_id,
+                "menu_item_id": f.menu_item_id,
+                "preset_name": f.preset_name,
+                "preset_items": list(f.preset_items or []),
+                "created_at": f.created_at,
+            }
+            for f in rows
+        ]
+
+    def get_favorite_by_id(self, *, favorite_id: UUID, user_id: UUID) -> dict[str, Any] | None:
+        f = PublicUserFavorite.objects.filter(id=favorite_id, user_id=user_id).first()
+        if f is None:
+            return None
+        return {
+            "id": f.id,
+            "tenant_id": f.tenant_id,
+            "favorite_type": f.favorite_type,
+            "canteen_id": f.canteen_id,
+            "menu_item_id": f.menu_item_id,
+            "preset_name": f.preset_name,
+            "preset_items": list(f.preset_items or []),
+        }
+
+    def create_favorite(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: UUID,
+        favorite_type: str,
+        canteen_id: UUID,
+        menu_item_id: UUID | None,
+        preset_name: str | None,
+        preset_items: list[dict[str, Any]] | None,
+    ) -> dict[str, Any]:
+        serialized_preset = [
+            {"menu_item_id": str(it["menu_item_id"]), "quantity": int(it.get("quantity", 1))}
+            for it in (preset_items or [])
+        ]
+        f = PublicUserFavorite.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=tenant_id,
+            user_id=user_id,
+            favorite_type=favorite_type,
+            canteen_id=canteen_id,
+            menu_item_id=menu_item_id,
+            preset_name=preset_name,
+            preset_items=serialized_preset,
+            created_at=timezone.now(),
+        )
+        return {
+            "id": f.id,
+            "favorite_type": f.favorite_type,
+            "canteen_id": f.canteen_id,
+            "menu_item_id": f.menu_item_id,
+            "preset_name": f.preset_name,
+            "preset_items": list(f.preset_items or []),
+            "created_at": f.created_at,
+        }
+
+    def delete_favorite(self, *, favorite_id: UUID, user_id: UUID) -> bool:
+        deleted, _ = PublicUserFavorite.objects.filter(id=favorite_id, user_id=user_id).delete()
+        return deleted > 0
+
+
+class DjangoReviewRepository:
+    def list_reviews_for_canteen(self, *, canteen_id: UUID, unanswered_only: bool) -> list[dict[str, Any]]:
+        order_ids = PublicOrder.objects.filter(canteen_id=canteen_id).values_list("id", flat=True)
+        qs = PublicItemReview.objects.filter(order_id__in=order_ids).order_by("-created_at")
+        if unanswered_only:
+            qs = qs.filter(admin_reply__isnull=True)
+        return [
+            {
+                "id": r.id,
+                "order_id": r.order_id,
+                "menu_item_id": r.menu_item_id,
+                "user_id": r.user_id,
+                "rating": r.rating,
+                "feedback_text": r.feedback_text,
+                "admin_reply": r.admin_reply,
+                "created_at": r.created_at,
+            }
+            for r in qs
+        ]
+
+    def get_review_by_id(self, review_id: UUID) -> dict[str, Any] | None:
+        r = PublicItemReview.objects.filter(id=review_id).first()
+        if r is None:
+            return None
+        canteen_id = PublicOrder.objects.filter(id=r.order_id).values_list("canteen_id", flat=True).first()
+        return {
+            "id": r.id,
+            "tenant_id": r.tenant_id,
+            "canteen_id": canteen_id,
+            "order_id": r.order_id,
+            "menu_item_id": r.menu_item_id,
+            "user_id": r.user_id,
+            "rating": r.rating,
+            "feedback_text": r.feedback_text,
+            "admin_reply": r.admin_reply,
+        }
+
+    def existing_review_item_ids(self, *, order_id: UUID) -> set[UUID]:
+        return set(PublicItemReview.objects.filter(order_id=order_id).values_list("menu_item_id", flat=True))
+
+    def create_reviews(
+        self,
+        *,
+        tenant_id: UUID,
+        canteen_id: UUID,
+        order_id: UUID,
+        user_id: UUID,
+        reviews: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        now = timezone.now()
+        created = []
+        for r in reviews:
+            obj = PublicItemReview.objects.create(
+                id=uuid.uuid4(),
+                tenant_id=tenant_id,
+                order_id=order_id,
+                menu_item_id=r["menu_item_id"],
+                user_id=user_id,
+                rating=r["rating"],
+                feedback_text=r["feedback_text"],
+                created_at=now,
+            )
+            created.append(
+                {
+                    "id": obj.id,
+                    "order_id": obj.order_id,
+                    "menu_item_id": obj.menu_item_id,
+                    "rating": obj.rating,
+                    "feedback_text": obj.feedback_text,
+                    "created_at": obj.created_at,
+                }
+            )
+        return created
+
+    def save_admin_reply(
+        self,
+        *,
+        review_id: UUID,
+        admin_reply: str,
+    ) -> dict[str, Any]:
+        PublicItemReview.objects.filter(id=review_id).update(admin_reply=admin_reply)
+        return self.get_review_by_id(review_id)  # type: ignore[return-value]
+
+
+class DjangoNotificationRepository:
+    def create_notification(
+        self,
+        *,
+        user_id: UUID,
+        order_id: UUID | None,
+        order_number: int | None,
+        status: str,
+        title: str,
+        message: str,
+    ) -> dict[str, Any]:
+        obj = PublicUserNotification.objects.create(
+            id=f"notif_{uuid.uuid4().hex}",
+            user_id=user_id,
+            order_id=order_id,
+            order_number=order_number,
+            status=status,
+            title=title,
+            message=message,
+            read=False,
+            created_at=timezone.now(),
+        )
+        return {"id": obj.id, "title": obj.title, "status": obj.status}
+
+    def list_user_device_tokens(self, *, user_id: UUID) -> list[str]:
+        return list(
+            PublicUserDevice.objects.filter(user_id=user_id, is_active=True).values_list("push_token", flat=True)
+        )

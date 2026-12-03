@@ -1,4 +1,4 @@
-"""URL routing for PRD 5B and PRD 4B (/api/v1/) with optional trailing slash support."""
+"""URL routing for PRD 5B, PRD 4B, PRD 3B, and PRD 1B (/api/v1/) with optional trailing slash support."""
 
 from __future__ import annotations
 
@@ -21,28 +21,38 @@ from interface.api.v1.uni_admin.canteen_views import (
     CanteenListCreateView,
 )
 from interface.api.v1.uni_admin.tenant_settings_views import CurrentTenantSettingsView
-from interface.v1.canteen_admin.config_views import CanteenScheduleView, CanteenTaxConfigView
-from interface.v1.canteen_admin.feedback_noshow_views import (
-    CanteenReviewListView,
-    MarkOrderNoShowView,
-    ReplyReviewView,
-)
-from interface.v1.canteen_admin.inventory_views import (
-    DailyFoodRecordView,
-    InventoryLedgerView,
-    InventoryMovementCreateView,
-    InventoryProductListCreateView,
-)
-from interface.v1.canteen_admin.menu_views import CanteenMenuDetailView, CanteenMenuListCreateView
-from interface.v1.canteen_admin.staff_views import CanteenStaffListView, ProvisionStaffView
 from interface.v1.views import (
+    ActiveOrdersView,
+    CancelOrderView,
+    CanteenInventoryDailyFoodView,
+    CanteenInventoryLedgerView,
+    CanteenInventoryMovementsView,
+    CanteenInventoryProductsView,
+    CanteenMenuItemDetailView,
+    CanteenMenuItemsView,
+    CanteenQueueStatusView,
+    CanteenScheduleView,
+    CanteenSlotsView,
+    CanteenStaffListView,
+    CanteenTaxConfigView,
+    FavoriteDetailView,
+    FavoritesListCreateView,
+    MarkOrderNoShowView,
+    OrderPlaceView,
     PlatformMetricsView,
+    ProvisionCanteenStaffView,
+    ProvisionUniAdminView,
+    RegisterDeviceView,
+    ReorderExecuteView,
+    ReorderPreviewView,
+    RequestCollectionOTPView,
+    ReviewReplyView,
+    ReviewsView,
     TenantDeleteView,
     TenantListCreateView,
     TenantSettingsUpdateView,
     TenantStatusToggleView,
     UniAdminListView,
-    ProvisionUniAdminView,
 )
 
 app_name = "v1"
@@ -53,6 +63,7 @@ _ITEM_UUID = r"(?P<item_id>[0-9a-fA-F-]{36})"
 _REVIEW_UUID = r"(?P<review_id>[0-9a-fA-F-]{36})"
 _ORDER_UUID = r"(?P<order_id>[0-9a-fA-F-]{36})"
 _USER_UUID = r"(?P<user_id>[0-9a-fA-F-]{36})"
+_FAV_UUID = r"(?P<favorite_id>[0-9a-fA-F-]{36})"
 
 urlpatterns = [
     # PRD 5B Super Admin Control Plane
@@ -63,19 +74,19 @@ urlpatterns = [
     re_path(rf"^tenants/{_UUID}/?$", TenantDeleteView.as_view(), name="tenant-delete"),
     re_path(r"^accounts/uni-admins/?$", UniAdminListView.as_view(), name="uni-admins-list"),
     re_path(r"^accounts/provision-uni-admin/?$", ProvisionUniAdminView.as_view(), name="provision-uni-admin"),
-    # PRD 3B: Canteen Administration Backend
-    re_path(rf"^canteens/{_CANTEEN_UUID}/items/?$", CanteenMenuListCreateView.as_view(), name="canteen-items"),
-    re_path(rf"^canteens/{_CANTEEN_UUID}/items/{_ITEM_UUID}/?$", CanteenMenuDetailView.as_view(), name="canteen-item-detail"),
-    re_path(rf"^canteens/{_CANTEEN_UUID}/inventory/products/?$", InventoryProductListCreateView.as_view(), name="canteen-inv-products"),
-    re_path(rf"^canteens/{_CANTEEN_UUID}/inventory/ledger/?$", InventoryLedgerView.as_view(), name="canteen-inv-ledger"),
-    re_path(rf"^canteens/{_CANTEEN_UUID}/inventory/movements/?$", InventoryMovementCreateView.as_view(), name="canteen-inv-movements"),
-    re_path(rf"^canteens/{_CANTEEN_UUID}/inventory/daily-food/?$", DailyFoodRecordView.as_view(), name="canteen-inv-daily-food"),
+    # PRD 3B: Canteen Administration Backend (v2 schema compliant)
+    re_path(rf"^canteens/{_CANTEEN_UUID}/items/?$", CanteenMenuItemsView.as_view(), name="canteen-items"),
+    re_path(rf"^canteens/{_CANTEEN_UUID}/items/{_ITEM_UUID}/?$", CanteenMenuItemDetailView.as_view(), name="canteen-item-detail"),
+    re_path(rf"^canteens/{_CANTEEN_UUID}/inventory/products/?$", CanteenInventoryProductsView.as_view(), name="canteen-inv-products"),
+    re_path(rf"^canteens/{_CANTEEN_UUID}/inventory/ledger/?$", CanteenInventoryLedgerView.as_view(), name="canteen-inv-ledger"),
+    re_path(rf"^canteens/{_CANTEEN_UUID}/inventory/movements/?$", CanteenInventoryMovementsView.as_view(), name="canteen-inv-movements"),
+    re_path(rf"^canteens/{_CANTEEN_UUID}/inventory/daily-food/?$", CanteenInventoryDailyFoodView.as_view(), name="canteen-inv-daily-food"),
     re_path(rf"^canteens/{_CANTEEN_UUID}/schedule/?$", CanteenScheduleView.as_view(), name="canteen-schedule"),
     re_path(rf"^canteens/{_CANTEEN_UUID}/tax-config/?$", CanteenTaxConfigView.as_view(), name="canteen-tax-config"),
     re_path(r"^accounts/staff/?$", CanteenStaffListView.as_view(), name="canteen-staff-list"),
-    re_path(r"^accounts/provision-staff/?$", ProvisionStaffView.as_view(), name="canteen-provision-staff"),
-    re_path(r"^reviews/?$", CanteenReviewListView.as_view(), name="canteen-reviews-list"),
-    re_path(rf"^reviews/{_REVIEW_UUID}/reply/?$", ReplyReviewView.as_view(), name="canteen-review-reply"),
+    re_path(r"^accounts/provision-staff/?$", ProvisionCanteenStaffView.as_view(), name="canteen-provision-staff"),
+    re_path(r"^reviews/?$", ReviewsView.as_view(), name="reviews"),
+    re_path(rf"^reviews/{_REVIEW_UUID}/reply/?$", ReviewReplyView.as_view(), name="canteen-review-reply"),
     re_path(rf"^orders/{_ORDER_UUID}/no-show/?$", MarkOrderNoShowView.as_view(), name="canteen-order-no-show"),
     # Shared / PRD 4B University Governance (Unified audit views preserve 5B SUPER_ADMIN + 4B UNI_ADMIN)
     re_path(r"^accounts/me/?$", AccountMeView.as_view(), name="accounts-me"),
@@ -89,4 +100,16 @@ urlpatterns = [
     re_path(r"^audit/provisioning/?$", UnifiedProvisioningAuditView.as_view(), name="audit-provisioning"),
     re_path(r"^audit/strikes/?$", UniStrikeAuditView.as_view(), name="audit-strikes"),
     re_path(r"^audit/security/?$", UnifiedSecurityAuditView.as_view(), name="audit-security"),
+    # PRD 1B Consumer Backend
+    re_path(r"^accounts/devices/?$", RegisterDeviceView.as_view(), name="accounts-devices"),
+    re_path(rf"^canteens/{_CANTEEN_UUID}/slots/?$", CanteenSlotsView.as_view(), name="canteen-slots"),
+    re_path(rf"^canteens/{_CANTEEN_UUID}/queue-status/?$", CanteenQueueStatusView.as_view(), name="canteen-queue-status"),
+    re_path(r"^favorites/?$", FavoritesListCreateView.as_view(), name="favorites-list-create"),
+    re_path(rf"^favorites/{_FAV_UUID}/?$", FavoriteDetailView.as_view(), name="favorite-detail"),
+    re_path(r"^orders/reorder/preview/?$", ReorderPreviewView.as_view(), name="orders-reorder-preview"),
+    re_path(r"^orders/reorder/?$", ReorderExecuteView.as_view(), name="orders-reorder"),
+    re_path(r"^orders/active/?$", ActiveOrdersView.as_view(), name="orders-active"),
+    re_path(rf"^orders/{_ORDER_UUID}/cancel/?$", CancelOrderView.as_view(), name="order-cancel"),
+    re_path(rf"^orders/{_ORDER_UUID}/request-otp/?$", RequestCollectionOTPView.as_view(), name="order-request-otp"),
+    re_path(r"^orders/?$", OrderPlaceView.as_view(), name="orders-place"),
 ]

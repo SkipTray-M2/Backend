@@ -48,15 +48,27 @@ def _uni_ddl_statements(is_postgres: bool) -> list[str]:
     dt_type = "TIMESTAMPTZ" if is_postgres else "TEXT"
     json_type = "JSONB" if is_postgres else "TEXT"
     arr_default = "'[]'::jsonb" if is_postgres else "'[]'"
+    obj_default = "'{}'::jsonb" if is_postgres else "'{}'"
     return [
         f"""
         CREATE TABLE IF NOT EXISTS lunch_slot_configs (
             id {uuid_type} PRIMARY KEY,
-            tenant_id {uuid_type} NOT NULL,
+            tenant_id {uuid_type} NULL,
             canteen_id {uuid_type} NOT NULL UNIQUE,
+            service_start_time TEXT NOT NULL DEFAULT '12:00',
+            service_end_time TEXT NOT NULL DEFAULT '14:00',
+            slot_duration_minutes INTEGER NOT NULL DEFAULT 15,
+            min_notice_minutes INTEGER NOT NULL DEFAULT 30,
+            is_lunch_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+            is_sunday_closed BOOLEAN NOT NULL DEFAULT TRUE,
+            disabled_slots {json_type} NOT NULL DEFAULT {arr_default},
+            slot_capacities {json_type} NOT NULL DEFAULT {obj_default},
+            custom_slots {json_type} NOT NULL DEFAULT {arr_default},
+            default_prep_time_minutes INTEGER NULL DEFAULT 10,
+            max_concurrent_orders INTEGER NULL DEFAULT 15,
+            order_cutoff_minutes INTEGER NULL DEFAULT 15,
             slot_mode TEXT NOT NULL DEFAULT 'FIXED',
-            timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata',
-            slots {json_type} NOT NULL DEFAULT {arr_default},
+            created_at {dt_type} NOT NULL,
             updated_at {dt_type} NOT NULL
         )
         """,

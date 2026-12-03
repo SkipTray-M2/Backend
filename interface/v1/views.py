@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 from uuid import UUID
 
 from django.conf import settings
@@ -9,7 +10,11 @@ from rest_framework import status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from application.accounts.use_cases import ProvisionTenantAdminCommand
+from application.accounts.use_cases import (
+    ProvisionCanteenStaffCommand,
+    ProvisionTenantAdminCommand,
+)
+from application.orders.consumer_use_cases import OrderItemInput, PlaceOrderCommand
 from application.tenants.use_cases import (
     CreateTenantCommand,
     DeleteTenantCommand,
@@ -18,12 +23,33 @@ from application.tenants.use_cases import (
 )
 from domain.common.exceptions import ValidationDomainException
 from infrastructure.auth.authentication import SupabaseJWTAuthentication
-from infrastructure.auth.permissions import IsSuperAdmin
+from infrastructure.auth.permissions import (
+    HasCompletedPasswordSetup,
+    IsCanteenAdmin,
+    IsStudentOrTeacher,
+    IsSuperAdmin,
+    ResolveTenantPermission,
+)
 from interface.v1.container import build_use_cases
 from interface.v1.exceptions import v1_exception_handler
 from interface.v1.serializers import (
+    CancelOrderSerializer,
+    CanteenTaxConfigSerializer,
+    CreateFavoriteSerializer,
     CreateTenantSerializer,
+    DailyFoodSerializer,
+    InvProductSerializer,
+    LunchSlotConfigSerializer,
+    MenuItemSerializer,
+    PlaceOrderSerializer,
+    ProvisionStaffSerializer,
     ProvisionUniAdminSerializer,
+    RegisterDeviceSerializer,
+    ReorderExecuteSerializer,
+    ReorderPreviewSerializer,
+    ReviewReplySerializer,
+    StockMovementSerializer,
+    SubmitReviewsSerializer,
     ToggleTenantStatusSerializer,
     UpdateTenantSettingsSerializer,
 )
@@ -75,11 +101,19 @@ def _parse_int(raw: str | None, default: int, field_name: str) -> int:
         raise ValidationDomainException(f"Invalid integer for '{field_name}'.", code="INVALID_INTEGER") from exc
 
 
-class BaseSuperAdminAPIView(APIView):
-    """Base view enforcing SupabaseJWTAuthentication, IsSuperAdmin, and { error, code } handling."""
+def _parse_optional_date(raw: str | None, field_name: str) -> date | None:
+    if raw is None or not raw.strip():
+        return None
+    try:
+        return date.fromisoformat(raw.strip())
+    except ValueError as exc:
+        raise ValidationDomainException(f"Invalid ISO date for '{field_name}'.", code="INVALID_DATE") from exc
+
+
+class _BaseV1APIView(APIView):
+    """Shared authentication and { error, code } exception handling for /api/v1/."""
 
     authentication_classes = [SupabaseJWTAuthentication]
-    permission_classes = [IsSuperAdmin]
 
     def get_exception_handler(self):
         return v1_exception_handler
@@ -89,6 +123,24 @@ class BaseSuperAdminAPIView(APIView):
             return super().dispatch(request, *args, **kwargs)
         except Exception as exc:
             return v1_exception_handler(exc, {"view": self, "request": request})
+
+
+class BaseSuperAdminAPIView(_BaseV1APIView):
+    """Base view enforcing IsSuperAdmin."""
+
+    permission_classes = [IsSuperAdmin]
+
+
+class BaseConsumerAPIView(_BaseV1APIView):
+    """Base view enforcing tenant resolution, password setup, and STUDENT/TEACHER role."""
+
+    permission_classes = [ResolveTenantPermission, HasCompletedPasswordSetup, IsStudentOrTeacher]
+
+
+class BaseCanteenAdminAPIView(_BaseV1APIView):
+    """Base view enforcing tenant resolution, password setup, and CANTEEN_ADMIN role + canteen scope."""
+
+    permission_classes = [ResolveTenantPermission, HasCompletedPasswordSetup, IsCanteenAdmin]
 
 
 class SuperAdminMeView(BaseSuperAdminAPIView):
@@ -243,3 +295,372 @@ class SecurityAuditLogView(BaseSuperAdminAPIView):
             page_size=_parse_int(request.GET.get("page_size"), 25, "page_size"),
         )
         return Response(data, status=status.HTTP_200_OK)
+
+
+# --- PRD 1B (Consumer) Views ---
+
+
+class CanteenSlotsView(BaseConsumerAPIView):
+    def get(self, request, canteen_id: str):
+        uc = build_use_cases()["get_canteen_slots"]
+        data = uc.execute(
+            tenant_id=request.tenant.id,
+            canteen_id=_parse_uuid(canteen_id, "canteen_id"),
+            prep_minutes=_parse_int(request.GET.get("prep_minutes"), 10, "prep_minutes"),
+            target_date=_parse_optional_date(request.GET.get("date"), "date"),
+        )
+        return Response(data, status=status.HTTP_200_OK)
+
+
+class CanteenQueueStatusView(BaseConsumerAPIView):
+    def get(self, request, canteen_id: str):
+        uc = build_use_cases()["get_canteen_queue_status"]
+        data = uc.execute(
+            tenant_id=request.tenant.id,
+            canteen_id=_parse_uuid(canteen_id, "canteen_id"),
+        )
+        return Response(data, status=status.HTTP_200_OK)
+
+
+class FavoritesListCreateView(BaseConsumerAPIView):
+    def get(self, request):
+        uc = build_use_cases()["list_favorites"]
+        data = uc.execute(tenant_id=request.tenant.id, user_id=request.user.id)
+        return Response({"results": data}, status=status.HTTP_200_OK)
+
+    def post(self, request):
+        serializer = CreateFavoriteSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        uc = build_use_cases()["add_favorite"]
+        created = uc.execute(
+            tenant_id=request.tenant.id,
+            user_id=request.user.id,
+            **serializer.validated_data,
+        )
+        return Response(created, status=status.HTTP_201_CREATED)
+
+    def delete(self, request):
+        raw_id = request.GET.get("id") or (request.data.get("id") if isinstance(request.data, dict) else None)
+        fav_id = _parse_uuid(raw_id or "", "id")
+        uc = build_use_cases()["delete_favorite"]
+        uc.execute(user_id=request.user.id, favorite_id=fav_id)
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class FavoriteDetailView(BaseConsumerAPIView):
+    def delete(self, request, favorite_id: str):
+        uc = build_use_cases()["delete_favorite"]
+        uc.execute(user_id=request.user.id, favorite_id=_parse_uuid(favorite_id, "favorite_id"))
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class OrderPlaceView(BaseConsumerAPIView):
+    def post(self, request):
+        serializer = PlaceOrderSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        v = serializer.validated_data
+        uc = build_use_cases()["place_order"]
+        created = uc.execute(
+            PlaceOrderCommand(
+                tenant_id=request.tenant.id,
+                user_id=request.user.id,
+                canteen_id=v["canteen_id"],
+                pickup_time=v["pickup_time"],
+                requested_pickup_time=v["requested_pickup_time"] or v["pickup_time"],
+                is_takeaway=v["is_takeaway"],
+                idempotency_key=v["idempotency_key"],
+                items=[
+                    OrderItemInput(menu_item_id=it["menu_item_id"], quantity=it["quantity"])
+                    for it in v["items"]
+                ],
+            )
+        )
+        return Response(created, status=status.HTTP_201_CREATED)
+
+
+class ReorderPreviewView(BaseConsumerAPIView):
+    def post(self, request):
+        serializer = ReorderPreviewSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        uc = build_use_cases()["reorder_preview"]
+        data = uc.execute(
+            tenant_id=request.tenant.id,
+            user_id=request.user.id,
+            **serializer.validated_data,
+        )
+        return Response(data, status=status.HTTP_200_OK)
+
+
+class ReorderExecuteView(BaseConsumerAPIView):
+    def post(self, request):
+        serializer = ReorderExecuteSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        uc = build_use_cases()["reorder_execute"]
+        created = uc.execute(
+            tenant_id=request.tenant.id,
+            user_id=request.user.id,
+            **serializer.validated_data,
+        )
+        return Response(created, status=status.HTTP_201_CREATED)
+
+
+class ActiveOrdersView(BaseConsumerAPIView):
+    def get(self, request):
+        uc = build_use_cases()["list_active_orders"]
+        data = uc.execute(tenant_id=request.tenant.id, user_id=request.user.id)
+        return Response({"results": data}, status=status.HTTP_200_OK)
+
+
+class CancelOrderView(BaseConsumerAPIView):
+    def post(self, request, order_id: str):
+        serializer = CancelOrderSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        uc = build_use_cases()["cancel_order"]
+        updated = uc.execute(
+            tenant_id=request.tenant.id,
+            user_id=request.user.id,
+            order_id=_parse_uuid(order_id, "order_id"),
+            cancellation_reason=serializer.validated_data.get("cancellation_reason"),
+        )
+        return Response(updated, status=status.HTTP_200_OK)
+
+
+class RequestCollectionOTPView(BaseConsumerAPIView):
+    def post(self, request, order_id: str):
+        uc = build_use_cases()["request_collection_otp"]
+        data = uc.execute(
+            tenant_id=request.tenant.id,
+            user_id=request.user.id,
+            order_id=_parse_uuid(order_id, "order_id"),
+            ip_address=_client_ip(request),
+        )
+        return Response(data, status=status.HTTP_200_OK)
+
+
+class RegisterDeviceView(BaseConsumerAPIView):
+    def post(self, request):
+        serializer = RegisterDeviceSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        uc = build_use_cases()["register_device"]
+        data = uc.execute(
+            tenant_id=request.tenant.id,
+            user_id=request.user.id,
+            **serializer.validated_data,
+        )
+        return Response(data, status=status.HTTP_200_OK)
+
+
+# --- PRD 3B (Canteen Admin) Views ---
+
+
+class CanteenMenuItemsView(BaseCanteenAdminAPIView):
+    def get(self, request, canteen_id: str):
+        uc = build_use_cases()["list_menu_items"]
+        data = uc.execute(canteen_id=_parse_uuid(canteen_id, "canteen_id"))
+        return Response({"results": data}, status=status.HTTP_200_OK)
+
+    def post(self, request, canteen_id: str):
+        serializer = MenuItemSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        uc = build_use_cases()["upsert_menu_item"]
+        created = uc.execute(
+            tenant_id=request.tenant.id,
+            canteen_id=_parse_uuid(canteen_id, "canteen_id"),
+            item_id=None,
+            payload=serializer.validated_data,
+        )
+        return Response(created, status=status.HTTP_201_CREATED)
+
+
+class CanteenMenuItemDetailView(BaseCanteenAdminAPIView):
+    def patch(self, request, canteen_id: str, item_id: str):
+        serializer = MenuItemSerializer(data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        uc = build_use_cases()["upsert_menu_item"]
+        updated = uc.execute(
+            tenant_id=request.tenant.id,
+            canteen_id=_parse_uuid(canteen_id, "canteen_id"),
+            item_id=_parse_uuid(item_id, "item_id"),
+            payload=serializer.validated_data,
+            partial=True,
+        )
+        return Response(updated, status=status.HTTP_200_OK)
+
+    def delete(self, request, canteen_id: str, item_id: str):
+        uc = build_use_cases()["delete_menu_item"]
+        uc.execute(
+            canteen_id=_parse_uuid(canteen_id, "canteen_id"),
+            item_id=_parse_uuid(item_id, "item_id"),
+        )
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class CanteenInventoryProductsView(BaseCanteenAdminAPIView):
+    def get(self, request, canteen_id: str):
+        uc = build_use_cases()["list_inventory_products"]
+        data = uc.execute(canteen_id=_parse_uuid(canteen_id, "canteen_id"))
+        return Response({"results": data}, status=status.HTTP_200_OK)
+
+    def post(self, request, canteen_id: str):
+        serializer = InvProductSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        uc = build_use_cases()["create_inventory_product"]
+        created = uc.execute(
+            tenant_id=request.tenant.id,
+            canteen_id=_parse_uuid(canteen_id, "canteen_id"),
+            **serializer.validated_data,
+        )
+        return Response(created, status=status.HTTP_201_CREATED)
+
+
+class CanteenInventoryLedgerView(BaseCanteenAdminAPIView):
+    def get(self, request, canteen_id: str):
+        uc = build_use_cases()["list_inventory_ledger"]
+        data = uc.execute(
+            canteen_id=_parse_uuid(canteen_id, "canteen_id"),
+            product_id=_parse_optional_uuid(request.GET.get("product_id"), "product_id"),
+            page=_parse_int(request.GET.get("page"), 1, "page"),
+            page_size=_parse_int(request.GET.get("limit") or request.GET.get("page_size"), 25, "limit"),
+        )
+        return Response(data, status=status.HTTP_200_OK)
+
+
+class CanteenInventoryMovementsView(BaseCanteenAdminAPIView):
+    def post(self, request, canteen_id: str):
+        serializer = StockMovementSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        uc = build_use_cases()["record_stock_movement"]
+        result = uc.execute(
+            tenant_id=request.tenant.id,
+            canteen_id=_parse_uuid(canteen_id, "canteen_id"),
+            actor_id=request.user.id,
+            **serializer.validated_data,
+        )
+        return Response(result, status=status.HTTP_201_CREATED)
+
+
+class CanteenInventoryDailyFoodView(BaseCanteenAdminAPIView):
+    def post(self, request, canteen_id: str):
+        serializer = DailyFoodSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        uc = build_use_cases()["record_daily_food"]
+        result = uc.execute(
+            tenant_id=request.tenant.id,
+            canteen_id=_parse_uuid(canteen_id, "canteen_id"),
+            **serializer.validated_data,
+        )
+        return Response(result, status=status.HTTP_200_OK)
+
+
+class CanteenScheduleView(BaseCanteenAdminAPIView):
+    def get(self, request, canteen_id: str):
+        uc = build_use_cases()["get_canteen_schedule"]
+        data = uc.execute(canteen_id=_parse_uuid(canteen_id, "canteen_id"))
+        return Response(data, status=status.HTTP_200_OK)
+
+    def put(self, request, canteen_id: str):
+        serializer = LunchSlotConfigSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        uc = build_use_cases()["update_canteen_schedule"]
+        updated = uc.execute(
+            tenant_id=request.tenant.id,
+            canteen_id=_parse_uuid(canteen_id, "canteen_id"),
+            payload=serializer.validated_data,
+        )
+        return Response(updated, status=status.HTTP_200_OK)
+
+
+class CanteenTaxConfigView(BaseCanteenAdminAPIView):
+    def get(self, request, canteen_id: str):
+        uc = build_use_cases()["get_canteen_tax_config"]
+        data = uc.execute(canteen_id=_parse_uuid(canteen_id, "canteen_id"))
+        return Response(data, status=status.HTTP_200_OK)
+
+    def put(self, request, canteen_id: str):
+        serializer = CanteenTaxConfigSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        uc = build_use_cases()["update_canteen_tax_config"]
+        updated = uc.execute(
+            tenant_id=request.tenant.id,
+            canteen_id=_parse_uuid(canteen_id, "canteen_id"),
+            **serializer.validated_data,
+        )
+        return Response(updated, status=status.HTTP_200_OK)
+
+
+class CanteenStaffListView(BaseCanteenAdminAPIView):
+    def get(self, request):
+        uc = build_use_cases()["list_canteen_staff"]
+        data = uc.execute(
+            tenant_id=request.tenant.id,
+            canteen_id=request.user.canteen_id,
+        )
+        return Response({"results": data}, status=status.HTTP_200_OK)
+
+
+class ProvisionCanteenStaffView(BaseCanteenAdminAPIView):
+    def post(self, request):
+        serializer = ProvisionStaffSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        uc = build_use_cases()["provision_canteen_staff"]
+        created = uc.execute(
+            ProvisionCanteenStaffCommand(
+                actor_id=request.user.id,
+                tenant_id=request.tenant.id,
+                canteen_id=request.user.canteen_id,
+                ip_address=_client_ip(request),
+                **serializer.validated_data,
+            )
+        )
+        return Response(created, status=status.HTTP_201_CREATED)
+
+
+class ReviewsView(_BaseV1APIView):
+    """GET for CANTEEN_ADMIN (PRD 3B), POST for STUDENT/TEACHER (PRD 1B)."""
+
+    def get_permissions(self):
+        if self.request.method == "POST":
+            return [ResolveTenantPermission(), HasCompletedPasswordSetup(), IsStudentOrTeacher()]
+        return [ResolveTenantPermission(), HasCompletedPasswordSetup(), IsCanteenAdmin()]
+
+    def get(self, request):
+        unanswered_only = _parse_optional_bool(request.GET.get("unanswered_only"), "unanswered_only") or False
+        uc = build_use_cases()["list_canteen_reviews"]
+        data = uc.execute(canteen_id=request.user.canteen_id, unanswered_only=unanswered_only)
+        return Response({"results": data}, status=status.HTTP_200_OK)
+
+    def post(self, request):
+        serializer = SubmitReviewsSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        uc = build_use_cases()["submit_reviews"]
+        created = uc.execute(
+            tenant_id=request.tenant.id,
+            user_id=request.user.id,
+            **serializer.validated_data,
+        )
+        return Response({"results": created}, status=status.HTTP_201_CREATED)
+
+
+class ReviewReplyView(BaseCanteenAdminAPIView):
+    def post(self, request, review_id: str):
+        serializer = ReviewReplySerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        uc = build_use_cases()["reply_to_review"]
+        updated = uc.execute(
+            actor_canteen_id=request.user.canteen_id,
+            review_id=_parse_uuid(review_id, "review_id"),
+            admin_reply=serializer.validated_data["admin_reply"],
+        )
+        return Response(updated, status=status.HTTP_200_OK)
+
+
+class MarkOrderNoShowView(BaseCanteenAdminAPIView):
+    def post(self, request, order_id: str):
+        uc = build_use_cases()["mark_order_no_show"]
+        result = uc.execute(
+            tenant_id=request.tenant.id,
+            actor_id=request.user.id,
+            actor_canteen_id=request.user.canteen_id,
+            order_id=_parse_uuid(order_id, "order_id"),
+        )
+        return Response(result, status=status.HTTP_200_OK)

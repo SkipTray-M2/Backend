@@ -1,6 +1,8 @@
-"""Dependency wiring for PRD 5B and PRD 4B use cases."""
+"""Dependency wiring for PRD 5B, PRD 4B, PRD 3B, and PRD 1B use cases."""
 
 from __future__ import annotations
+
+from django.conf import settings
 
 from application.accounts.complete_password_setup import (
     CompleteFirstLoginPasswordSetupUseCase,
@@ -11,8 +13,11 @@ from application.accounts.reset_strikes import (
     ResetStudentStrikesUseCase,
 )
 from application.accounts.use_cases import (
+    ListCanteenStaffUseCase,
     ListUniAdminsUseCase,
+    ProvisionCanteenStaffUseCase,
     ProvisionTenantAdminUseCase,
+    RegisterDeviceTokenUseCase,
 )
 from application.audit.query_tenant_audit import QueryTenantAuditUseCase
 from application.audit.use_cases import (
@@ -26,6 +31,45 @@ from application.canteens.create_canteen import (
 from application.canteens.delete_canteen import DeleteCanteenUseCase
 from application.tenants.resolve_tenant import ResolveTenantUseCase
 from application.tenants.update_settings import UpdateTenantSettingsUseCase as UniUpdateTenantSettingsUseCase
+from application.canteens.admin_use_cases import (
+    DeleteMenuItemUseCase,
+    GetCanteenScheduleUseCase,
+    GetCanteenTaxConfigUseCase,
+    ListMenuItemsUseCase,
+    UpdateCanteenScheduleUseCase,
+    UpdateCanteenTaxConfigUseCase,
+    UpsertMenuItemUseCase,
+)
+from application.canteens.consumer_use_cases import (
+    GetCanteenQueueStatusUseCase,
+    GetCanteenSlotsUseCase,
+)
+from application.favorites.use_cases import (
+    AddFavoriteUseCase,
+    DeleteFavoriteUseCase,
+    ListFavoritesUseCase,
+)
+from application.inventory.use_cases import (
+    CreateInventoryProductUseCase,
+    ListInventoryLedgerUseCase,
+    ListInventoryProductsUseCase,
+    RecordDailyFoodUseCase,
+    RecordStockMovementUseCase,
+)
+from application.orders.admin_use_cases import MarkOrderNoShowUseCase
+from application.orders.consumer_use_cases import (
+    CancelOrderUseCase,
+    ListActiveOrdersUseCase,
+    OneTapReorderPreviewUseCase,
+    OneTapReorderUseCase,
+    PlaceOrderUseCase,
+    RequestCollectionOTPUseCase,
+)
+from application.reviews.use_cases import (
+    ListCanteenReviewsUseCase,
+    ReplyToItemReviewUseCase,
+    SubmitItemReviewsUseCase,
+)
 from application.tenants.use_cases import (
     CreateTenantUseCase,
     DeleteTenantCascadeUseCase,
@@ -34,24 +78,53 @@ from application.tenants.use_cases import (
     ToggleTenantStatusUseCase,
     UpdateTenantSettingsUseCase,
 )
+from infrastructure.notifications.expo import ExpoPushGateway
 from infrastructure.persistence.repositories import (
     DjangoAccountRepository,
     DjangoAuditLogRepository,
     DjangoCanteenRepository,
+    DjangoFavoriteRepository,
+    DjangoInventoryRepository,
+    DjangoMenuRepository,
+    DjangoNotificationRepository,
+    DjangoOrderRepository,
+    DjangoReviewRepository,
     DjangoTenantRepository,
 )
 from infrastructure.persistence.uow import DjangoUnitOfWork
 from infrastructure.supabase.client import SupabaseAdminClient
 
 
-def build_use_cases(auth_gateway=None):
+def build_use_cases(auth_gateway=None, push_gateway=None):
     tenant_repo = DjangoTenantRepository()
     canteen_repo = DjangoCanteenRepository()
     account_repo = DjangoAccountRepository()
     audit_repo = DjangoAuditLogRepository()
+    canteen_repo = DjangoCanteenRepository()
+    menu_repo = DjangoMenuRepository()
+    inventory_repo = DjangoInventoryRepository()
+    order_repo = DjangoOrderRepository()
+    favorite_repo = DjangoFavoriteRepository()
+    review_repo = DjangoReviewRepository()
+    notification_repo = DjangoNotificationRepository()
+
     gateway = auth_gateway or SupabaseAdminClient()
+    pusher = push_gateway or ExpoPushGateway()
+    otp_secret = getattr(settings, "OTP_HMAC_SECRET", "") or settings.SECRET_KEY
+
+    place_order_uc = PlaceOrderUseCase(
+        DjangoUnitOfWork,
+        account_repo,
+        canteen_repo,
+        menu_repo,
+        inventory_repo,
+        order_repo,
+        notification_repo,
+        pusher,
+    )
 
     return {
+        # PRD 5B
         "get_platform_metrics": GetPlatformMetricsUseCase(tenant_repo),
         "list_tenants": ListTenantsUseCase(tenant_repo),
         "create_tenant": CreateTenantUseCase(DjangoUnitOfWork, tenant_repo, audit_repo),
@@ -98,4 +171,42 @@ def build_use_cases(auth_gateway=None):
             audit_repo,
         ),
         "uni_query_audit": QueryTenantAuditUseCase(audit_repo),
+        # PRD 1B (Consumer)
+        "get_canteen_slots": GetCanteenSlotsUseCase(canteen_repo),
+        "get_canteen_queue_status": GetCanteenQueueStatusUseCase(canteen_repo),
+        "list_favorites": ListFavoritesUseCase(favorite_repo),
+        "add_favorite": AddFavoriteUseCase(favorite_repo, canteen_repo, menu_repo),
+        "delete_favorite": DeleteFavoriteUseCase(favorite_repo),
+        "place_order": place_order_uc,
+        "reorder_preview": OneTapReorderPreviewUseCase(order_repo, favorite_repo, menu_repo, canteen_repo),
+        "reorder_execute": OneTapReorderUseCase(order_repo, favorite_repo, menu_repo, canteen_repo, place_order_uc),
+        "list_active_orders": ListActiveOrdersUseCase(order_repo),
+        "cancel_order": CancelOrderUseCase(DjangoUnitOfWork, order_repo, menu_repo, inventory_repo),
+        "request_collection_otp": RequestCollectionOTPUseCase(DjangoUnitOfWork, order_repo, audit_repo, otp_secret),
+        "submit_reviews": SubmitItemReviewsUseCase(DjangoUnitOfWork, order_repo, review_repo),
+        "register_device": RegisterDeviceTokenUseCase(account_repo),
+        # PRD 3B (Canteen Admin)
+        "list_menu_items": ListMenuItemsUseCase(menu_repo),
+        "upsert_menu_item": UpsertMenuItemUseCase(DjangoUnitOfWork, menu_repo, inventory_repo),
+        "delete_menu_item": DeleteMenuItemUseCase(menu_repo),
+        "get_canteen_schedule": GetCanteenScheduleUseCase(canteen_repo),
+        "update_canteen_schedule": UpdateCanteenScheduleUseCase(DjangoUnitOfWork, canteen_repo),
+        "get_canteen_tax_config": GetCanteenTaxConfigUseCase(canteen_repo),
+        "update_canteen_tax_config": UpdateCanteenTaxConfigUseCase(DjangoUnitOfWork, canteen_repo),
+        "list_inventory_products": ListInventoryProductsUseCase(inventory_repo),
+        "create_inventory_product": CreateInventoryProductUseCase(DjangoUnitOfWork, inventory_repo),
+        "list_inventory_ledger": ListInventoryLedgerUseCase(inventory_repo),
+        "record_stock_movement": RecordStockMovementUseCase(DjangoUnitOfWork, inventory_repo, menu_repo),
+        "record_daily_food": RecordDailyFoodUseCase(DjangoUnitOfWork, inventory_repo),
+        "list_canteen_staff": ListCanteenStaffUseCase(account_repo),
+        "provision_canteen_staff": ProvisionCanteenStaffUseCase(DjangoUnitOfWork, account_repo, audit_repo, gateway),
+        "list_canteen_reviews": ListCanteenReviewsUseCase(review_repo),
+        "reply_to_review": ReplyToItemReviewUseCase(DjangoUnitOfWork, review_repo),
+        "mark_order_no_show": MarkOrderNoShowUseCase(
+            DjangoUnitOfWork,
+            order_repo,
+            account_repo,
+            notification_repo,
+            pusher,
+        ),
     }
