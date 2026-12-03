@@ -5,26 +5,23 @@ IGNORED_SUBDOMAINS = {"localhost", "127.0.0.1", "www", "api"}
 
 class TenantMiddleware:
     """
-    Resolves `request.tenant` on every incoming HTTP request using:
+    4-tier ResolveTenant precedence:
       1. `X-Tenant-Slug` header
-      2. `?tenant=` query parameter
-      3. Host subdomain (excluding localhost, 127.0.0.1, www, api)
+      2. `?tenant=<slug>` query parameter
+      3. Host subdomain (`<slug>.skiptray.com`, excluding ignored subdomains)
+      4. Default tenant fallback (`slug="default"`)
     """
 
     def __init__(self, get_response):
         self.get_response = get_response
 
     def __call__(self, request):
-        slug = self._extract_slug(request)
-        if slug:
-            request.tenant = (
-                Tenant.objects.select_related("settings")
-                .filter(slug=slug.lower().strip(), is_active=True)
-                .first()
-            )
-        else:
-            request.tenant = None
-
+        slug = self._extract_slug(request) or "default"
+        request.tenant = (
+            Tenant.objects.select_related("settings")
+            .filter(slug=slug.lower().strip())
+            .first()
+        )
         return self.get_response(request)
 
     def _extract_slug(self, request) -> str | None:
@@ -41,7 +38,11 @@ class TenantMiddleware:
             return None
 
         parts = host.split(".")
-        if len(parts) >= 2:
+        if len(parts) >= 3 and host.endswith(".skiptray.com"):
+            candidate = parts[0]
+            if candidate and candidate not in IGNORED_SUBDOMAINS:
+                return candidate
+        elif len(parts) >= 2:
             candidate = parts[0]
             if candidate and candidate not in IGNORED_SUBDOMAINS:
                 return candidate

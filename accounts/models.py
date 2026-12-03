@@ -68,6 +68,7 @@ class User(AbstractBaseUser, PermissionsMixin):
     canteen_id = models.UUIDField(null=True, blank=True)
     strike_count = models.PositiveIntegerField(default=0)
     suspended_until = models.DateTimeField(null=True, blank=True)
+    must_change_password = models.BooleanField(default=False)
     is_active = models.BooleanField(default=True)
     is_staff = models.BooleanField(default=False)
     date_joined = models.DateTimeField(auto_now_add=True)
@@ -112,7 +113,9 @@ class AdminProvisioningAuditLog(models.Model):
         related_name="provisioning_logs",
     )
     assigned_role = models.CharField(max_length=20, choices=UserRole.choices)
+    action = models.CharField(max_length=64, default="PROVISIONED")
     canteen_id = models.UUIDField(null=True, blank=True)
+    details = models.JSONField(default=dict, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -120,4 +123,33 @@ class AdminProvisioningAuditLog(models.Model):
         ordering = ["-created_at"]
 
     def __str__(self) -> str:
-        return f"{self.actor.email} -> {self.target_user.email} [{self.assigned_role}]"
+        return f"{self.actor.email} -> {self.target_user.email} [{self.action}]"
+
+
+class StrikeAudit(models.Model):
+    """Immutable audit log for student/teacher strike resets and updates."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        "tenants.Tenant",
+        on_delete=models.CASCADE,
+        related_name="strike_audits",
+    )
+    student = models.ForeignKey(
+        User,
+        on_delete=models.CASCADE,
+        related_name="strike_audit_events",
+    )
+    actor = models.ForeignKey(
+        User,
+        on_delete=models.PROTECT,
+        related_name="strike_actions_performed",
+    )
+    previous_strike_count = models.PositiveIntegerField(default=0)
+    new_strike_count = models.PositiveIntegerField(default=0)
+    reason = models.TextField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "strike_audit"
+        ordering = ["-created_at"]
