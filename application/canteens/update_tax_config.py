@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from typing import Any
 from uuid import UUID
-import uuid
 
+from application.common.uow import UnitOfWork
+from application.ports import CanteenConfigRepository
 from domain.canteens.tax_rules import validate_tax_config
 from domain.common.exceptions import ForbiddenDomainException
-from infrastructure.persistence.models import PublicCanteenTaxConfig
-from infrastructure.persistence.uow import DjangoUnitOfWork
 
 
 def _verify_canteen_scope(*, actor, canteen_id: UUID) -> None:
@@ -17,12 +17,14 @@ def _verify_canteen_scope(*, actor, canteen_id: UUID) -> None:
         raise ForbiddenDomainException("You can only manage your assigned canteen.")
 
 
-def get_canteen_tax_config(*, actor, canteen_id: UUID) -> dict:
+def get_canteen_tax_config(
+    *,
+    actor,
+    canteen_id: UUID,
+    config_repo: CanteenConfigRepository,
+) -> dict[str, Any]:
     _verify_canteen_scope(actor=actor, canteen_id=canteen_id)
-    config = PublicCanteenTaxConfig.objects.filter(
-        tenant_id=actor.tenant_id,
-        canteen_id=canteen_id,
-    ).first()
+    config = config_repo.get_tax_config(tenant_id=actor.tenant_id, canteen_id=canteen_id)
     if config is None:
         return {
             "canteen_id": canteen_id,
@@ -43,9 +45,11 @@ def update_canteen_tax_config(
     actor,
     canteen_id: UUID,
     gst_rate_percent,
+    config_repo: CanteenConfigRepository,
+    uow: UnitOfWork,
     gstin: str = "",
     is_tax_inclusive: bool = True,
-) -> PublicCanteenTaxConfig:
+) -> Any:
     _verify_canteen_scope(actor=actor, canteen_id=canteen_id)
     validated = validate_tax_config(
         gst_rate_percent=gst_rate_percent,
@@ -53,21 +57,11 @@ def update_canteen_tax_config(
         is_tax_inclusive=is_tax_inclusive,
     )
 
-    with DjangoUnitOfWork():
-        existing = (
-            PublicCanteenTaxConfig.objects.select_for_update()
-            .filter(tenant_id=actor.tenant_id, canteen_id=canteen_id)
-            .first()
+    with uow:
+        return config_repo.upsert_tax_config(
+            tenant_id=actor.tenant_id,
+            canteen_id=canteen_id,
+            gst_rate_percent=validated["gst_rate_percent"],
+            gstin=validated["gstin"],
+            is_tax_inclusive=validated["is_tax_inclusive"],
         )
-        if existing is None:
-            return PublicCanteenTaxConfig.objects.create(
-                id=uuid.uuid4(),
-                tenant_id=actor.tenant_id,
-                canteen_id=canteen_id,
-                **validated,
-            )
-        existing.gst_rate_percent = validated["gst_rate_percent"]
-        existing.gstin = validated["gstin"]
-        existing.is_tax_inclusive = validated["is_tax_inclusive"]
-        existing.save()
-        return existing

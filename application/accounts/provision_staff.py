@@ -2,25 +2,18 @@
 
 from __future__ import annotations
 
-import uuid
+from typing import Any
 
+from application.common.uow import UnitOfWork
+from application.ports import AuditLogRepository, CanteenStaffRepository, SupabaseAuthGateway
 from domain.accounts.policies import validate_uni_admin_inputs
 from domain.common.exceptions import ForbiddenDomainException
-from infrastructure.persistence.models import PublicAdminProvisioningAuditLog, PublicProfile
-from infrastructure.persistence.uow import DjangoUnitOfWork
-from infrastructure.supabase.client import SupabaseAdminClient
 
 
-def list_canteen_staff(*, actor) -> list[PublicProfile]:
+def list_canteen_staff(*, actor, staff_repo: CanteenStaffRepository) -> list[Any]:
     if getattr(actor, "canteen_id", None) is None:
         raise ForbiddenDomainException("Canteen assignment is required.")
-    return list(
-        PublicProfile.objects.filter(
-            tenant_id=actor.tenant_id,
-            canteen_id=actor.canteen_id,
-            role="STAFF",
-        ).order_by("name")
-    )
+    return staff_repo.list_staff(tenant_id=actor.tenant_id, canteen_id=actor.canteen_id)
 
 
 def provision_staff(
@@ -29,9 +22,12 @@ def provision_staff(
     email: str,
     name: str,
     password: str,
+    staff_repo: CanteenStaffRepository,
+    audit_repo: AuditLogRepository,
+    auth_gateway: SupabaseAuthGateway,
+    uow: UnitOfWork,
     ip_address: str | None = None,
-    auth_gateway=None,
-) -> PublicProfile:
+) -> Any:
     """Create a STAFF Supabase Auth user, profile row, and STAFF_PROVISIONED audit log."""
     if getattr(actor, "canteen_id", None) is None:
         raise ForbiddenDomainException("Canteen assignment is required.")
@@ -41,24 +37,20 @@ def provision_staff(
         name=name,
         password=password,
     )
-    gateway = auth_gateway or SupabaseAdminClient()
-    user_id = gateway.create_user(
+    user_id = auth_gateway.create_user(
         email=normalized_email,
         password=password,
         name=cleaned_name,
     )
 
-    with DjangoUnitOfWork():
-        profile = PublicProfile.objects.create(
-            id=user_id,
+    with uow:
+        profile = staff_repo.create_staff_profile(
+            user_id=user_id,
             name=cleaned_name,
-            role="STAFF",
             tenant_id=actor.tenant_id,
             canteen_id=actor.canteen_id,
-            must_change_password=True,
         )
-        PublicAdminProvisioningAuditLog.objects.create(
-            id=uuid.uuid4(),
+        audit_repo.record_provisioning_event(
             tenant_id=actor.tenant_id,
             actor_id=actor.id,
             target_user_id=profile.id,

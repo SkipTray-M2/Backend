@@ -9,6 +9,11 @@ from rest_framework.response import Response
 
 from application.orders.mark_no_show import mark_no_show
 from application.reviews.reply_review import list_canteen_reviews, reply_review
+from infrastructure.persistence.canteen_admin_repositories import (
+    DjangoCanteenOrderNoShowRepository,
+    DjangoCanteenReviewRepository,
+)
+from infrastructure.persistence.uow import DjangoUnitOfWork
 from interface.v1.canteen_admin import CanteenAdminAPIView
 
 
@@ -36,7 +41,10 @@ def _serialize_review(r) -> dict:
 
 class CanteenReviewListView(CanteenAdminAPIView):
     def get(self, request):
-        reviews = list_canteen_reviews(actor=request.user)
+        reviews = list_canteen_reviews(
+            actor=request.user,
+            review_repo=DjangoCanteenReviewRepository(),
+        )
         return Response({"reviews": [_serialize_review(r) for r in reviews]}, status=status.HTTP_200_OK)
 
 
@@ -48,6 +56,8 @@ class ReplyReviewView(CanteenAdminAPIView):
             actor=request.user,
             review_id=UUID(review_id),
             admin_reply=serializer.validated_data["admin_reply"],
+            review_repo=DjangoCanteenReviewRepository(),
+            uow=DjangoUnitOfWork(),
         )
         return Response(_serialize_review(review), status=status.HTTP_200_OK)
 
@@ -59,6 +69,8 @@ class MarkOrderNoShowView(CanteenAdminAPIView):
         result = mark_no_show(
             actor=request.user,
             order_id=UUID(order_id),
+            order_repo=DjangoCanteenOrderNoShowRepository(),
+            uow=DjangoUnitOfWork(),
             reason=serializer.validated_data.get("reason", ""),
         )
         return Response(

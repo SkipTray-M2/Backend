@@ -27,7 +27,6 @@ from infrastructure.persistence.models import (
     PublicTenant,
     PublicUserNotification,
 )
-from tenants.models import Tenant
 
 TEST_JWT_SECRET = "test-only-hs256-secret-32-bytes-minimum!"
 
@@ -246,20 +245,8 @@ class CanteenAdminBackendTests(APITestCase):
             slug="alpha",
             is_active=True,
         )
-        Tenant.objects.create(
-            id=self.tenant.id,
-            name="Alpha University",
-            slug="alpha",
-            is_active=True,
-        )
         self.other_tenant = PublicTenant.objects.create(
             id=uuid.uuid4(),
-            name="Beta University",
-            slug="beta",
-            is_active=True,
-        )
-        Tenant.objects.create(
-            id=self.other_tenant.id,
             name="Beta University",
             slug="beta",
             is_active=True,

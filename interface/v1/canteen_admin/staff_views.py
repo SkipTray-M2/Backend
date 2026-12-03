@@ -6,6 +6,10 @@ from rest_framework import serializers, status
 from rest_framework.response import Response
 
 from application.accounts.provision_staff import list_canteen_staff, provision_staff
+from infrastructure.persistence.canteen_admin_repositories import DjangoCanteenStaffRepository
+from infrastructure.persistence.repositories import DjangoAuditLogRepository
+from infrastructure.persistence.uow import DjangoUnitOfWork
+from infrastructure.supabase.client import SupabaseAdminClient
 from interface.v1.canteen_admin import CanteenAdminAPIView
 
 
@@ -28,7 +32,10 @@ def _serialize_staff(profile) -> dict:
 
 class CanteenStaffListView(CanteenAdminAPIView):
     def get(self, request):
-        staff = list_canteen_staff(actor=request.user)
+        staff = list_canteen_staff(
+            actor=request.user,
+            staff_repo=DjangoCanteenStaffRepository(),
+        )
         return Response({"staff": [_serialize_staff(s) for s in staff]}, status=status.HTTP_200_OK)
 
 
@@ -41,6 +48,10 @@ class ProvisionStaffView(CanteenAdminAPIView):
             email=serializer.validated_data["email"],
             name=serializer.validated_data["name"],
             password=serializer.validated_data["password"],
+            staff_repo=DjangoCanteenStaffRepository(),
+            audit_repo=DjangoAuditLogRepository(),
+            auth_gateway=SupabaseAdminClient(),
+            uow=DjangoUnitOfWork(),
             ip_address=request.META.get("REMOTE_ADDR"),
         )
         return Response(_serialize_staff(profile), status=status.HTTP_201_CREATED)

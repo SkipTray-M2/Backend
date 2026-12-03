@@ -12,6 +12,11 @@ from application.canteens.upsert_menu_item import (
     list_canteen_menu_items,
     upsert_menu_item,
 )
+from infrastructure.persistence.canteen_admin_repositories import (
+    DjangoCanteenInventoryRepository,
+    DjangoCanteenMenuRepository,
+)
+from infrastructure.persistence.uow import DjangoUnitOfWork
 from interface.v1.canteen_admin import CanteenAdminAPIView
 
 
@@ -50,7 +55,11 @@ def _serialize_menu_item(item) -> dict:
 
 class CanteenMenuListCreateView(CanteenAdminAPIView):
     def get(self, request, canteen_id: str):
-        items = list_canteen_menu_items(actor=request.user, canteen_id=UUID(canteen_id))
+        items = list_canteen_menu_items(
+            actor=request.user,
+            canteen_id=UUID(canteen_id),
+            menu_repo=DjangoCanteenMenuRepository(),
+        )
         return Response({"items": [_serialize_menu_item(i) for i in items]}, status=status.HTTP_200_OK)
 
     def post(self, request, canteen_id: str):
@@ -60,6 +69,9 @@ class CanteenMenuListCreateView(CanteenAdminAPIView):
             actor=request.user,
             canteen_id=UUID(canteen_id),
             payload=serializer.validated_data,
+            menu_repo=DjangoCanteenMenuRepository(),
+            inventory_repo=DjangoCanteenInventoryRepository(),
+            uow=DjangoUnitOfWork(),
         )
         return Response(_serialize_menu_item(item), status=status.HTTP_201_CREATED)
 
@@ -73,9 +85,18 @@ class CanteenMenuDetailView(CanteenAdminAPIView):
             canteen_id=UUID(canteen_id),
             item_id=UUID(item_id),
             payload=serializer.validated_data,
+            menu_repo=DjangoCanteenMenuRepository(),
+            inventory_repo=DjangoCanteenInventoryRepository(),
+            uow=DjangoUnitOfWork(),
         )
         return Response(_serialize_menu_item(item), status=status.HTTP_200_OK)
 
     def delete(self, request, canteen_id: str, item_id: str):
-        delete_menu_item(actor=request.user, canteen_id=UUID(canteen_id), item_id=UUID(item_id))
+        delete_menu_item(
+            actor=request.user,
+            canteen_id=UUID(canteen_id),
+            item_id=UUID(item_id),
+            menu_repo=DjangoCanteenMenuRepository(),
+            uow=DjangoUnitOfWork(),
+        )
         return Response(status=status.HTTP_204_NO_CONTENT)

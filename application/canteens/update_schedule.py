@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+from typing import Any
 from uuid import UUID
-import uuid
 
+from application.common.uow import UnitOfWork
+from application.ports import CanteenConfigRepository
 from domain.canteens.tax_rules import validate_lunch_schedule
 from domain.common.exceptions import ForbiddenDomainException
-from infrastructure.persistence.models import PublicLunchSlotConfig
-from infrastructure.persistence.uow import DjangoUnitOfWork
 
 
 def _verify_canteen_scope(*, actor, canteen_id: UUID) -> None:
@@ -16,12 +16,14 @@ def _verify_canteen_scope(*, actor, canteen_id: UUID) -> None:
         raise ForbiddenDomainException("You can only manage your assigned canteen.")
 
 
-def get_canteen_schedule(*, actor, canteen_id: UUID) -> dict:
+def get_canteen_schedule(
+    *,
+    actor,
+    canteen_id: UUID,
+    config_repo: CanteenConfigRepository,
+) -> dict[str, Any]:
     _verify_canteen_scope(actor=actor, canteen_id=canteen_id)
-    config = PublicLunchSlotConfig.objects.filter(
-        tenant_id=actor.tenant_id,
-        canteen_id=canteen_id,
-    ).first()
+    config = config_repo.get_schedule(tenant_id=actor.tenant_id, canteen_id=canteen_id)
     if config is None:
         return {
             "canteen_id": canteen_id,
@@ -43,25 +45,17 @@ def update_canteen_schedule(
     canteen_id: UUID,
     slot_mode: str,
     slots: list[dict],
-) -> PublicLunchSlotConfig:
+    config_repo: CanteenConfigRepository,
+    uow: UnitOfWork,
+) -> Any:
     _verify_canteen_scope(actor=actor, canteen_id=canteen_id)
     validated = validate_lunch_schedule(slot_mode=slot_mode, slots=slots)
 
-    with DjangoUnitOfWork():
-        existing = (
-            PublicLunchSlotConfig.objects.select_for_update()
-            .filter(tenant_id=actor.tenant_id, canteen_id=canteen_id)
-            .first()
+    with uow:
+        return config_repo.upsert_schedule(
+            tenant_id=actor.tenant_id,
+            canteen_id=canteen_id,
+            slot_mode=validated["slot_mode"],
+            timezone=validated["timezone"],
+            slots=validated["slots"],
         )
-        if existing is None:
-            return PublicLunchSlotConfig.objects.create(
-                id=uuid.uuid4(),
-                tenant_id=actor.tenant_id,
-                canteen_id=canteen_id,
-                **validated,
-            )
-        existing.slot_mode = validated["slot_mode"]
-        existing.timezone = validated["timezone"]
-        existing.slots = validated["slots"]
-        existing.save()
-        return existing

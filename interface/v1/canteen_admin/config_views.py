@@ -9,6 +9,8 @@ from rest_framework.response import Response
 
 from application.canteens.update_schedule import get_canteen_schedule, update_canteen_schedule
 from application.canteens.update_tax_config import get_canteen_tax_config, update_canteen_tax_config
+from infrastructure.persistence.canteen_admin_repositories import DjangoCanteenConfigRepository
+from infrastructure.persistence.uow import DjangoUnitOfWork
 from interface.v1.canteen_admin import CanteenAdminAPIView
 
 
@@ -25,7 +27,11 @@ class TaxConfigUpdateSerializer(serializers.Serializer):
 
 class CanteenScheduleView(CanteenAdminAPIView):
     def get(self, request, canteen_id: str):
-        data = get_canteen_schedule(actor=request.user, canteen_id=UUID(canteen_id))
+        data = get_canteen_schedule(
+            actor=request.user,
+            canteen_id=UUID(canteen_id),
+            config_repo=DjangoCanteenConfigRepository(),
+        )
         data["canteen_id"] = str(data["canteen_id"])
         return Response(data, status=status.HTTP_200_OK)
 
@@ -35,6 +41,8 @@ class CanteenScheduleView(CanteenAdminAPIView):
         cfg = update_canteen_schedule(
             actor=request.user,
             canteen_id=UUID(canteen_id),
+            config_repo=DjangoCanteenConfigRepository(),
+            uow=DjangoUnitOfWork(),
             **serializer.validated_data,
         )
         return Response(
@@ -50,7 +58,11 @@ class CanteenScheduleView(CanteenAdminAPIView):
 
 class CanteenTaxConfigView(CanteenAdminAPIView):
     def get(self, request, canteen_id: str):
-        data = get_canteen_tax_config(actor=request.user, canteen_id=UUID(canteen_id))
+        data = get_canteen_tax_config(
+            actor=request.user,
+            canteen_id=UUID(canteen_id),
+            config_repo=DjangoCanteenConfigRepository(),
+        )
         return Response(
             {
                 "canteen_id": str(data["canteen_id"]),
@@ -67,6 +79,8 @@ class CanteenTaxConfigView(CanteenAdminAPIView):
         cfg = update_canteen_tax_config(
             actor=request.user,
             canteen_id=UUID(canteen_id),
+            config_repo=DjangoCanteenConfigRepository(),
+            uow=DjangoUnitOfWork(),
             **serializer.validated_data,
         )
         return Response(

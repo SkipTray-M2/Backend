@@ -14,6 +14,11 @@ from application.canteens.record_stock_movement import (
     list_inventory_products,
     record_stock_movement,
 )
+from infrastructure.persistence.canteen_admin_repositories import (
+    DjangoCanteenInventoryRepository,
+    DjangoCanteenMenuRepository,
+)
+from infrastructure.persistence.uow import DjangoUnitOfWork
 from interface.v1.canteen_admin import CanteenAdminAPIView
 
 
@@ -65,7 +70,11 @@ def _serialize_tx(tx) -> dict:
 
 class InventoryProductListCreateView(CanteenAdminAPIView):
     def get(self, request, canteen_id: str):
-        products = list_inventory_products(actor=request.user, canteen_id=UUID(canteen_id))
+        products = list_inventory_products(
+            actor=request.user,
+            canteen_id=UUID(canteen_id),
+            inventory_repo=DjangoCanteenInventoryRepository(),
+        )
         return Response({"products": [_serialize_product(p) for p in products]}, status=status.HTTP_200_OK)
 
     def post(self, request, canteen_id: str):
@@ -74,6 +83,8 @@ class InventoryProductListCreateView(CanteenAdminAPIView):
         product = create_inventory_product(
             actor=request.user,
             canteen_id=UUID(canteen_id),
+            inventory_repo=DjangoCanteenInventoryRepository(),
+            uow=DjangoUnitOfWork(),
             **serializer.validated_data,
         )
         return Response(_serialize_product(product), status=status.HTTP_201_CREATED)
@@ -86,6 +97,7 @@ class InventoryLedgerView(CanteenAdminAPIView):
         txs = list_inventory_ledger(
             actor=request.user,
             canteen_id=UUID(canteen_id),
+            inventory_repo=DjangoCanteenInventoryRepository(),
             product_id=product_uuid,
         )
         return Response({"transactions": [_serialize_tx(t) for t in txs]}, status=status.HTTP_200_OK)
@@ -98,6 +110,9 @@ class InventoryMovementCreateView(CanteenAdminAPIView):
         result = record_stock_movement(
             actor=request.user,
             canteen_id=UUID(canteen_id),
+            inventory_repo=DjangoCanteenInventoryRepository(),
+            menu_repo=DjangoCanteenMenuRepository(),
+            uow=DjangoUnitOfWork(),
             **serializer.validated_data,
         )
         return Response(
@@ -121,6 +136,9 @@ class DailyFoodRecordView(CanteenAdminAPIView):
         record = record_daily_food(
             actor=request.user,
             canteen_id=UUID(canteen_id),
+            menu_repo=DjangoCanteenMenuRepository(),
+            inventory_repo=DjangoCanteenInventoryRepository(),
+            uow=DjangoUnitOfWork(),
             **serializer.validated_data,
         )
         return Response(

@@ -2,30 +2,24 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone as dt_timezone
 from uuid import UUID
-import uuid
 
-from django.utils import timezone
-
+from application.common.uow import UnitOfWork
+from application.ports import CanteenOrderNoShowRepository
 from domain.common.exceptions import (
     ConflictDomainException,
     ForbiddenDomainException,
     NotFoundDomainException,
 )
-from infrastructure.persistence.models import (
-    PublicCanteenOrder,
-    PublicProfile,
-    PublicStrikeAudit,
-    PublicUserNotification,
-)
-from infrastructure.persistence.uow import DjangoUnitOfWork
 
 
 def mark_no_show(
     *,
     actor,
     order_id: UUID,
+    order_repo: CanteenOrderNoShowRepository,
+    uow: UnitOfWork,
     reason: str = "",
     push_dispatcher=None,
 ) -> dict:
@@ -37,17 +31,13 @@ def mark_no_show(
     if getattr(actor, "canteen_id", None) is None:
         raise ForbiddenDomainException("Canteen assignment is required.")
 
-    now = timezone.now()
+    now = datetime.now(dt_timezone.utc)
 
-    with DjangoUnitOfWork():
-        order = (
-            PublicCanteenOrder.objects.select_for_update()
-            .filter(
-                id=order_id,
-                tenant_id=actor.tenant_id,
-                canteen_id=actor.canteen_id,
-            )
-            .first()
+    with uow:
+        order = order_repo.get_order_for_update(
+            order_id=order_id,
+            tenant_id=actor.tenant_id,
+            canteen_id=actor.canteen_id,
         )
         if order is None:
             raise NotFoundDomainException("Order not found in your canteen.", code="ORDER_NOT_FOUND")
@@ -64,47 +54,33 @@ def mark_no_show(
                 code="NO_SHOW_GRACE_PERIOD_ACTIVE",
             )
 
-        consumer = (
-            PublicProfile.objects.select_for_update()
-            .filter(id=order.user_id, tenant_id=actor.tenant_id)
-            .first()
+        consumer = order_repo.get_consumer_for_update(
+            user_id=order.user_id,
+            tenant_id=actor.tenant_id,
         )
         if consumer is None:
             raise NotFoundDomainException("Consumer profile not found.", code="PROFILE_NOT_FOUND")
 
-        order.status = "NO_SHOW"
-        order.save(update_fields=["status"])
+        order_repo.mark_order_no_show(order)
 
-        consumer.strike_count = (consumer.strike_count or 0) + 1
-        is_suspended_now = False
-        if consumer.strike_count >= 3:
-            consumer.suspended_until = now + timedelta(days=7)
-            is_suspended_now = True
-        consumer.save(update_fields=["strike_count", "suspended_until"])
-
-        PublicStrikeAudit.objects.create(
-            id=uuid.uuid4(),
-            tenant_id=actor.tenant_id,
-            canteen_id=actor.canteen_id,
-            user_id=consumer.id,
-            order_id=order.id,
-            actor_id=actor.id,
-            action="NO_SHOW_STRIKE",
-            strike_count_after=consumer.strike_count,
-            reason=(reason or "Order not collected within 15 minutes of ready time.").strip()[:255],
-        )
+        next_strikes = (consumer.strike_count or 0) + 1
+        suspended_until = now + timedelta(days=7) if next_strikes >= 3 else None
+        is_suspended_now = suspended_until is not None
+        order_repo.increment_consumer_strike(consumer, suspended_until=suspended_until)
 
         title = "Order Marked as No-Show"
         body = (
             f"Your order was not collected and received a strike ({consumer.strike_count}/3)."
             + (" Your account has been suspended for 7 days." if is_suspended_now else "")
         )
-        PublicUserNotification.objects.create(
-            id=uuid.uuid4(),
+        order_repo.record_strike_and_notification(
             tenant_id=actor.tenant_id,
+            canteen_id=actor.canteen_id,
             user_id=consumer.id,
             order_id=order.id,
-            notification_type="NO_SHOW_STRIKE",
+            actor_id=actor.id,
+            strike_count_after=consumer.strike_count,
+            reason=(reason or "Order not collected within 15 minutes of ready time.").strip()[:255],
             title=title,
             body=body,
         )

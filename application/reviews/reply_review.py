@@ -2,32 +2,34 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone as dt_timezone
+from typing import Any
 from uuid import UUID
 
-from django.utils import timezone
-
+from application.common.uow import UnitOfWork
+from application.ports import CanteenReviewRepository
 from domain.common.exceptions import (
     ConflictDomainException,
     ForbiddenDomainException,
     NotFoundDomainException,
     ValidationDomainException,
 )
-from infrastructure.persistence.models import PublicReview
-from infrastructure.persistence.uow import DjangoUnitOfWork
 
 
-def list_canteen_reviews(*, actor) -> list[PublicReview]:
+def list_canteen_reviews(*, actor, review_repo: CanteenReviewRepository) -> list[Any]:
     if getattr(actor, "canteen_id", None) is None:
         raise ForbiddenDomainException("Canteen assignment is required.")
-    return list(
-        PublicReview.objects.filter(
-            tenant_id=actor.tenant_id,
-            canteen_id=actor.canteen_id,
-        ).order_by("-created_at")
-    )
+    return review_repo.list_reviews(tenant_id=actor.tenant_id, canteen_id=actor.canteen_id)
 
 
-def reply_review(*, actor, review_id: UUID, admin_reply: str) -> PublicReview:
+def reply_review(
+    *,
+    actor,
+    review_id: UUID,
+    admin_reply: str,
+    review_repo: CanteenReviewRepository,
+    uow: UnitOfWork,
+) -> Any:
     """Post a single-thread admin reply (max 500 chars; 409 ALREADY_ANSWERED if already replied)."""
     if getattr(actor, "canteen_id", None) is None:
         raise ForbiddenDomainException("Canteen assignment is required.")
@@ -39,15 +41,11 @@ def reply_review(*, actor, review_id: UUID, admin_reply: str) -> PublicReview:
             code="INVALID_REPLY",
         )
 
-    with DjangoUnitOfWork():
-        review = (
-            PublicReview.objects.select_for_update()
-            .filter(
-                id=review_id,
-                tenant_id=actor.tenant_id,
-                canteen_id=actor.canteen_id,
-            )
-            .first()
+    with uow:
+        review = review_repo.get_review_for_update(
+            review_id=review_id,
+            tenant_id=actor.tenant_id,
+            canteen_id=actor.canteen_id,
         )
         if review is None:
             raise NotFoundDomainException("Review not found in your canteen.", code="REVIEW_NOT_FOUND")
@@ -58,8 +56,9 @@ def reply_review(*, actor, review_id: UUID, admin_reply: str) -> PublicReview:
                 code="ALREADY_ANSWERED",
             )
 
-        review.admin_reply = cleaned_reply
-        review.replied_by = actor.id
-        review.replied_at = timezone.now()
-        review.save(update_fields=["admin_reply", "replied_by", "replied_at"])
-        return review
+        return review_repo.save_reply(
+            review,
+            admin_reply=cleaned_reply,
+            replied_by=actor.id,
+            replied_at=datetime.now(dt_timezone.utc),
+        )

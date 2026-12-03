@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+from typing import Any
 from uuid import UUID
-import uuid
 
+from application.common.uow import UnitOfWork
+from application.ports import CanteenInventoryRepository, CanteenMenuRepository
 from domain.canteens.menu_rules import validate_menu_item_data
 from domain.common.exceptions import ForbiddenDomainException, NotFoundDomainException
-from infrastructure.persistence.models import PublicInvProduct, PublicMenuItem
-from infrastructure.persistence.uow import DjangoUnitOfWork
 
 
 def _verify_canteen_scope(*, actor, canteen_id: UUID) -> None:
@@ -16,33 +16,36 @@ def _verify_canteen_scope(*, actor, canteen_id: UUID) -> None:
         raise ForbiddenDomainException("You can only manage your assigned canteen.")
 
 
-def list_canteen_menu_items(*, actor, canteen_id: UUID) -> list[PublicMenuItem]:
+def list_canteen_menu_items(
+    *,
+    actor,
+    canteen_id: UUID,
+    menu_repo: CanteenMenuRepository,
+) -> list[Any]:
     _verify_canteen_scope(actor=actor, canteen_id=canteen_id)
-    return list(
-        PublicMenuItem.objects.filter(
-            tenant_id=actor.tenant_id,
-            canteen_id=canteen_id,
-        ).order_by("category", "name")
-    )
+    return menu_repo.list_items(tenant_id=actor.tenant_id, canteen_id=canteen_id)
 
 
 def upsert_menu_item(
     *,
     actor,
     canteen_id: UUID,
-    item_id: UUID | None = None,
     payload: dict,
-) -> PublicMenuItem:
+    menu_repo: CanteenMenuRepository,
+    inventory_repo: CanteenInventoryRepository,
+    uow: UnitOfWork,
+    item_id: UUID | None = None,
+) -> Any:
     _verify_canteen_scope(actor=actor, canteen_id=canteen_id)
 
-    with DjangoUnitOfWork():
+    with uow:
         existing = None
         if item_id is not None:
-            existing = PublicMenuItem.objects.filter(
-                id=item_id,
+            existing = menu_repo.get_item(
+                item_id=item_id,
                 tenant_id=actor.tenant_id,
                 canteen_id=canteen_id,
-            ).first()
+            )
             if existing is None:
                 raise NotFoundDomainException("Menu item not found.", code="MENU_ITEM_NOT_FOUND")
 
@@ -67,11 +70,11 @@ def upsert_menu_item(
         )
         is_sold_out = payload.get("is_sold_out", existing.is_sold_out if existing else False)
         if inv_product_id is not None:
-            product = PublicInvProduct.objects.filter(
-                id=inv_product_id,
+            product = inventory_repo.get_product(
+                product_id=inv_product_id,
                 tenant_id=actor.tenant_id,
                 canteen_id=canteen_id,
-            ).first()
+            )
             if product is None:
                 raise NotFoundDomainException(
                     "Linked inventory product not found in this canteen.",
@@ -80,38 +83,36 @@ def upsert_menu_item(
             if product.current_stock == 0:
                 is_sold_out = True
 
-        description = payload.get("description", existing.description if existing else "")
-        is_active = payload.get("is_active", existing.is_active if existing else True)
-
+        data = {
+            **validated,
+            "description": payload.get("description", existing.description if existing else "") or "",
+            "inv_product_id": inv_product_id,
+            "is_sold_out": bool(is_sold_out),
+            "is_active": bool(payload.get("is_active", existing.is_active if existing else True)),
+        }
         if existing is None:
-            return PublicMenuItem.objects.create(
-                id=uuid.uuid4(),
+            return menu_repo.create_item(
                 tenant_id=actor.tenant_id,
                 canteen_id=canteen_id,
-                description=description or "",
-                inv_product_id=inv_product_id,
-                is_sold_out=bool(is_sold_out),
-                is_active=bool(is_active),
-                **validated,
+                data=data,
             )
-
-        for field, value in validated.items():
-            setattr(existing, field, value)
-        existing.description = description or ""
-        existing.inv_product_id = inv_product_id
-        existing.is_sold_out = bool(is_sold_out)
-        existing.is_active = bool(is_active)
-        existing.save()
-        return existing
+        return menu_repo.update_item(existing, data)
 
 
-def delete_menu_item(*, actor, canteen_id: UUID, item_id: UUID) -> None:
+def delete_menu_item(
+    *,
+    actor,
+    canteen_id: UUID,
+    item_id: UUID,
+    menu_repo: CanteenMenuRepository,
+    uow: UnitOfWork,
+) -> None:
     _verify_canteen_scope(actor=actor, canteen_id=canteen_id)
-    with DjangoUnitOfWork():
-        deleted, _ = PublicMenuItem.objects.filter(
-            id=item_id,
+    with uow:
+        deleted = menu_repo.delete_item(
+            item_id=item_id,
             tenant_id=actor.tenant_id,
             canteen_id=canteen_id,
-        ).delete()
+        )
         if deleted == 0:
             raise NotFoundDomainException("Menu item not found.", code="MENU_ITEM_NOT_FOUND")

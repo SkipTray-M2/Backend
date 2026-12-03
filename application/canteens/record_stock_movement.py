@@ -3,21 +3,17 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from typing import Any
 from uuid import UUID
-import uuid
 
+from application.common.uow import UnitOfWork
+from application.ports import CanteenInventoryRepository, CanteenMenuRepository
 from domain.canteens.inventory_rules import compute_next_stock
 from domain.common.exceptions import (
     ForbiddenDomainException,
     NotFoundDomainException,
     ValidationDomainException,
 )
-from infrastructure.persistence.models import (
-    PublicInvProduct,
-    PublicInvTransaction,
-    PublicMenuItem,
-)
-from infrastructure.persistence.uow import DjangoUnitOfWork
 
 
 def _verify_canteen_scope(*, actor, canteen_id: UUID) -> None:
@@ -25,14 +21,14 @@ def _verify_canteen_scope(*, actor, canteen_id: UUID) -> None:
         raise ForbiddenDomainException("You can only manage your assigned canteen.")
 
 
-def list_inventory_products(*, actor, canteen_id: UUID) -> list[PublicInvProduct]:
+def list_inventory_products(
+    *,
+    actor,
+    canteen_id: UUID,
+    inventory_repo: CanteenInventoryRepository,
+) -> list[Any]:
     _verify_canteen_scope(actor=actor, canteen_id=canteen_id)
-    return list(
-        PublicInvProduct.objects.filter(
-            tenant_id=actor.tenant_id,
-            canteen_id=canteen_id,
-        ).order_by("name")
-    )
+    return inventory_repo.list_products(tenant_id=actor.tenant_id, canteen_id=canteen_id)
 
 
 def create_inventory_product(
@@ -40,10 +36,12 @@ def create_inventory_product(
     actor,
     canteen_id: UUID,
     name: str,
+    inventory_repo: CanteenInventoryRepository,
+    uow: UnitOfWork,
     unit: str = "pcs",
     current_stock: Decimal = Decimal("0.00"),
     reorder_level: Decimal = Decimal("0.00"),
-) -> PublicInvProduct:
+) -> Any:
     _verify_canteen_scope(actor=actor, canteen_id=canteen_id)
     cleaned_name = (name or "").strip()
     if not cleaned_name or len(cleaned_name) > 120:
@@ -51,9 +49,8 @@ def create_inventory_product(
     if Decimal(str(current_stock)) < Decimal("0.00"):
         raise ValidationDomainException("Initial stock cannot be negative.", code="NEGATIVE_STOCK_NOT_ALLOWED")
 
-    with DjangoUnitOfWork():
-        return PublicInvProduct.objects.create(
-            id=uuid.uuid4(),
+    with uow:
+        return inventory_repo.create_product(
             tenant_id=actor.tenant_id,
             canteen_id=canteen_id,
             name=cleaned_name,
@@ -67,16 +64,15 @@ def list_inventory_ledger(
     *,
     actor,
     canteen_id: UUID,
+    inventory_repo: CanteenInventoryRepository,
     product_id: UUID | None = None,
-) -> list[PublicInvTransaction]:
+) -> list[Any]:
     _verify_canteen_scope(actor=actor, canteen_id=canteen_id)
-    qs = PublicInvTransaction.objects.filter(
+    return inventory_repo.list_transactions(
         tenant_id=actor.tenant_id,
         canteen_id=canteen_id,
+        product_id=product_id,
     )
-    if product_id is not None:
-        qs = qs.filter(product_id=product_id)
-    return list(qs.order_by("-created_at"))
 
 
 def record_stock_movement(
@@ -86,20 +82,20 @@ def record_stock_movement(
     product_id: UUID,
     movement_type: str,
     quantity_delta: Decimal | str | int | float,
+    inventory_repo: CanteenInventoryRepository,
+    menu_repo: CanteenMenuRepository,
+    uow: UnitOfWork,
     reason: str = "",
-) -> dict:
+) -> dict[str, Any]:
     """Lock inv_products row, validate non-negative stock, log ledger, and sync menu_items.is_sold_out."""
     _verify_canteen_scope(actor=actor, canteen_id=canteen_id)
 
-    with DjangoUnitOfWork():
-        product = (
-            PublicInvProduct.objects.select_for_update()
-            .filter(
-                id=product_id,
-                tenant_id=actor.tenant_id,
-                canteen_id=canteen_id,
-            )
-            .first()
+    with uow:
+        product = inventory_repo.get_product(
+            product_id=product_id,
+            tenant_id=actor.tenant_id,
+            canteen_id=canteen_id,
+            for_update=True,
         )
         if product is None:
             raise NotFoundDomainException("Inventory product not found.", code="INV_PRODUCT_NOT_FOUND")
@@ -110,11 +106,9 @@ def record_stock_movement(
             quantity_delta=quantity_delta,
         )
 
-        product.current_stock = new_stock
-        product.save(update_fields=["current_stock", "updated_at"])
+        inventory_repo.update_product_stock(product, current_stock=new_stock)
 
-        tx = PublicInvTransaction.objects.create(
-            id=uuid.uuid4(),
+        tx = inventory_repo.create_transaction(
             tenant_id=actor.tenant_id,
             canteen_id=canteen_id,
             product_id=product.id,
@@ -125,11 +119,12 @@ def record_stock_movement(
             reason=(reason or "").strip()[:255],
         )
 
-        synced_count = PublicMenuItem.objects.filter(
+        synced_count = menu_repo.sync_sold_out_by_product(
             tenant_id=actor.tenant_id,
             canteen_id=canteen_id,
             inv_product_id=product.id,
-        ).update(is_sold_out=is_sold_out)
+            is_sold_out=is_sold_out,
+        )
 
     return {
         "transaction_id": tx.id,
