@@ -21,7 +21,11 @@ class ItemReviewEntity:
     feedback_text: str = ""
 
     def __post_init__(self) -> None:
-        if not isinstance(self.rating, int) or not (1 <= self.rating <= 5):
+        if (
+            isinstance(self.rating, bool)
+            or not isinstance(self.rating, int)
+            or not (1 <= self.rating <= 5)
+        ):
             raise ValidationDomainException(
                 "Rating must be an integer between 1 and 5.",
                 code="INVALID_RATING",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from django.urls import re_path
+from django.views.decorators.csrf import csrf_exempt
 
 from interface.api.v1.uni_admin.account_views import (
     AccountMeView,
@@ -20,6 +21,13 @@ from interface.api.v1.uni_admin.canteen_views import (
     CanteenDeleteView,
     CanteenListCreateView,
 )
+from interface.api.v1.accounts.device_views import RegisterDeviceView
+from interface.api.v1.favorites.views import (
+    FavoriteDetailView,
+    FavoritesListCreateView,
+)
+from interface.api.v1.orders.reorder_otp_views import RequestCollectionOTPView
+from interface.api.v1.reviews.consumer_views import ConsumerReviewsView
 from interface.api.v1.uni_admin.tenant_settings_views import CurrentTenantSettingsView
 from interface.v1.views import (
     ActiveOrdersView,
@@ -35,17 +43,13 @@ from interface.v1.views import (
     CanteenSlotsView,
     CanteenStaffListView,
     CanteenTaxConfigView,
-    FavoriteDetailView,
-    FavoritesListCreateView,
     MarkOrderNoShowView,
     OrderPlaceView,
     PlatformMetricsView,
     ProvisionCanteenStaffView,
     ProvisionUniAdminView,
-    RegisterDeviceView,
     ReorderExecuteView,
     ReorderPreviewView,
-    RequestCollectionOTPView,
     ReviewReplyView,
     ReviewsView,
     SuperAdminOverviewView,
@@ -68,6 +72,13 @@ _REVIEW_UUID = r"(?P<review_id>[0-9a-fA-F-]{36})"
 _ORDER_UUID = r"(?P<order_id>[0-9a-fA-F-]{36})"
 _USER_UUID = r"(?P<user_id>[0-9a-fA-F-]{36})"
 _FAV_UUID = r"(?P<favorite_id>[0-9a-fA-F-]{36})"
+
+
+@csrf_exempt
+def _reviews_endpoint(request, *args, **kwargs):
+    if request.method == "POST":
+        return ConsumerReviewsView.as_view()(request, *args, **kwargs)
+    return ReviewsView.as_view()(request, *args, **kwargs)
 
 urlpatterns = [
     # PRD 5B Super Admin Control Plane
@@ -94,7 +105,7 @@ urlpatterns = [
     re_path(rf"^canteens/{_CANTEEN_UUID}/tax-config/?$", CanteenTaxConfigView.as_view(), name="canteen-tax-config"),
     re_path(r"^accounts/staff/?$", CanteenStaffListView.as_view(), name="canteen-staff-list"),
     re_path(r"^accounts/provision-staff/?$", ProvisionCanteenStaffView.as_view(), name="canteen-provision-staff"),
-    re_path(r"^reviews/?$", ReviewsView.as_view(), name="reviews"),
+    re_path(r"^reviews/?$", _reviews_endpoint, name="reviews"),
     re_path(rf"^reviews/{_REVIEW_UUID}/reply/?$", ReviewReplyView.as_view(), name="canteen-review-reply"),
     re_path(rf"^orders/{_ORDER_UUID}/no-show/?$", MarkOrderNoShowView.as_view(), name="canteen-order-no-show"),
     # Shared / PRD 4B University Governance (Unified audit views preserve 5B SUPER_ADMIN + 4B UNI_ADMIN)

@@ -44,10 +44,10 @@ from application.canteens.consumer_use_cases import (
     GetCanteenQueueStatusUseCase,
     GetCanteenSlotsUseCase,
 )
-from application.favorites.use_cases import (
-    AddFavoriteUseCase,
-    DeleteFavoriteUseCase,
+from application.favorites.manage_favorites import (
+    CreateFavoriteUseCase,
     ListFavoritesUseCase,
+    RemoveFavoriteUseCase,
 )
 from application.inventory.use_cases import (
     CreateInventoryProductUseCase,
@@ -56,19 +56,22 @@ from application.inventory.use_cases import (
     RecordDailyFoodUseCase,
     RecordStockMovementUseCase,
 )
+from application.notifications.dispatch_push import DispatchOrderNotification
 from application.orders.admin_use_cases import MarkOrderNoShowUseCase
 from application.orders.consumer_use_cases import (
     CancelOrderUseCase,
     ListActiveOrdersUseCase,
+    PlaceOrderUseCase,
+)
+from application.orders.reorder import (
     OneTapReorderPreviewUseCase,
     OneTapReorderUseCase,
-    PlaceOrderUseCase,
-    RequestCollectionOTPUseCase,
 )
+from application.orders.request_otp import RequestCollectionOTPUseCase
+from application.reviews.submit_review import SubmitItemReviewsUseCase
 from application.reviews.use_cases import (
     ListCanteenReviewsUseCase,
     ReplyToItemReviewUseCase,
-    SubmitItemReviewsUseCase,
 )
 from application.tenants.use_cases import (
     CreateTenantUseCase,
@@ -81,7 +84,7 @@ from application.tenants.use_cases import (
     UpdateTenantSettingsUseCase,
     UpdateTenantUseCase,
 )
-from infrastructure.notifications.expo import ExpoPushGateway
+from infrastructure.notifications.expo_push_adapter import ExpoPushAdapter
 from infrastructure.persistence.repositories import (
     DjangoAccountRepository,
     DjangoAuditLogRepository,
@@ -112,7 +115,7 @@ def build_use_cases(auth_gateway=None, push_gateway=None):
     notification_repo = DjangoNotificationRepository()
 
     gateway = auth_gateway or SupabaseAdminClient()
-    pusher = push_gateway or ExpoPushGateway()
+    pusher = push_gateway or ExpoPushAdapter()
     otp_secret = getattr(settings, "OTP_HMAC_SECRET", "") or settings.SECRET_KEY
 
     place_order_uc = PlaceOrderUseCase(
@@ -181,8 +184,8 @@ def build_use_cases(auth_gateway=None, push_gateway=None):
         "get_canteen_slots": GetCanteenSlotsUseCase(canteen_repo),
         "get_canteen_queue_status": GetCanteenQueueStatusUseCase(canteen_repo),
         "list_favorites": ListFavoritesUseCase(favorite_repo),
-        "add_favorite": AddFavoriteUseCase(favorite_repo, canteen_repo, menu_repo),
-        "delete_favorite": DeleteFavoriteUseCase(favorite_repo),
+        "add_favorite": CreateFavoriteUseCase(DjangoUnitOfWork, favorite_repo, canteen_repo, menu_repo),
+        "delete_favorite": RemoveFavoriteUseCase(DjangoUnitOfWork, favorite_repo),
         "place_order": place_order_uc,
         "reorder_preview": OneTapReorderPreviewUseCase(order_repo, favorite_repo, menu_repo, canteen_repo),
         "reorder_execute": OneTapReorderUseCase(order_repo, favorite_repo, menu_repo, canteen_repo, place_order_uc),
@@ -191,6 +194,11 @@ def build_use_cases(auth_gateway=None, push_gateway=None):
         "request_collection_otp": RequestCollectionOTPUseCase(DjangoUnitOfWork, order_repo, audit_repo, otp_secret),
         "submit_reviews": SubmitItemReviewsUseCase(DjangoUnitOfWork, order_repo, review_repo),
         "register_device": RegisterDeviceTokenUseCase(account_repo),
+        "dispatch_order_notification": DispatchOrderNotification(
+            notification_repo,
+            pusher,
+            uow_factory=DjangoUnitOfWork,
+        ),
         # PRD 3B (Canteen Admin)
         "list_menu_items": ListMenuItemsUseCase(menu_repo),
         "upsert_menu_item": UpsertMenuItemUseCase(DjangoUnitOfWork, menu_repo, inventory_repo),
