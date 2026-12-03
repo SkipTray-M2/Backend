@@ -26,6 +26,12 @@ from interface.api.v1.favorites.views import (
     FavoriteDetailView,
     FavoritesListCreateView,
 )
+from interface.api.v1.orders.kitchen_views import (
+    BatchPrepareOrdersView,
+    BroadcastPrepDelayView,
+    KitchenQueueView,
+    OrderStatusTransitionView,
+)
 from interface.api.v1.orders.reorder_otp_views import RequestCollectionOTPView
 from interface.api.v1.reviews.consumer_views import ConsumerReviewsView
 from interface.api.v1.uni_admin.tenant_settings_views import CurrentTenantSettingsView
@@ -108,6 +114,10 @@ urlpatterns = [
     re_path(r"^reviews/?$", _reviews_endpoint, name="reviews"),
     re_path(rf"^reviews/{_REVIEW_UUID}/reply/?$", ReviewReplyView.as_view(), name="canteen-review-reply"),
     re_path(rf"^orders/{_ORDER_UUID}/no-show/?$", MarkOrderNoShowView.as_view(), name="canteen-order-no-show"),
+    re_path(r"^orders/kitchen-queue/?$", KitchenQueueView.as_view(), name="orders-kitchen-queue"),
+    re_path(r"^orders/batch-prepare/?$", BatchPrepareOrdersView.as_view(), name="orders-batch-prepare"),
+    re_path(r"^orders/broadcast-delay/?$", BroadcastPrepDelayView.as_view(), name="orders-broadcast-delay"),
+    re_path(rf"^orders/{_ORDER_UUID}/status/?$", OrderStatusTransitionView.as_view(), name="canteen-order-status"),
     # Shared / PRD 4B University Governance (Unified audit views preserve 5B SUPER_ADMIN + 4B UNI_ADMIN)
     re_path(r"^accounts/me/?$", AccountMeView.as_view(), name="accounts-me"),
     re_path(r"^accounts/complete-password-setup/?$", CompletePasswordSetupView.as_view(), name="complete-password-setup"),

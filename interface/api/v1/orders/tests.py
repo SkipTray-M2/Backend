@@ -285,6 +285,7 @@ class OtpDomainAndUseCaseTests(SimpleTestCase):
     SUPABASE_JWT_SECRET=TEST_JWT_SECRET,
     SUPABASE_URL="",
     OTP_HMAC_SECRET="test-otp-hmac-secret",
+    SECURE_SSL_REDIRECT=False,
 )
 class RequestOtpAPITests(APITestCase):
     @classmethod

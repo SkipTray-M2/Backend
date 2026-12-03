@@ -64,7 +64,7 @@ class IsSuperAdminPermissionUnitTests(SimpleTestCase):
             )
 
 
-@override_settings(SUPABASE_JWT_SECRET=TEST_JWT_SECRET, SUPABASE_URL="")
+@override_settings(SUPABASE_JWT_SECRET=TEST_JWT_SECRET, SUPABASE_URL="", SECURE_SSL_REDIRECT=False)
 class SuperAdminControlPlanePRD5BTests(APITestCase):
     @classmethod
     def setUpClass(cls) -> None:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
@@ -24,7 +24,7 @@ from domain.canteens.entities import (
     MenuItemEntity,
 )
 from domain.canteens.scheduling import IST, LunchSlotConfigEntity
-from domain.common.exceptions import SlugExistsException
+from domain.common.exceptions import ConflictDomainException, SlugExistsException
 from domain.tenants.entities import (
     ACTIVE_ORDER_STATUSES,
     TenantEntity,
@@ -42,6 +42,7 @@ from infrastructure.persistence.models import (
     PublicLunchSlotConfig,
     PublicMenuItem,
     PublicOrder,
+    PublicOrderDelayLog,
     PublicOrderItem,
     PublicOrderOtpChallenge,
     PublicOrderSecurityAuditLog,
@@ -1095,6 +1096,8 @@ def _serialize_order(obj: PublicOrder, items: list[PublicOrderItem]) -> dict[str
         "requested_pickup_time": obj.requested_pickup_time,
         "target_ready_by_time": obj.target_ready_by_time,
         "accepted_at": obj.accepted_at,
+        "preparation_started_at": obj.preparation_started_at,
+        "ready_at": obj.ready_at,
         "prep_time_minutes": obj.estimated_prep_duration_minutes,
         "is_takeaway": obj.is_takeaway,
         "idempotency_key": str(obj.idempotency_key) if obj.idempotency_key else None,
@@ -1347,6 +1350,121 @@ class DjangoOrderRepository:
         items = list(PublicOrderItem.objects.filter(order_id=order.id))
         return _serialize_order(order, items)
 
+    def get_orders_by_ids(
+        self,
+        order_ids: list[UUID],
+        *,
+        for_update: bool = False,
+    ) -> list[dict[str, Any]]:
+        if not order_ids:
+            return []
+        sorted_ids = sorted(order_ids)
+        qs = _lock_qs(PublicOrder.objects.filter(id__in=sorted_ids).order_by("id"), for_update)
+        orders = list(qs)
+        if not orders:
+            return []
+        items_by_order: dict[UUID, list[PublicOrderItem]] = {}
+        for it in PublicOrderItem.objects.filter(order_id__in=[o.id for o in orders]):
+            items_by_order.setdefault(it.order_id, []).append(it)
+        return [_serialize_order(o, items_by_order.get(o.id, [])) for o in orders]
+
+    def batch_mark_orders_preparing(
+        self,
+        *,
+        order_ids: list[UUID],
+        preparation_started_at: datetime,
+    ) -> list[dict[str, Any]]:
+        if not order_ids:
+            return []
+        sorted_ids = sorted(order_ids)
+        PublicOrder.objects.filter(id__in=sorted_ids).update(
+            status="PREPARING",
+            preparation_started_at=preparation_started_at,
+        )
+        return self.get_orders_by_ids(sorted_ids, for_update=False)
+
+    def list_orders_for_delay_broadcast(
+        self,
+        *,
+        tenant_id: UUID,
+        canteen_id: UUID,
+        slot_label: str,
+        statuses: tuple[str, ...],
+        for_update: bool = False,
+    ) -> list[dict[str, Any]]:
+        qs = _lock_qs(
+            PublicOrder.objects.filter(
+                tenant_id=tenant_id,
+                canteen_id=canteen_id,
+                pickup_time=slot_label,
+                status__in=statuses,
+            ).order_by("id"),
+            for_update,
+        )
+        orders = list(qs)
+        if not orders:
+            return []
+        items_by_order: dict[UUID, list[PublicOrderItem]] = {}
+        for it in PublicOrderItem.objects.filter(order_id__in=[o.id for o in orders]):
+            items_by_order.setdefault(it.order_id, []).append(it)
+        return [_serialize_order(o, items_by_order.get(o.id, [])) for o in orders]
+
+    def shift_orders_target_ready_by_time(
+        self,
+        *,
+        order_ids: list[UUID],
+        delay_minutes: int,
+    ) -> list[dict[str, Any]]:
+        if not order_ids:
+            return []
+        sorted_ids = sorted(order_ids)
+        delta = timedelta(minutes=delay_minutes)
+        orders = list(PublicOrder.objects.filter(id__in=sorted_ids).order_by("id"))
+        for order_obj in orders:
+            if order_obj.target_ready_by_time is None:
+                raise ConflictDomainException(
+                    f"Order '{order_obj.id}' has no target_ready_by_time and cannot be delayed.",
+                    code="MISSING_TARGET_READY_TIME",
+                )
+        for order_obj in orders:
+            order_obj.target_ready_by_time = order_obj.target_ready_by_time + delta
+            order_obj.save(update_fields=["target_ready_by_time"])
+        return self.get_orders_by_ids(sorted_ids, for_update=False)
+
+    def create_order_delay_log(
+        self,
+        *,
+        tenant_id: UUID,
+        canteen_id: UUID,
+        slot_label: str,
+        delay_minutes: int,
+        reason: str,
+        affected_orders_count: int,
+        broadcast_by: UUID,
+    ) -> dict[str, Any]:
+        obj = PublicOrderDelayLog.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=tenant_id,
+            canteen_id=canteen_id,
+            slot_label=slot_label,
+            delay_minutes=delay_minutes,
+            reason=reason,
+            affected_orders_count=affected_orders_count,
+            broadcast_by=broadcast_by,
+            created_at=timezone.now(),
+        )
+        return {
+            "id": obj.id,
+            "tenant_id": obj.tenant_id,
+            "canteen_id": obj.canteen_id,
+            "slot_label": obj.slot_label,
+            "delay_minutes": obj.delay_minutes,
+            "reason": obj.reason,
+            "affected_orders_count": obj.affected_orders_count,
+            "broadcast_by": obj.broadcast_by,
+            "created_at": obj.created_at,
+        }
+
     def list_active_orders_for_user(self, *, tenant_id: UUID, user_id: UUID) -> list[dict[str, Any]]:
         orders = list(
             PublicOrder.objects.filter(
@@ -1362,6 +1480,78 @@ class DjangoOrderRepository:
         for it in PublicOrderItem.objects.filter(order_id__in=order_ids):
             items_by_order.setdefault(it.order_id, []).append(it)
         return [_serialize_order(o, items_by_order.get(o.id, [])) for o in orders]
+
+    def list_kitchen_queue_orders(
+        self,
+        *,
+        tenant_id: UUID,
+        canteen_id: UUID,
+        statuses: tuple[str, ...],
+    ) -> list[dict[str, Any]]:
+        orders = list(
+            PublicOrder.objects.filter(
+                tenant_id=tenant_id,
+                canteen_id=canteen_id,
+                status__in=statuses,
+            ).order_by("target_ready_by_time", "created_at")
+        )
+        if not orders:
+            return []
+
+        orders.sort(key=lambda o: (o.target_ready_by_time or o.created_at, o.created_at))
+
+        order_ids = [o.id for o in orders]
+        order_items = list(PublicOrderItem.objects.filter(order_id__in=order_ids))
+        items_by_order: dict[UUID, list[PublicOrderItem]] = {}
+        menu_item_ids: set[UUID] = set()
+        for it in order_items:
+            items_by_order.setdefault(it.order_id, []).append(it)
+            menu_item_ids.add(it.menu_item_id)
+
+        menu_map = {
+            row["id"]: row
+            for row in PublicMenuItem.objects.filter(id__in=menu_item_ids).values(
+                "id",
+                "name",
+                "veg_non_veg",
+                "category",
+            )
+        }
+
+        cards: list[dict[str, Any]] = []
+        for order in orders:
+            card_items = []
+            for it in items_by_order.get(order.id, []):
+                menu_info = menu_map.get(it.menu_item_id, {})
+                card_items.append(
+                    {
+                        "id": it.id,
+                        "menu_item_id": it.menu_item_id,
+                        "item_name": menu_info.get("name"),
+                        "veg_non_veg": menu_info.get("veg_non_veg"),
+                        "category": menu_info.get("category"),
+                        "quantity": it.quantity,
+                        "unit_price": str(it.unit_price) if it.unit_price is not None else "0.00",
+                    }
+                )
+            cards.append(
+                {
+                    "id": order.id,
+                    "order_number": order.order_number,
+                    "status": order.status,
+                    "pickup_time": order.pickup_time,
+                    "requested_pickup_time": order.requested_pickup_time,
+                    "target_ready_by_time": order.target_ready_by_time,
+                    "prep_time_minutes": order.estimated_prep_duration_minutes,
+                    "is_takeaway": order.is_takeaway,
+                    "accepted_at": order.accepted_at,
+                    "preparation_started_at": order.preparation_started_at,
+                    "ready_at": order.ready_at,
+                    "created_at": order.created_at,
+                    "items": card_items,
+                }
+            )
+        return cards
 
     def next_daily_order_number(self, *, canteen_id: UUID, order_date: date) -> int:
         cid_val = canteen_id.hex if connection.vendor == "sqlite" else str(canteen_id)
@@ -1435,10 +1625,19 @@ class DjangoOrderRepository:
         order_id: UUID,
         status: str,
         cancellation_reason: str | None = None,
+        accepted_at: datetime | None = None,
+        preparation_started_at: datetime | None = None,
+        ready_at: datetime | None = None,
     ) -> dict[str, Any]:
         updates: dict[str, Any] = {"status": status}
         if cancellation_reason is not None:
             updates["cancellation_reason"] = cancellation_reason
+        if accepted_at is not None:
+            updates["accepted_at"] = accepted_at
+        if preparation_started_at is not None:
+            updates["preparation_started_at"] = preparation_started_at
+        if ready_at is not None:
+            updates["ready_at"] = ready_at
         PublicOrder.objects.filter(id=order_id).update(**updates)
         return self.get_order_by_id(order_id)  # type: ignore[return-value]
 

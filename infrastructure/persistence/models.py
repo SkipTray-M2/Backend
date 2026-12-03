@@ -392,3 +392,19 @@ class PublicUserNotification(models.Model):
     class Meta:
         managed = False
         db_table = "user_notifications"
+
+
+class PublicOrderDelayLog(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4)
+    tenant_id = models.UUIDField()
+    canteen_id = models.UUIDField()
+    slot_label = models.TextField()
+    delay_minutes = models.IntegerField()
+    reason = models.TextField()
+    affected_orders_count = models.IntegerField(default=0)
+    broadcast_by = models.UUIDField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        managed = False
+        db_table = "order_delay_logs"

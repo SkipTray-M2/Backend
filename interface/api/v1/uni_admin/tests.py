@@ -100,7 +100,7 @@ def _uni_ddl_statements(is_postgres: bool) -> list[str]:
     ]
 
 
-@override_settings(SUPABASE_JWT_SECRET=TEST_JWT_SECRET, SUPABASE_URL="")
+@override_settings(SUPABASE_JWT_SECRET=TEST_JWT_SECRET, SUPABASE_URL="", SECURE_SSL_REDIRECT=False)
 class UniversityGovernancePRD4BTests(APITestCase):
     @classmethod
     def setUpClass(cls):

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime, timedelta
+from typing import Any
 
 from domain.common.exceptions import (
     InvalidOrderTransitionException,
     OrderAlreadyAcceptedException,
+    ValidationDomainException,
 )
 
 VALID_ORDER_TRANSITIONS: dict[str, frozenset[str]] = {
@@ -21,6 +24,10 @@ VALID_ORDER_TRANSITIONS: dict[str, frozenset[str]] = {
 }
 
 NO_SHOW_GRACE_MINUTES = 15
+
+ADMIN_TRANSITION_TARGETS: frozenset[str] = frozenset(
+    {"ACCEPTED", "REJECTED", "PREPARING", "READY"}
+)
 
 
 def validate_order_transition(current_status: str, target_status: str) -> None:
@@ -50,3 +57,40 @@ def ensure_no_show_eligible(
             current_status,
             "NO_SHOW (15-minute grace period has not elapsed)",
         )
+
+
+def validate_admin_status_transition(current_status: str, target_status: str) -> None:
+    """Validate a canteen-admin order transition against permitted admin target statuses."""
+    if target_status not in ADMIN_TRANSITION_TARGETS:
+        raise InvalidOrderTransitionException(current_status, target_status)
+    validate_order_transition(current_status, target_status)
+
+
+def validate_batch_prepare_inputs(order_ids: Sequence[Any]) -> None:
+    """Ensure batch preparation receives a non-empty, duplicate-free collection of order IDs."""
+    if not order_ids:
+        raise ValidationDomainException(
+            "At least one order_id is required for batch preparation.",
+            code="EMPTY_BATCH",
+        )
+    if len(set(order_ids)) != len(order_ids):
+        raise ValidationDomainException(
+            "Duplicate order_ids are not allowed in batch preparation.",
+            code="DUPLICATE_ORDER_IDS",
+        )
+
+
+def validate_delay_broadcast(delay_minutes: int, reason: str) -> str:
+    """Validate prep delay broadcast bounds (1-120 mins) and non-whitespace reason (>= 3 chars)."""
+    if isinstance(delay_minutes, bool) or not isinstance(delay_minutes, int) or not (1 <= delay_minutes <= 120):
+        raise ValidationDomainException(
+            "delay_minutes must be an integer between 1 and 120.",
+            code="INVALID_DELAY_MINUTES",
+        )
+    cleaned_reason = (reason or "").strip()
+    if len(cleaned_reason) < 3:
+        raise ValidationDomainException(
+            "Delay reason must contain at least 3 non-whitespace characters.",
+            code="INVALID_DELAY_REASON",
+        )
+    return cleaned_reason

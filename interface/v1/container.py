@@ -58,16 +58,20 @@ from application.inventory.use_cases import (
 )
 from application.notifications.dispatch_push import DispatchOrderNotification
 from application.orders.admin_use_cases import MarkOrderNoShowUseCase
+from application.orders.batch_prepare import BatchPrepareOrders
+from application.orders.broadcast_delay import BroadcastPrepDelayAlert
 from application.orders.consumer_use_cases import (
     CancelOrderUseCase,
     ListActiveOrdersUseCase,
     PlaceOrderUseCase,
 )
+from application.orders.get_kitchen_queue import GetKitchenQueueUseCase
 from application.orders.reorder import (
     OneTapReorderPreviewUseCase,
     OneTapReorderUseCase,
 )
 from application.orders.request_otp import RequestCollectionOTPUseCase
+from application.orders.transition_status import TransitionOrderStatusUseCase
 from application.reviews.submit_review import SubmitItemReviewsUseCase
 from application.reviews.use_cases import (
     ListCanteenReviewsUseCase,
@@ -117,6 +121,12 @@ def build_use_cases(auth_gateway=None, push_gateway=None):
     gateway = auth_gateway or SupabaseAdminClient()
     pusher = push_gateway or ExpoPushAdapter()
     otp_secret = getattr(settings, "OTP_HMAC_SECRET", "") or settings.SECRET_KEY
+
+    dispatch_notification = DispatchOrderNotification(
+        notification_repo,
+        pusher,
+        uow_factory=DjangoUnitOfWork,
+    )
 
     place_order_uc = PlaceOrderUseCase(
         DjangoUnitOfWork,
@@ -194,11 +204,7 @@ def build_use_cases(auth_gateway=None, push_gateway=None):
         "request_collection_otp": RequestCollectionOTPUseCase(DjangoUnitOfWork, order_repo, audit_repo, otp_secret),
         "submit_reviews": SubmitItemReviewsUseCase(DjangoUnitOfWork, order_repo, review_repo),
         "register_device": RegisterDeviceTokenUseCase(account_repo),
-        "dispatch_order_notification": DispatchOrderNotification(
-            notification_repo,
-            pusher,
-            uow_factory=DjangoUnitOfWork,
-        ),
+        "dispatch_order_notification": dispatch_notification,
         # PRD 3B (Canteen Admin)
         "list_menu_items": ListMenuItemsUseCase(menu_repo),
         "upsert_menu_item": UpsertMenuItemUseCase(DjangoUnitOfWork, menu_repo, inventory_repo),
@@ -222,5 +228,23 @@ def build_use_cases(auth_gateway=None, push_gateway=None):
             account_repo,
             notification_repo,
             pusher,
+        ),
+        "get_kitchen_queue": GetKitchenQueueUseCase(canteen_repo, order_repo),
+        "transition_order_status": TransitionOrderStatusUseCase(
+            DjangoUnitOfWork,
+            order_repo,
+            menu_repo,
+            inventory_repo,
+            dispatch_notification,
+        ),
+        "batch_prepare_orders": BatchPrepareOrders(
+            DjangoUnitOfWork,
+            order_repo,
+            dispatch_notification,
+        ),
+        "broadcast_prep_delay": BroadcastPrepDelayAlert(
+            DjangoUnitOfWork,
+            order_repo,
+            dispatch_notification,
         ),
     }

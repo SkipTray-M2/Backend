@@ -359,7 +359,58 @@ class OrderRepository(Protocol):
 
     def get_order_by_id(self, order_id: UUID, *, for_update: bool = False) -> dict[str, Any] | None: ...
 
+    def get_orders_by_ids(
+        self,
+        order_ids: list[UUID],
+        *,
+        for_update: bool = False,
+    ) -> list[dict[str, Any]]: ...
+
+    def batch_mark_orders_preparing(
+        self,
+        *,
+        order_ids: list[UUID],
+        preparation_started_at: datetime,
+    ) -> list[dict[str, Any]]: ...
+
+    def list_orders_for_delay_broadcast(
+        self,
+        *,
+        tenant_id: UUID,
+        canteen_id: UUID,
+        slot_label: str,
+        statuses: tuple[str, ...],
+        for_update: bool = False,
+    ) -> list[dict[str, Any]]: ...
+
+    def shift_orders_target_ready_by_time(
+        self,
+        *,
+        order_ids: list[UUID],
+        delay_minutes: int,
+    ) -> list[dict[str, Any]]: ...
+
+    def create_order_delay_log(
+        self,
+        *,
+        tenant_id: UUID,
+        canteen_id: UUID,
+        slot_label: str,
+        delay_minutes: int,
+        reason: str,
+        affected_orders_count: int,
+        broadcast_by: UUID,
+    ) -> dict[str, Any]: ...
+
     def list_active_orders_for_user(self, *, tenant_id: UUID, user_id: UUID) -> list[dict[str, Any]]: ...
+
+    def list_kitchen_queue_orders(
+        self,
+        *,
+        tenant_id: UUID,
+        canteen_id: UUID,
+        statuses: tuple[str, ...],
+    ) -> list[dict[str, Any]]: ...
 
     def next_daily_order_number(self, *, canteen_id: UUID, order_date: date) -> int: ...
 
@@ -388,6 +439,9 @@ class OrderRepository(Protocol):
         order_id: UUID,
         status: str,
         cancellation_reason: str | None = None,
+        accepted_at: datetime | None = None,
+        preparation_started_at: datetime | None = None,
+        ready_at: datetime | None = None,
     ) -> dict[str, Any]: ...
 
     def get_otp_challenge(self, order_id: UUID, *, for_update: bool = False) -> dict[str, Any] | None: ...

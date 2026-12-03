@@ -334,6 +334,19 @@ def _build_ddl_statements(is_postgres: bool) -> list[str]:
             created_at {dt_type} NOT NULL
         )
         """,
+        f"""
+        CREATE TABLE IF NOT EXISTS order_delay_logs (
+            id {uuid_type} PRIMARY KEY,
+            tenant_id {uuid_type} NOT NULL,
+            canteen_id {uuid_type} NOT NULL,
+            slot_label TEXT NOT NULL,
+            delay_minutes INTEGER NOT NULL CHECK (delay_minutes > 0 AND delay_minutes <= 120),
+            reason TEXT NOT NULL CHECK (length(trim(reason)) >= 3),
+            affected_orders_count INTEGER NOT NULL DEFAULT 0,
+            broadcast_by {uuid_type} NOT NULL,
+            created_at {dt_type} NOT NULL
+        )
+        """,
     ]
     if is_postgres:
         statements = [
@@ -378,7 +391,7 @@ def _make_supabase_jwt(user_id: uuid.UUID, email: str = "root@skiptray.com") -> 
     return jwt.encode(payload, TEST_JWT_SECRET, algorithm="HS256")
 
 
-@override_settings(SUPABASE_JWT_SECRET=TEST_JWT_SECRET, SUPABASE_URL="")
+@override_settings(SUPABASE_JWT_SECRET=TEST_JWT_SECRET, SUPABASE_URL="", SECURE_SSL_REDIRECT=False)
 class SuperAdminControlPlaneV1Tests(APITestCase):
     @classmethod
     def setUpClass(cls):
@@ -393,6 +406,7 @@ class SuperAdminControlPlaneV1Tests(APITestCase):
             if connection.vendor == "postgresql":
                 cursor.execute("DROP TABLE IF EXISTS auth.users")
             for table in (
+                "order_delay_logs",
                 "order_security_audit_log",
                 "admin_provisioning_audit_log",
                 "orders",

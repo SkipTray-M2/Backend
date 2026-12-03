@@ -269,6 +269,7 @@ class ManageFavoritesUnitTests(SimpleTestCase):
 @override_settings(
     SUPABASE_JWT_SECRET=TEST_JWT_SECRET,
     SUPABASE_URL="",
+    SECURE_SSL_REDIRECT=False,
 )
 class FavoritesAPITests(APITestCase):
     @classmethod
