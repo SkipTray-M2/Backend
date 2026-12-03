@@ -31,6 +31,7 @@ from infrastructure.auth.permissions import (
     IsSuperAdmin,
     ResolveTenantPermission,
 )
+from interface.api.v1.uni_admin.serializers import MeSerializer
 from interface.v1.container import build_use_cases
 from interface.v1.exceptions import v1_exception_handler
 from interface.v1.serializers import (
@@ -149,19 +150,7 @@ class BaseCanteenAdminAPIView(_BaseV1APIView):
 
 class SuperAdminMeView(BaseSuperAdminAPIView):
     def get(self, request):
-        user = request.user
-        return Response(
-            {
-                "id": str(user.id),
-                "email": user.email,
-                "name": user.name,
-                "role": user.role,
-                "tenant_id": str(user.tenant_id) if user.tenant_id else None,
-                "canteen_id": str(user.canteen_id) if user.canteen_id else None,
-                "must_change_password": user.must_change_password,
-            },
-            status=status.HTTP_200_OK,
-        )
+        return Response(MeSerializer(request.user).data, status=status.HTTP_200_OK)
 
 
 def _actor_must_change_password(request) -> bool:

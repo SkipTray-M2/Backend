@@ -466,6 +466,7 @@ class SuperAdminControlPlaneV1Tests(APITestCase):
         resp = self.client.get("/api/v1/accounts/me")
         self.assertEqual(resp.status_code, status.HTTP_200_OK)
         self.assertEqual(resp.data["role"], "SUPER_ADMIN")
+        self.assertIsNone(resp.data["tenant_slug"])
         self.assertIn("Content-Security-Policy", resp)
         self.assertIn("Permissions-Policy", resp)
 

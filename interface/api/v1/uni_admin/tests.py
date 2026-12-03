@@ -288,6 +288,7 @@ class UniversityGovernancePRD4BTests(APITestCase):
         me_resp = self.client.get("/api/v1/accounts/me", **self._auth(self.uni_token))
         self.assertEqual(me_resp.status_code, status.HTTP_200_OK)
         self.assertTrue(me_resp.data["must_change_password"])
+        self.assertEqual(me_resp.data["tenant_slug"], "anna-univ")
         self.assertEqual(me_resp.data["tenant"]["slug"], "anna-univ")
 
         # Complete password setup

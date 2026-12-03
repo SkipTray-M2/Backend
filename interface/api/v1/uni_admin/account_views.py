@@ -20,6 +20,7 @@ from interface.api.v1.uni_admin.base import (
 )
 from interface.api.v1.uni_admin.serializers import (
     CompletePasswordSetupSerializer,
+    MeSerializer,
     ProvisionCanteenAdminSerializer,
     ResetStudentStrikesSerializer,
 )
@@ -49,19 +50,10 @@ class AccountMeView(BaseAuthenticatedV1APIView):
             tenant = resolve_request_tenant(request)
             verify_tenant_access(actor_tenant_id=user.tenant_id, resolved_tenant_id=tenant["id"])
 
-        payload = {
-            "id": str(user.id),
-            "email": user.email,
-            "name": user.name,
-            "role": user.role,
-            "tenant_id": str(user.tenant_id) if user.tenant_id else None,
-            "canteen_id": str(user.canteen_id) if user.canteen_id else None,
-            "must_change_password": user.must_change_password,
-        }
+        tenant_data = None
         if user.role != SUPER_ADMIN_ROLE and user.tenant_id is not None:
             tenant_data = DjangoTenantRepository().get_by_id(user.tenant_id)
-            if tenant_data is not None:
-                payload["tenant"] = tenant_data
+        payload = MeSerializer({"user": user, "tenant_data": tenant_data}).data
         return Response(payload, status=status.HTTP_200_OK)
 
 

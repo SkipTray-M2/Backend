@@ -1,8 +1,39 @@
-"""DRF input serializers for PRD 4B University Governance endpoints."""
+"""DRF serializers for PRD 4B University Governance and /api/v1/accounts/me."""
 
 from __future__ import annotations
 
+from typing import Any
+
 from rest_framework import serializers
+
+
+class MeSerializer(serializers.Serializer):
+    """Serializes the authenticated user profile and resolved tenant_slug."""
+
+    def to_representation(self, instance: Any) -> dict[str, Any]:
+        user = instance["user"] if isinstance(instance, dict) else instance
+        tenant_data = instance.get("tenant_data") if isinstance(instance, dict) else None
+        tenant = getattr(user, "tenant", None)
+        if tenant is not None:
+            tenant_slug = tenant.get("slug") if isinstance(tenant, dict) else getattr(tenant, "slug", None)
+        elif tenant_data is not None:
+            tenant_slug = tenant_data.get("slug")
+        else:
+            tenant_slug = None
+
+        payload: dict[str, Any] = {
+            "id": str(user.id),
+            "email": user.email,
+            "name": user.name,
+            "role": user.role,
+            "tenant_id": str(user.tenant_id) if getattr(user, "tenant_id", None) else None,
+            "tenant_slug": tenant_slug,
+            "canteen_id": str(user.canteen_id) if getattr(user, "canteen_id", None) else None,
+            "must_change_password": user.must_change_password,
+        }
+        if tenant_data is not None:
+            payload["tenant"] = tenant_data
+        return payload
 
 
 class CompletePasswordSetupSerializer(serializers.Serializer):
