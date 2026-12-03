@@ -1,4 +1,6 @@
 from uuid import UUID
+from drf_spectacular.utils import OpenApiResponse, extend_schema, inline_serializer
+from rest_framework import serializers as drf_serializers
 from rest_framework import status
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -33,6 +35,11 @@ from tenants.models import Tenant
 class CreateUniversityTenantView(APIView):
     permission_classes = [IsSuperAdmin]
 
+    @extend_schema(
+        request=CreateUniversityTenantSerializer,
+        responses={201: TenantDetailSerializer, 400: OpenApiResponse(description="Validation error"), 403: OpenApiResponse(description="Forbidden")},
+        tags=["Tenants"],
+    )
     def post(self, request):
         serializer = CreateUniversityTenantSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -50,6 +57,11 @@ class CreateUniversityTenantView(APIView):
 class TenantBrandingView(APIView):
     permission_classes = [IsSuperAdmin | IsUniAdmin]
 
+    @extend_schema(
+        request=UpdateTenantBrandingSerializer,
+        responses={200: OpenApiResponse(description="Updated tenant branding"), 400: OpenApiResponse(description="Validation error"), 403: OpenApiResponse(description="Forbidden")},
+        tags=["Tenants"],
+    )
     def patch(self, request):
         serializer = UpdateTenantBrandingSerializer(data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
@@ -80,6 +92,11 @@ class CanteenListCreateView(APIView):
             return [IsUniAdmin()]
         return [IsAuthenticated()]
 
+    @extend_schema(
+        operation_id="canteens_list",
+        responses={200: CanteenSerializer(many=True)},
+        tags=["Canteens"],
+    )
     def get(self, request):
         canteens = list_active_tenant_canteens(request=request)
         return Response(
@@ -87,6 +104,11 @@ class CanteenListCreateView(APIView):
             status=status.HTTP_200_OK,
         )
 
+    @extend_schema(
+        request=CreateCanteenSerializer,
+        responses={201: CanteenSerializer, 400: OpenApiResponse(description="Validation error"), 403: OpenApiResponse(description="Forbidden")},
+        tags=["Canteens"],
+    )
     def post(self, request):
         serializer = CreateCanteenSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -108,6 +130,11 @@ class CanteenDetailUpdateView(APIView):
             return [IsCanteenAdminOrUniAdmin()]
         return [IsAuthenticated()]
 
+    @extend_schema(
+        operation_id="canteens_retrieve",
+        responses={200: CanteenSerializer, 404: OpenApiResponse(description="Not found")},
+        tags=["Canteens"],
+    )
     def get(self, request, canteen_id: UUID):
         canteen = get_canteen_detail(request=request, canteen_id=canteen_id)
         return Response(
@@ -115,6 +142,11 @@ class CanteenDetailUpdateView(APIView):
             status=status.HTTP_200_OK,
         )
 
+    @extend_schema(
+        request=UpdateCanteenSerializer,
+        responses={200: CanteenSerializer, 400: OpenApiResponse(description="Validation error"), 403: OpenApiResponse(description="Forbidden"), 404: OpenApiResponse(description="Not found")},
+        tags=["Canteens"],
+    )
     def patch(self, request, canteen_id: UUID):
         serializer = UpdateCanteenSerializer(data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
@@ -133,6 +165,11 @@ class CanteenDetailUpdateView(APIView):
 class CanteenStatusToggleView(APIView):
     permission_classes = [IsCanteenAdminOrUniAdmin]
 
+    @extend_schema(
+        request=ToggleCanteenStatusSerializer,
+        responses={200: CanteenSerializer, 400: OpenApiResponse(description="Validation error"), 403: OpenApiResponse(description="Forbidden")},
+        tags=["Canteens"],
+    )
     def patch(self, request, canteen_id: UUID):
         serializer = ToggleCanteenStatusSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -151,6 +188,21 @@ class CanteenStatusToggleView(APIView):
 class AssignCanteenAdminView(APIView):
     permission_classes = [IsUniAdmin]
 
+    @extend_schema(
+        request=AssignCanteenAdminSerializer,
+        responses={
+            200: inline_serializer(
+                name="AssignCanteenAdminResponse",
+                fields={
+                    "user": AssignedAdminSummarySerializer(),
+                    "audit_log": CanteenAdminAuditLogSerializer(),
+                },
+            ),
+            403: OpenApiResponse(description="Forbidden"),
+            404: OpenApiResponse(description="Not found"),
+        },
+        tags=["Canteens"],
+    )
     def post(self, request, canteen_id: UUID):
         serializer = AssignCanteenAdminSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
