@@ -4,7 +4,28 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import secrets
 from uuid import UUID
+
+
+def generate_otp_and_hash(
+    secret_key: str | bytes,
+    *,
+    order_id: UUID | str,
+) -> tuple[str, str]:
+    """
+    Generate a 6-digit zero-padded OTP using CSPRNG and return
+    `(otp_code, f"{salt}${hmac_sha256}")`.
+    """
+    otp_code = f"{secrets.randbelow(1_000_000):06d}"
+    salt = secrets.token_hex(16)
+    digest = compute_otp_digest(
+        secret_key,
+        salt=salt,
+        order_id=order_id,
+        otp_code=otp_code,
+    )
+    return otp_code, f"{salt}${digest}"
 
 
 def compute_otp_digest(
