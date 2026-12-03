@@ -5,6 +5,7 @@ from __future__ import annotations
 from rest_framework.permissions import BasePermission
 
 from domain.accounts.policies import SUPER_ADMIN_ROLE
+from infrastructure.persistence.models import PublicTenant
 
 
 class IsSuperAdmin(BasePermission):
@@ -27,6 +28,10 @@ class IsCanteenAdmin(BasePermission):
     def has_permission(self, request, view) -> bool:
         user = getattr(request, "user", None)
         tenant = getattr(request, "tenant", None)
+        if tenant is None:
+            tenant_slug = (request.headers.get("X-Tenant-Slug") or "").strip()
+            if tenant_slug:
+                tenant = PublicTenant.objects.filter(slug=tenant_slug, is_active=True).first()
         if not user or not getattr(user, "is_authenticated", False):
             return False
         if getattr(user, "must_change_password", False):

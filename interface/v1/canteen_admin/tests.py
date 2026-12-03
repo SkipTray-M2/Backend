@@ -226,6 +226,7 @@ def _build_3b_ddl(is_postgres: bool) -> list[str]:
 
 @override_settings(
     SUPABASE_JWT_SECRET=TEST_JWT_SECRET,
+    SUPABASE_URL="",
     SUPABASE_JWKS_URL="",
     SUPABASE_JWT_AUDIENCE="authenticated",
 )
