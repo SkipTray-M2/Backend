@@ -47,19 +47,29 @@ jobs:
           pip install -r requirements.txt
           pip install ruff pip-audit
 
+      - name: Prepare CI report directory
+        run: mkdir -p "${{ runner.temp }}/ci-reports"
+
       - name: Syntax check
-        run: python -m compileall -q -x '(\.venv|venv|\.git)' .
+        run: |
+          set -o pipefail
+          python -m compileall -q -x '(\.venv|venv|\.git)' . 2>&1 | tee "${{ runner.temp }}/ci-reports/syntax.log"
 
       - name: Ruff fatal syntax & undefined-name check
-        run: ruff check --select E9,F63,F7,F82 --extend-exclude "*/migrations/*,supabase/*" .
+        run: |
+          set -o pipefail
+          ruff check --select E9,F63,F7,F82 --extend-exclude "*/migrations/*,supabase/*" . 2>&1 | tee "${{ runner.temp }}/ci-reports/ruff-fatal.log"
 
       - name: Ruff full lint (non-blocking)
         continue-on-error: true
-        run: ruff check --extend-exclude "*/migrations/*,supabase/*" .
+        run: |
+          set -o pipefail
+          ruff check --extend-exclude "*/migrations/*,supabase/*" . 2>&1 | tee "${{ runner.temp }}/ci-reports/ruff-full.log"
 
       - name: Clean Architecture boundary check
         run: |
-          python - <<'EOF'
+          set -o pipefail
+          python - <<'EOF' 2>&1 | tee "${{ runner.temp }}/ci-reports/clean-arch.log"
           import ast
           import pathlib
           import sys
@@ -94,21 +104,39 @@ jobs:
           EOF
 
       - name: Audit Python dependencies
-        run: pip-audit -r requirements.txt
+        run: |
+          set -o pipefail
+          pip-audit -r requirements.txt 2>&1 | tee "${{ runner.temp }}/ci-reports/pip-audit.log"
 
       - name: Django system & migration checks
         env:
           DEBUG: "True"
         run: |
-          python manage.py check
-          python manage.py makemigrations --check --dry-run
+          set -o pipefail
+          {
+            python manage.py check
+            python manage.py makemigrations --check --dry-run
+          } 2>&1 | tee "${{ runner.temp }}/ci-reports/django-checks.log"
 
       - name: Django deployment checks
         env:
           DEBUG: "False"
-        run: python manage.py check --deploy --fail-level ERROR
+        run: |
+          set -o pipefail
+          python manage.py check --deploy --fail-level ERROR 2>&1 | tee "${{ runner.temp }}/ci-reports/django-deploy.log"
 
       - name: Run test suite
         env:
           DEBUG: "True"
-        run: python manage.py test --verbosity=2
+        run: |
+          set -o pipefail
+          python manage.py test --verbosity=2 2>&1 | tee "${{ runner.temp }}/ci-reports/tests.log"
+
+      - name: Upload CI error logs artifact
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-error-logs-${{ github.run_id }}
+          path: ${{ runner.temp }}/ci-reports/
+          retention-days: 14
+          if-no-files-found: ignore
