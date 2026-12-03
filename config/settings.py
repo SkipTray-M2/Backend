@@ -35,6 +35,7 @@ INSTALLED_APPS = [
     "tenants",
     "accounts",
     "canteens",
+    "orders",
     # "menu",
     # "orders",
     # "payments",
@@ -100,3 +101,10 @@ STATIC_URL = "static/"
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 PAYMENT_WEBHOOK_SECRET = os.getenv("PAYMENT_WEBHOOK_SECRET", "skiptray-sandbox-secret")
+
+CORS_ALLOWED_ORIGINS = [
+    "http://localhost:5173",
+]
+CORS_ALLOWED_ORIGIN_REGEXES = [
+    r"^https://[a-z0-9-]+\.skiptray\.com$",
+]
