@@ -1,0 +1,1 @@
+"""Canteen application use cases."""

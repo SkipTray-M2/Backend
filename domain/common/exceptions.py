@@ -74,3 +74,109 @@ class ActiveOrdersExistException(DomainException):
 class UpstreamAuthException(DomainException):
     def __init__(self, message: str = "Failed to communicate with identity provider.") -> None:
         super().__init__(message, code="SUPABASE_AUTH_ERROR", http_status=502)
+
+
+class ServiceClosedException(DomainException):
+    def __init__(self, message: str = "Canteen lunch pre-order service is currently closed.") -> None:
+        super().__init__(message, code="SERVICE_CLOSED", http_status=409)
+
+
+class SundayClosedException(DomainException):
+    def __init__(self, message: str = "Canteen is closed on Sundays.") -> None:
+        super().__init__(message, code="SUNDAY_CLOSED", http_status=409)
+
+
+class SlotValidationException(DomainException):
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str,
+        http_status: int = 400,
+        next_feasible_slot: str | None = None,
+    ) -> None:
+        extra: dict[str, Any] = {}
+        if next_feasible_slot is not None:
+            extra["next_feasible_slot"] = next_feasible_slot
+        super().__init__(message, code=code, http_status=http_status, extra=extra)
+
+
+class UserSuspendedException(DomainException):
+    def __init__(self, *, strike_count: int, suspended_until: Any) -> None:
+        until_iso = suspended_until.isoformat() if hasattr(suspended_until, "isoformat") else str(suspended_until)
+        super().__init__(
+            "Account is temporarily suspended due to no-show strikes.",
+            code="USER_SUSPENDED",
+            http_status=403,
+            extra={"strike_count": strike_count, "suspended_until": until_iso},
+        )
+
+
+class InsufficientStockException(DomainException):
+    def __init__(self, message: str = "Insufficient inventory stock for requested operation.") -> None:
+        super().__init__(message, code="INSUFFICIENT_STOCK", http_status=400)
+
+
+class ItemSoldOutException(DomainException):
+    def __init__(self, item_name: str | None = None) -> None:
+        msg = f"Menu item '{item_name}' is currently sold out." if item_name else "One or more menu items are sold out."
+        super().__init__(msg, code="ITEM_SOLD_OUT", http_status=409)
+
+
+class OrderAlreadyAcceptedException(DomainException):
+    def __init__(self, status: str | None = None) -> None:
+        msg = (
+            f"Order cannot be cancelled because it is already in '{status}' status."
+            if status
+            else "Order has already been accepted and cannot be cancelled."
+        )
+        super().__init__(msg, code="ORDER_ALREADY_ACCEPTED", http_status=409)
+
+
+class InvalidOrderTransitionException(DomainException):
+    def __init__(self, current_status: str, target_status: str) -> None:
+        super().__init__(
+            f"Cannot transition order from '{current_status}' to '{target_status}'.",
+            code="INVALID_ORDER_STATUS",
+            http_status=409,
+        )
+
+
+class OtpLockedException(DomainException):
+    def __init__(self, message: str = "OTP verification is locked due to too many failed attempts.") -> None:
+        super().__init__(message, code="OTP_LOCKED", http_status=423)
+
+
+class OtpCooldownException(DomainException):
+    def __init__(self, resend_available_at: Any = None) -> None:
+        extra: dict[str, Any] = {}
+        if resend_available_at is not None:
+            extra["resend_available_at"] = (
+                resend_available_at.isoformat()
+                if hasattr(resend_available_at, "isoformat")
+                else str(resend_available_at)
+            )
+        super().__init__(
+            "Please wait before requesting a new collection OTP.",
+            code="OTP_COOLDOWN",
+            http_status=429,
+            extra=extra,
+        )
+
+
+class ReviewAlreadyAnsweredException(DomainException):
+    def __init__(self) -> None:
+        super().__init__(
+            "This review has already been answered.",
+            code="ALREADY_ANSWERED",
+            http_status=409,
+        )
+
+
+class DuplicateReviewException(DomainException):
+    def __init__(self) -> None:
+        super().__init__(
+            "A review has already been submitted for this order item.",
+            code="DUPLICATE_REVIEW",
+            http_status=409,
+        )

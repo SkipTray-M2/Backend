@@ -14,7 +14,10 @@ from application.ports import (
     TenantRepository,
 )
 from domain.accounts.policies import (
+    DEVICE_PLATFORMS,
+    STAFF_ROLE,
     UNI_ADMIN_ROLE,
+    validate_staff_inputs,
     validate_uni_admin_inputs,
     verify_super_admin_access,
 )
@@ -115,3 +118,106 @@ class ProvisionTenantAdminUseCase:
 
         profile["email"] = normalized_email
         return profile
+
+
+@dataclass(frozen=True)
+class ProvisionCanteenStaffCommand:
+    actor_id: UUID
+    tenant_id: UUID
+    canteen_id: UUID
+    ip_address: str | None
+    name: str
+    email: str
+    password: str
+    id_number: str | None = None
+
+
+class ListCanteenStaffUseCase:
+    def __init__(self, account_repo: AccountRepository) -> None:
+        self._account_repo = account_repo
+
+    def execute(self, *, tenant_id: UUID, canteen_id: UUID) -> list[dict[str, Any]]:
+        return self._account_repo.list_canteen_staff(tenant_id=tenant_id, canteen_id=canteen_id)
+
+
+class ProvisionCanteenStaffUseCase:
+    def __init__(
+        self,
+        uow_factory: Callable[[], UnitOfWork],
+        account_repo: AccountRepository,
+        audit_repo: AuditLogRepository,
+        auth_gateway: SupabaseAuthGateway,
+    ) -> None:
+        self._uow_factory = uow_factory
+        self._account_repo = account_repo
+        self._audit_repo = audit_repo
+        self._auth_gateway = auth_gateway
+
+    def execute(self, cmd: ProvisionCanteenStaffCommand) -> dict[str, Any]:
+        normalized_email, cleaned_name, cleaned_id_number = validate_staff_inputs(
+            email=cmd.email,
+            name=cmd.name,
+            password=cmd.password,
+            id_number=cmd.id_number,
+        )
+
+        auth_user_id = self._auth_gateway.create_user(
+            email=normalized_email,
+            password=cmd.password,
+            name=cleaned_name,
+        )
+
+        try:
+            with self._uow_factory():
+                profile = self._account_repo.create_staff_profile(
+                    user_id=auth_user_id,
+                    name=cleaned_name,
+                    id_number=cleaned_id_number,
+                    tenant_id=cmd.tenant_id,
+                    canteen_id=cmd.canteen_id,
+                )
+                self._audit_repo.record_provisioning_event(
+                    tenant_id=cmd.tenant_id,
+                    actor_id=cmd.actor_id,
+                    target_user_id=auth_user_id,
+                    canteen_id=cmd.canteen_id,
+                    action="STAFF_PROVISIONED",
+                    target_role=STAFF_ROLE,
+                    ip_address=cmd.ip_address,
+                    metadata={"email": normalized_email},
+                )
+        except Exception:
+            try:
+                self._auth_gateway.delete_user(auth_user_id)
+            except Exception:
+                pass
+            raise
+
+        profile["email"] = normalized_email
+        return profile
+
+
+class RegisterDeviceTokenUseCase:
+    def __init__(self, account_repo: AccountRepository) -> None:
+        self._account_repo = account_repo
+
+    def execute(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: UUID,
+        push_token: str,
+        platform: str,
+    ) -> dict[str, Any]:
+        cleaned_token = (push_token or "").strip()
+        if not cleaned_token or len(cleaned_token) > 512:
+            raise ValidationDomainException("push_token must be between 1 and 512 characters.", code="INVALID_TOKEN")
+        normalized_platform = (platform or "").strip().upper()
+        if normalized_platform not in DEVICE_PLATFORMS:
+            raise ValidationDomainException("platform must be IOS or ANDROID.", code="INVALID_PLATFORM")
+        return self._account_repo.upsert_device_token(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            push_token=cleaned_token,
+            platform=normalized_platform,
+        )

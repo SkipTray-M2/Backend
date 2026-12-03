@@ -14,7 +14,7 @@ from jwt import PyJWKClient
 from rest_framework.authentication import BaseAuthentication
 from rest_framework.exceptions import AuthenticationFailed
 
-from domain.accounts.policies import SUPER_ADMIN_ROLE
+from domain.accounts.policies import CONSUMER_ROLES, SUPER_ADMIN_ROLE
 from infrastructure.persistence.models import PublicProfile, PublicTenant
 
 logger = logging.getLogger(__name__)
@@ -69,7 +69,11 @@ class SupabaseJWTAuthentication(BaseAuthentication):
         if profile is None:
             raise AuthenticationFailed("User profile not found.")
 
-        if profile.suspended_until and profile.suspended_until > timezone.now():
+        if (
+            profile.role not in CONSUMER_ROLES
+            and profile.suspended_until
+            and profile.suspended_until > timezone.now()
+        ):
             raise AuthenticationFailed("Account is currently suspended.")
 
         if profile.role != SUPER_ADMIN_ROLE and profile.tenant_id is not None:

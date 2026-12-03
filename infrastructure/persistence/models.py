@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 import uuid
 
 from django.db import models
@@ -66,17 +67,265 @@ class PublicCanteen(models.Model):
         db_table = "canteens"
 
 
+class PublicLunchSlotConfig(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4)
+    canteen_id = models.UUIDField(unique=True)
+    tenant_id = models.UUIDField(null=True, blank=True)
+    service_start_time = models.CharField(max_length=8, default="12:00")
+    service_end_time = models.CharField(max_length=8, default="14:00")
+    slot_duration_minutes = models.IntegerField(default=15)
+    min_notice_minutes = models.IntegerField(default=30)
+    is_lunch_enabled = models.BooleanField(default=True)
+    is_sunday_closed = models.BooleanField(default=True)
+    disabled_slots = models.JSONField(default=list)
+    slot_capacities = models.JSONField(default=dict)
+    custom_slots = models.JSONField(default=list)
+    default_prep_time_minutes = models.IntegerField(default=10)
+    max_concurrent_orders = models.IntegerField(default=15)
+    order_cutoff_minutes = models.IntegerField(default=15)
+    slot_mode = models.CharField(max_length=16, default="FIXED")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        managed = False
+        db_table = "lunch_slot_configs"
+
+
+class PublicCanteenTaxConfig(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4)
+    tenant_id = models.UUIDField()
+    canteen_id = models.UUIDField(unique=True)
+    gst_rate_percent = models.DecimalField(max_digits=5, decimal_places=2, default=Decimal("5.00"))
+    is_tax_inclusive = models.BooleanField(default=True)
+    gstin = models.CharField(max_length=20, null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        managed = False
+        db_table = "canteen_tax_configs"
+
+
+class PublicInvProduct(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4)
+    tenant_id = models.UUIDField()
+    canteen_id = models.UUIDField(null=True, blank=True)
+    product_name = models.TextField()
+    category = models.TextField(null=True, blank=True)
+    product_type = models.CharField(max_length=24, default="PREPARED")
+    sku = models.TextField(null=True, blank=True)
+    purchase_price = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    selling_price = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("0.00"))
+    current_stock = models.IntegerField(default=0)
+    min_stock = models.IntegerField(default=0)
+    expiry_date = models.DateField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        managed = False
+        db_table = "inv_products"
+
+
+class PublicInvTransaction(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4)
+    tenant_id = models.UUIDField()
+    canteen_id = models.UUIDField(null=True, blank=True)
+    product_id = models.UUIDField()
+    transaction_type = models.CharField(max_length=24)
+    quantity = models.IntegerField()
+    reference_id = models.UUIDField(null=True, blank=True)
+    notes = models.TextField(null=True, blank=True)
+    created_by = models.UUIDField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        managed = False
+        db_table = "inv_transactions"
+
+
+class PublicInvDailyFood(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4)
+    tenant_id = models.UUIDField()
+    canteen_id = models.UUIDField(null=True, blank=True)
+    product_id = models.UUIDField()
+    record_date = models.DateField()
+    opening_quantity = models.IntegerField(default=0)
+    sold_quantity = models.IntegerField(default=0)
+    wasted_quantity = models.IntegerField(default=0)
+    created_by = models.UUIDField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        managed = False
+        db_table = "inv_daily_food"
+
+
+class PublicMenuItem(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4)
+    tenant_id = models.UUIDField()
+    canteen_id = models.UUIDField()
+    name = models.CharField(max_length=100)
+    veg_non_veg = models.CharField(max_length=16, default="VEG")
+    is_sold_out = models.BooleanField(default=False)
+    price = models.DecimalField(max_digits=10, decimal_places=2)
+    prep_time_minutes = models.IntegerField(default=10)
+    category = models.CharField(max_length=64, default="Meals")
+    gst_rate_percent = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+    hsn_code = models.CharField(max_length=16, null=True, blank=True, default="996331")
+    is_special = models.BooleanField(default=False)
+    special_tag = models.CharField(max_length=32, null=True, blank=True)
+    special_expires_at = models.DateTimeField(null=True, blank=True)
+    inv_product_id = models.UUIDField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        managed = False
+        db_table = "menu_items"
+
+
 class PublicOrder(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4)
     tenant_id = models.UUIDField()
     canteen_id = models.UUIDField()
     user_id = models.UUIDField()
-    status = models.CharField(max_length=32)
-    created_at = models.DateTimeField()
+    payment_id = models.UUIDField(null=True, blank=True)
+    status = models.CharField(max_length=32, default="PLACED")
+    order_number = models.IntegerField(default=1)
+    pickup_time = models.CharField(max_length=32, default="12:00")
+    requested_pickup_time = models.DateTimeField(null=True, blank=True)
+    estimated_prep_duration_minutes = models.IntegerField(default=12)
+    planned_prep_start_time = models.DateTimeField(null=True, blank=True)
+    target_ready_by_time = models.DateTimeField(null=True, blank=True)
+    preparation_started_at = models.DateTimeField(null=True, blank=True)
+    accepted_at = models.DateTimeField(null=True, blank=True)
+    ready_at = models.DateTimeField(null=True, blank=True)
+    collected_at = models.DateTimeField(null=True, blank=True)
+    otp_used_at = models.DateTimeField(null=True, blank=True)
+    idempotency_key = models.UUIDField(null=True, blank=True, unique=True)
+    is_takeaway = models.BooleanField(default=False)
+    is_test = models.BooleanField(default=False)
+    total_tax_amount = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    cancellation_reason = models.TextField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
         managed = False
         db_table = "orders"
+
+
+class PublicOrderItem(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4)
+    order_id = models.UUIDField()
+    menu_item_id = models.UUIDField()
+    quantity = models.IntegerField()
+    unit_price = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+
+    class Meta:
+        managed = False
+        db_table = "order_items"
+
+
+class PublicOrderOtpChallenge(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4)
+    order_id = models.UUIDField()
+    user_id = models.UUIDField()
+    tenant_id = models.UUIDField()
+    canteen_id = models.UUIDField()
+    otp_hash = models.TextField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField()
+    attempts = models.IntegerField(default=0)
+    max_attempts = models.IntegerField(default=5)
+    resend_available_at = models.DateTimeField()
+    status = models.CharField(max_length=24, default="ACTIVE")
+    verified_at = models.DateTimeField(null=True, blank=True)
+    verified_by = models.UUIDField(null=True, blank=True)
+
+    class Meta:
+        managed = False
+        db_table = "order_otp_challenges"
+
+
+class PublicItemReview(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4)
+    tenant_id = models.UUIDField()
+    order_id = models.UUIDField()
+    menu_item_id = models.UUIDField()
+    user_id = models.UUIDField()
+    rating = models.IntegerField()
+    feedback_text = models.TextField(blank=True, default="")
+    admin_reply = models.TextField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        managed = False
+        db_table = "item_reviews"
+
+
+class PublicUserFavorite(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4)
+    tenant_id = models.UUIDField()
+    user_id = models.UUIDField()
+    canteen_id = models.UUIDField()
+    favorite_type = models.CharField(max_length=16)
+    menu_item_id = models.UUIDField(null=True, blank=True)
+    preset_name = models.CharField(max_length=80, null=True, blank=True)
+    preset_items = models.JSONField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        managed = False
+        db_table = "user_favorites"
+
+
+class PublicUserDevice(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4)
+    tenant_id = models.UUIDField()
+    user_id = models.UUIDField()
+    push_token = models.TextField(unique=True)
+    platform = models.CharField(max_length=16)
+    is_active = models.BooleanField(default=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        managed = False
+        db_table = "user_devices"
+
+
+class PublicUserNotification(models.Model):
+    id = models.CharField(primary_key=True, max_length=64)
+    user_id = models.UUIDField()
+    order_id = models.UUIDField(null=True, blank=True)
+    order_number = models.IntegerField(null=True, blank=True)
+    status = models.CharField(max_length=48)
+    title = models.CharField(max_length=150)
+    message = models.TextField()
+    read = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        managed = False
+        db_table = "user_notifications"
+
+
+class PublicStrikeAudit(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4)
+    tenant_id = models.UUIDField()
+    actor_id = models.UUIDField()
+    student_id = models.UUIDField()
+    order_id = models.UUIDField(null=True, blank=True)
+    action = models.CharField(max_length=48)
+    strikes_before = models.IntegerField(null=True, blank=True)
+    strikes_after = models.IntegerField(null=True, blank=True)
+    suspended_until_after = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        managed = False
+        db_table = "strike_audit"
 
 
 class PublicAdminProvisioningAuditLog(models.Model):
