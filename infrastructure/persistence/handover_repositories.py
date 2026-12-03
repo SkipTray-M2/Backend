@@ -46,7 +46,7 @@ def _to_challenge_snapshot(row: PublicOrderOtpChallenge) -> OtpChallengeSnapshot
     return OtpChallengeSnapshot(
         id=row.id,
         order_id=row.order_id,
-        otp_hash=row.otp_hash,
+        otp_hash=row.otp_hash or "",
         status=row.status,
         attempts=row.attempts,
         max_attempts=row.max_attempts,
@@ -183,10 +183,10 @@ class DjangoOrderHandoverRepository:
     ) -> None:
         PublicOrderCollectionOverride.objects.create(
             id=uuid.uuid4(),
+            order_id=order_id,
             tenant_id=tenant_id,
             canteen_id=canteen_id,
-            order_id=order_id,
-            actor_id=actor_id,
+            overridden_by=actor_id,
             reason=reason,
             created_at=created_at,
         )

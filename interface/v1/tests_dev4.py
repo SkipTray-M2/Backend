@@ -136,23 +136,27 @@ def _build_dev4_ddl(is_postgres: bool) -> list[str]:
         CREATE TABLE IF NOT EXISTS order_otp_challenges (
             id {uuid_type} PRIMARY KEY,
             order_id {uuid_type} NOT NULL,
-            otp_hash TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'ACTIVE',
+            user_id {uuid_type} NOT NULL,
+            tenant_id {uuid_type} NOT NULL,
+            canteen_id {uuid_type} NOT NULL,
+            otp_hash TEXT NULL,
+            created_at {dt_type} NOT NULL,
+            expires_at {dt_type} NOT NULL,
             attempts INTEGER NOT NULL DEFAULT 0,
             max_attempts INTEGER NOT NULL DEFAULT 5,
-            expires_at {dt_type} NOT NULL,
+            resend_available_at {dt_type} NOT NULL,
+            status TEXT NOT NULL DEFAULT 'ACTIVE',
             verified_at {dt_type} NULL,
-            verified_by {uuid_type} NULL,
-            created_at {dt_type} NOT NULL
+            verified_by {uuid_type} NULL
         )
         """,
         f"""
         CREATE TABLE IF NOT EXISTS order_collection_overrides (
             id {uuid_type} PRIMARY KEY,
+            order_id {uuid_type} NOT NULL,
             tenant_id {uuid_type} NOT NULL,
             canteen_id {uuid_type} NOT NULL,
-            order_id {uuid_type} NOT NULL,
-            actor_id {uuid_type} NOT NULL,
+            overridden_by {uuid_type} NOT NULL,
             reason TEXT NOT NULL,
             created_at {dt_type} NOT NULL
         )
@@ -659,11 +663,15 @@ class Dev4QuickMenuAndHandoverAPITests(APITestCase):
         self.challenge = PublicOrderOtpChallenge.objects.create(
             id=uuid4(),
             order_id=self.order.id,
+            user_id=self.student_profile.id,
+            tenant_id=self.tenant.id,
+            canteen_id=self.canteen.id,
             otp_hash=f"{salt}${digest}",
             status="ACTIVE",
             attempts=0,
             max_attempts=5,
             expires_at=now + timedelta(minutes=5),
+            resend_available_at=now + timedelta(minutes=1),
         )
 
     def _auth_header(self, user_id) -> dict[str, str]:
@@ -785,7 +793,8 @@ class Dev4QuickMenuAndHandoverAPITests(APITestCase):
         self.assertEqual(self.order.status, "COLLECTED")
         self.assertEqual(
             PublicOrderCollectionOverride.objects.filter(
-                order_id=self.order.id
+                order_id=self.order.id,
+                overridden_by=self.staff_profile.id,
             ).count(),
             1,
         )

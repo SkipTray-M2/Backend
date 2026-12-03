@@ -147,14 +147,18 @@ class PublicHandoverOrder(models.Model):
 class PublicOrderOtpChallenge(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4)
     order_id = models.UUIDField()
-    otp_hash = models.TextField()
-    status = models.CharField(max_length=24, default="ACTIVE")
+    user_id = models.UUIDField()
+    tenant_id = models.UUIDField()
+    canteen_id = models.UUIDField()
+    otp_hash = models.TextField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField()
     attempts = models.IntegerField(default=0)
     max_attempts = models.IntegerField(default=5)
-    expires_at = models.DateTimeField()
+    resend_available_at = models.DateTimeField()
+    status = models.CharField(max_length=24, default="ACTIVE")
     verified_at = models.DateTimeField(null=True, blank=True)
     verified_by = models.UUIDField(null=True, blank=True)
-    created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
         managed = False
@@ -163,10 +167,10 @@ class PublicOrderOtpChallenge(models.Model):
 
 class PublicOrderCollectionOverride(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4)
+    order_id = models.UUIDField()
     tenant_id = models.UUIDField()
     canteen_id = models.UUIDField()
-    order_id = models.UUIDField()
-    actor_id = models.UUIDField()
+    overridden_by = models.UUIDField()
     reason = models.TextField()
     created_at = models.DateTimeField(auto_now_add=True)
 
