@@ -249,13 +249,13 @@ class PublicReview(models.Model):
 class PublicStrikeAudit(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4)
     tenant_id = models.UUIDField()
-    canteen_id = models.UUIDField()
-    user_id = models.UUIDField()
-    order_id = models.UUIDField(null=True, blank=True)
     actor_id = models.UUIDField()
+    student_id = models.UUIDField()
+    order_id = models.UUIDField(null=True, blank=True)
     action = models.CharField(max_length=64)
-    strike_count_after = models.IntegerField(default=0)
-    reason = models.CharField(max_length=255, blank=True, default="")
+    strikes_before = models.IntegerField(null=True, blank=True)
+    strikes_after = models.IntegerField(null=True, blank=True)
+    suspended_until_after = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

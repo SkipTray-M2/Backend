@@ -10,18 +10,22 @@ from django.db import connection
 from django.db.models import Count, Q
 from django.utils import timezone
 
-from domain.accounts.policies import SUPER_ADMIN_ROLE, UNI_ADMIN_ROLE
+from domain.accounts.policies import CANTEEN_ADMIN_ROLE, SUPER_ADMIN_ROLE, UNI_ADMIN_ROLE
 from domain.tenants.entities import (
     ACTIVE_ORDER_STATUSES,
     TenantEntity,
     TenantSettingsEntity,
 )
+from domain.tenants.settings_vo import TenantSettingsVO
 from infrastructure.persistence.models import (
     PublicAdminProvisioningAuditLog,
     PublicCanteen,
+    PublicCanteenTaxConfig,
+    PublicLunchSlotConfig,
     PublicOrder,
     PublicOrderSecurityAuditLog,
     PublicProfile,
+    PublicStrikeAudit,
     PublicTenant,
     PublicTenantSettings,
 )
@@ -180,7 +184,7 @@ class DjangoTenantRepository:
         self,
         *,
         tenant_id: UUID,
-        settings: TenantSettingsEntity,
+        settings: TenantSettingsEntity | TenantSettingsVO,
     ) -> dict[str, Any]:
         tenant_obj = PublicTenant.objects.get(id=tenant_id)
         settings_obj, _ = PublicTenantSettings.objects.update_or_create(
@@ -195,6 +199,16 @@ class DjangoTenantRepository:
         PublicTenant.objects.filter(id=tenant_id).update(updated_at=timezone.now())
         tenant_obj.refresh_from_db()
         return _serialize_tenant_row(tenant_obj, settings_obj)
+
+    def get_by_slug(self, slug: str) -> dict[str, Any] | None:
+        tenant = PublicTenant.objects.select_related("v2_settings").filter(slug=slug).first()
+        if tenant is None:
+            return None
+        try:
+            settings_obj = tenant.v2_settings
+        except PublicTenantSettings.DoesNotExist:
+            settings_obj = None
+        return _serialize_tenant_row(tenant, settings_obj)
 
     def set_tenant_active(self, *, tenant_id: UUID, is_active: bool) -> dict[str, Any]:
         PublicTenant.objects.filter(id=tenant_id).update(
@@ -342,6 +356,167 @@ class DjangoAccountRepository:
             "must_change_password": profile.must_change_password,
         }
 
+    def create_canteen_admin_profile(
+        self,
+        *,
+        user_id: UUID,
+        name: str,
+        tenant_id: UUID,
+        canteen_id: UUID,
+    ) -> dict[str, Any]:
+        profile = PublicProfile.objects.create(
+            id=user_id,
+            name=name,
+            role=CANTEEN_ADMIN_ROLE,
+            tenant_id=tenant_id,
+            canteen_id=canteen_id,
+            must_change_password=True,
+        )
+        return {
+            "id": profile.id,
+            "name": profile.name,
+            "role": profile.role,
+            "tenant_id": profile.tenant_id,
+            "canteen_id": profile.canteen_id,
+            "must_change_password": profile.must_change_password,
+        }
+
+    def complete_password_setup(self, *, user_id: UUID) -> None:
+        PublicProfile.objects.filter(id=user_id).update(must_change_password=False)
+
+    def list_student_strikes(
+        self,
+        *,
+        tenant_id: UUID,
+        query: str | None,
+        suspended_only: bool,
+        page: int,
+        page_size: int,
+    ) -> dict[str, Any]:
+        qs = PublicProfile.objects.filter(
+            tenant_id=tenant_id,
+            role__in=("STUDENT", "TEACHER"),
+        ).order_by("-strike_count", "name")
+        if query:
+            q = query.strip()
+            qs = qs.filter(Q(name__icontains=q) | Q(id_number__icontains=q))
+        if suspended_only:
+            qs = qs.filter(suspended_until__gt=timezone.now())
+
+        total, profiles = _paginate_queryset(qs, page, page_size)
+        return {
+            "count": total,
+            "page": page,
+            "page_size": page_size,
+            "results": [
+                {
+                    "id": p.id,
+                    "name": p.name,
+                    "id_number": p.id_number,
+                    "role": p.role,
+                    "strike_count": p.strike_count,
+                    "suspended_until": p.suspended_until,
+                }
+                for p in profiles
+            ],
+        }
+
+    def get_profile_for_update(self, user_id: UUID) -> dict[str, Any] | None:
+        profile = PublicProfile.objects.select_for_update().filter(id=user_id).first()
+        if profile is None:
+            return None
+        return {
+            "id": profile.id,
+            "name": profile.name,
+            "role": profile.role,
+            "tenant_id": profile.tenant_id,
+            "canteen_id": profile.canteen_id,
+            "strike_count": profile.strike_count,
+            "suspended_until": profile.suspended_until,
+            "must_change_password": profile.must_change_password,
+        }
+
+    def reset_student_strikes(self, *, user_id: UUID) -> None:
+        PublicProfile.objects.filter(id=user_id).update(
+            strike_count=0,
+            suspended_until=None,
+        )
+
+
+class DjangoCanteenRepository:
+    def list_by_tenant(self, tenant_id: UUID) -> list[dict[str, Any]]:
+        canteens = PublicCanteen.objects.filter(tenant_id=tenant_id).order_by("name")
+        return [
+            {
+                "id": c.id,
+                "tenant_id": c.tenant_id,
+                "name": c.name,
+                "is_active": c.is_active,
+            }
+            for c in canteens
+        ]
+
+    def get_by_id(self, canteen_id: UUID, *, for_update: bool = False) -> dict[str, Any] | None:
+        qs = PublicCanteen.objects.select_for_update() if for_update else PublicCanteen.objects
+        c = qs.filter(id=canteen_id).first()
+        if c is None:
+            return None
+        return {
+            "id": c.id,
+            "tenant_id": c.tenant_id,
+            "name": c.name,
+            "is_active": c.is_active,
+        }
+
+    def name_exists(self, *, tenant_id: UUID, name: str) -> bool:
+        return PublicCanteen.objects.filter(tenant_id=tenant_id, name__iexact=name).exists()
+
+    def create_canteen_with_defaults(
+        self,
+        *,
+        tenant_id: UUID,
+        name: str,
+    ) -> dict[str, Any]:
+        canteen = PublicCanteen.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=tenant_id,
+            name=name,
+            is_active=True,
+        )
+        PublicLunchSlotConfig.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=tenant_id,
+            canteen_id=canteen.id,
+            slot_mode="FIXED",
+            timezone="Asia/Kolkata",
+            slots=[],
+        )
+        PublicCanteenTaxConfig.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=tenant_id,
+            canteen_id=canteen.id,
+            gst_rate_percent=5,
+            gstin="",
+            is_tax_inclusive=True,
+        )
+        return {
+            "id": canteen.id,
+            "tenant_id": canteen.tenant_id,
+            "name": canteen.name,
+            "is_active": canteen.is_active,
+        }
+
+    def count_active_orders(self, canteen_id: UUID) -> int:
+        return PublicOrder.objects.filter(
+            canteen_id=canteen_id,
+            status__in=ACTIVE_ORDER_STATUSES,
+        ).count()
+
+    def delete_canteen(self, canteen_id: UUID) -> None:
+        PublicLunchSlotConfig.objects.filter(canteen_id=canteen_id).delete()
+        PublicCanteenTaxConfig.objects.filter(canteen_id=canteen_id).delete()
+        PublicCanteen.objects.filter(id=canteen_id).delete()
+
 
 class DjangoAuditLogRepository:
     def record_provisioning_event(
@@ -438,6 +613,63 @@ class DjangoAuditLogRepository:
                     "attempt_count": item.attempt_count,
                     "ip_address": item.ip_address,
                     "metadata": item.metadata,
+                    "created_at": item.created_at,
+                }
+                for item in items
+            ],
+        }
+
+    def record_strike_audit(
+        self,
+        *,
+        tenant_id: UUID,
+        student_id: UUID,
+        actor_id: UUID,
+        action: str,
+        previous_strikes: int,
+        new_strikes: int,
+        reason: str,
+    ) -> None:
+        PublicStrikeAudit.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=tenant_id,
+            student_id=student_id,
+            actor_id=actor_id,
+            action=action,
+            strikes_before=previous_strikes,
+            strikes_after=new_strikes,
+            suspended_until_after=None,
+            created_at=timezone.now(),
+        )
+
+    def list_strike_logs(
+        self,
+        *,
+        tenant_id: UUID,
+        student_id: UUID | None,
+        page: int,
+        page_size: int,
+    ) -> dict[str, Any]:
+        qs = PublicStrikeAudit.objects.filter(tenant_id=tenant_id).order_by("-created_at")
+        if student_id is not None:
+            qs = qs.filter(student_id=student_id)
+
+        total, items = _paginate_queryset(qs, page, page_size)
+        return {
+            "count": total,
+            "page": page,
+            "page_size": page_size,
+            "results": [
+                {
+                    "id": item.id,
+                    "tenant_id": item.tenant_id,
+                    "student_id": item.student_id,
+                    "actor_id": item.actor_id,
+                    "order_id": item.order_id,
+                    "action": item.action,
+                    "previous_strikes": item.strikes_before,
+                    "new_strikes": item.strikes_after,
+                    "suspended_until_after": item.suspended_until_after,
                     "created_at": item.created_at,
                 }
                 for item in items

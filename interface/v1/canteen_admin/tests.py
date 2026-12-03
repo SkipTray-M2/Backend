@@ -198,13 +198,13 @@ def _build_3b_ddl(is_postgres: bool) -> list[str]:
         CREATE TABLE IF NOT EXISTS strike_audit (
             id {uuid_type} PRIMARY KEY,
             tenant_id {uuid_type} NOT NULL,
-            canteen_id {uuid_type} NOT NULL,
-            user_id {uuid_type} NOT NULL,
-            order_id {uuid_type} NULL,
             actor_id {uuid_type} NOT NULL,
+            student_id {uuid_type} NOT NULL,
+            order_id {uuid_type} NULL,
             action TEXT NOT NULL,
-            strike_count_after INTEGER NOT NULL DEFAULT 0,
-            reason TEXT NOT NULL DEFAULT '',
+            strikes_before INTEGER NULL,
+            strikes_after INTEGER NULL,
+            suspended_until_after {dt_type} NULL,
             created_at {dt_type} NOT NULL
         )
         """,

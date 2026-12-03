@@ -63,7 +63,8 @@ def mark_no_show(
 
         order_repo.mark_order_no_show(order)
 
-        next_strikes = (consumer.strike_count or 0) + 1
+        strikes_before = consumer.strike_count or 0
+        next_strikes = strikes_before + 1
         suspended_until = now + timedelta(days=7) if next_strikes >= 3 else None
         is_suspended_now = suspended_until is not None
         order_repo.increment_consumer_strike(consumer, suspended_until=suspended_until)
@@ -75,12 +76,12 @@ def mark_no_show(
         )
         order_repo.record_strike_and_notification(
             tenant_id=actor.tenant_id,
-            canteen_id=actor.canteen_id,
             user_id=consumer.id,
             order_id=order.id,
             actor_id=actor.id,
-            strike_count_after=consumer.strike_count,
-            reason=(reason or "Order not collected within 15 minutes of ready time.").strip()[:255],
+            strikes_before=strikes_before,
+            strikes_after=consumer.strike_count,
+            suspended_until_after=consumer.suspended_until,
             title=title,
             body=body,
         )
