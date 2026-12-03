@@ -21,8 +21,12 @@ class ListProvisioningAuditLogsUseCase:
         action: str | None = None,
         page: int = 1,
         page_size: int = 25,
+        actor_must_change_password: bool = False,
     ) -> dict[str, Any]:
-        verify_super_admin_access(actor_role)
+        verify_super_admin_access(
+            actor_role,
+            must_change_password=actor_must_change_password,
+        )
         return self._audit_repo.list_provisioning_logs(
             tenant_id=tenant_id,
             action=action,
@@ -44,8 +48,12 @@ class ListSecurityAuditLogsUseCase:
         action_type: str | None = None,
         page: int = 1,
         page_size: int = 25,
+        actor_must_change_password: bool = False,
     ) -> dict[str, Any]:
-        verify_super_admin_access(actor_role)
+        verify_super_admin_access(
+            actor_role,
+            must_change_password=actor_must_change_password,
+        )
         return self._audit_repo.list_security_logs(
             tenant_id=tenant_id,
             canteen_id=canteen_id,

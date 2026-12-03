@@ -8,7 +8,7 @@ from typing import Any
 from uuid import UUID
 import uuid
 
-from django.db import connection
+from django.db import IntegrityError, connection
 from django.db.models import Count, Q
 from django.utils import timezone
 
@@ -24,6 +24,7 @@ from domain.canteens.entities import (
     MenuItemEntity,
 )
 from domain.canteens.scheduling import IST, LunchSlotConfigEntity
+from domain.common.exceptions import SlugExistsException
 from domain.tenants.entities import (
     ACTIVE_ORDER_STATUSES,
     TenantEntity,
@@ -114,6 +115,16 @@ class DjangoTenantRepository:
             "recent_provisioning_events": recent_events,
         }
 
+    def get_platform_overview(self) -> dict[str, Any]:
+        metrics = self.get_platform_metrics()
+        return {
+            **metrics,
+            "total_canteens": PublicCanteen.objects.count(),
+            "active_canteens": metrics["total_canteens"],
+            "total_users": PublicProfile.objects.count(),
+            "total_orders": PublicOrder.objects.count(),
+        }
+
     def list_tenants(
         self,
         *,
@@ -179,10 +190,20 @@ class DjangoTenantRepository:
             settings_obj = tenant.v2_settings
         except PublicTenantSettings.DoesNotExist:
             settings_obj = None
-        return _serialize_tenant_row(tenant, settings_obj)
+        canteens_count = PublicCanteen.objects.filter(tenant_id=tenant.id).count()
+        profiles_count = PublicProfile.objects.filter(tenant_id=tenant.id).count()
+        return _serialize_tenant_row(
+            tenant,
+            settings_obj,
+            canteens_count=canteens_count,
+            profiles_count=profiles_count,
+        )
 
-    def slug_exists(self, slug: str) -> bool:
-        return PublicTenant.objects.filter(slug=slug).exists()
+    def slug_exists(self, slug: str, *, exclude_tenant_id: UUID | None = None) -> bool:
+        qs = PublicTenant.objects.filter(slug=slug)
+        if exclude_tenant_id is not None:
+            qs = qs.exclude(id=exclude_tenant_id)
+        return qs.exists()
 
     def create_tenant_with_settings(
         self,
@@ -191,14 +212,17 @@ class DjangoTenantRepository:
         settings: TenantSettingsEntity,
     ) -> dict[str, Any]:
         now = timezone.now()
-        tenant_obj = PublicTenant.objects.create(
-            id=uuid.uuid4(),
-            name=tenant.name,
-            slug=tenant.slug,
-            is_active=tenant.is_active,
-            created_at=now,
-            updated_at=now,
-        )
+        try:
+            tenant_obj = PublicTenant.objects.create(
+                id=uuid.uuid4(),
+                name=tenant.name,
+                slug=tenant.slug,
+                is_active=tenant.is_active,
+                created_at=now,
+                updated_at=now,
+            )
+        except IntegrityError as exc:
+            raise SlugExistsException(tenant.slug) from exc
         settings_obj = PublicTenantSettings.objects.create(
             id=uuid.uuid4(),
             tenant=tenant_obj,
@@ -208,6 +232,29 @@ class DjangoTenantRepository:
             timezone=settings.timezone,
         )
         return _serialize_tenant_row(tenant_obj, settings_obj)
+
+    def update_tenant(
+        self,
+        *,
+        tenant_id: UUID,
+        name: str | None = None,
+        slug: str | None = None,
+        is_active: bool | None = None,
+    ) -> dict[str, Any]:
+        updates: dict[str, Any] = {"updated_at": timezone.now()}
+        if name is not None:
+            updates["name"] = name
+        if slug is not None:
+            updates["slug"] = slug
+        if is_active is not None:
+            updates["is_active"] = is_active
+        try:
+            PublicTenant.objects.filter(id=tenant_id).update(**updates)
+        except IntegrityError as exc:
+            if slug is not None:
+                raise SlugExistsException(slug) from exc
+            raise
+        return self.get_by_id(tenant_id)  # type: ignore[return-value]
 
     def update_tenant_settings(
         self,

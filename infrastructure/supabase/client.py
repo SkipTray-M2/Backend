@@ -62,7 +62,11 @@ class SupabaseAdminClient:
                 return UUID(str(data["id"]))
         except urllib_error.HTTPError as exc:
             body_text = exc.read().decode("utf-8", errors="replace")
-            if exc.code in {409, 422} and "already" in body_text.lower():
+            lowered = body_text.lower()
+            if exc.code == 409 or (
+                exc.code == 422
+                and ("already" in lowered or "email_exists" in lowered or "exists" in lowered)
+            ):
                 raise EmailExistsException(email) from exc
             logger.error("Supabase Admin create_user failed with HTTP %s", exc.code)
             raise UpstreamAuthException("Failed to create Supabase Auth account.") from exc

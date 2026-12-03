@@ -17,6 +17,7 @@ from domain.accounts.policies import (
     DEVICE_PLATFORMS,
     STAFF_ROLE,
     UNI_ADMIN_ROLE,
+    generate_temporary_password,
     validate_staff_inputs,
     validate_uni_admin_inputs,
     verify_super_admin_access,
@@ -32,12 +33,18 @@ class ProvisionTenantAdminCommand:
     tenant_id: UUID
     name: str
     email: str
-    password: str
+    password: str | None = None
+    actor_must_change_password: bool = False
 
 
 class ListUniAdminsUseCase:
-    def __init__(self, account_repo: AccountRepository) -> None:
+    def __init__(
+        self,
+        account_repo: AccountRepository,
+        tenant_repo: TenantRepository | None = None,
+    ) -> None:
         self._account_repo = account_repo
+        self._tenant_repo = tenant_repo
 
     def execute(
         self,
@@ -46,8 +53,19 @@ class ListUniAdminsUseCase:
         tenant_id: UUID | None = None,
         page: int = 1,
         page_size: int = 25,
+        actor_must_change_password: bool = False,
+        verify_tenant_exists: bool = False,
     ) -> dict[str, Any]:
-        verify_super_admin_access(actor_role)
+        verify_super_admin_access(
+            actor_role,
+            must_change_password=actor_must_change_password,
+        )
+        if verify_tenant_exists and tenant_id is not None and self._tenant_repo is not None:
+            if self._tenant_repo.get_by_id(tenant_id) is None:
+                raise NotFoundDomainException(
+                    "Target university tenant not found.",
+                    code="TENANT_NOT_FOUND",
+                )
         return self._account_repo.list_uni_admins(
             tenant_id=tenant_id,
             page=max(1, page),
@@ -71,11 +89,16 @@ class ProvisionTenantAdminUseCase:
         self._auth_gateway = auth_gateway
 
     def execute(self, cmd: ProvisionTenantAdminCommand) -> dict[str, Any]:
-        verify_super_admin_access(cmd.actor_role)
+        verify_super_admin_access(
+            cmd.actor_role,
+            must_change_password=cmd.actor_must_change_password,
+        )
+        was_generated = cmd.password is None
+        resolved_password = generate_temporary_password() if was_generated else cmd.password
         normalized_email, cleaned_name = validate_uni_admin_inputs(
             email=cmd.email,
             name=cmd.name,
-            password=cmd.password,
+            password=resolved_password or "",
         )
 
         tenant = self._tenant_repo.get_by_id(cmd.tenant_id)
@@ -89,7 +112,7 @@ class ProvisionTenantAdminUseCase:
 
         auth_user_id = self._auth_gateway.create_user(
             email=normalized_email,
-            password=cmd.password,
+            password=resolved_password or "",
             name=cleaned_name,
         )
 
@@ -117,6 +140,8 @@ class ProvisionTenantAdminUseCase:
             raise
 
         profile["email"] = normalized_email
+        if was_generated:
+            profile["temporary_password"] = resolved_password
         return profile
 
 

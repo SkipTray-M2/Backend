@@ -19,6 +19,7 @@ from application.tenants.use_cases import (
     CreateTenantCommand,
     DeleteTenantCommand,
     ToggleTenantStatusCommand,
+    UpdateTenantCommand,
     UpdateTenantSettingsCommand,
 )
 from domain.common.exceptions import ValidationDomainException
@@ -50,6 +51,9 @@ from interface.v1.serializers import (
     ReviewReplySerializer,
     StockMovementSerializer,
     SubmitReviewsSerializer,
+    SuperAdminCreateTenantSerializer,
+    SuperAdminProvisionUniAdminSerializer,
+    SuperAdminUpdateTenantSerializer,
     ToggleTenantStatusSerializer,
     UpdateTenantSettingsSerializer,
 )
@@ -126,9 +130,9 @@ class _BaseV1APIView(APIView):
 
 
 class BaseSuperAdminAPIView(_BaseV1APIView):
-    """Base view enforcing IsSuperAdmin."""
+    """Base view enforcing IsSuperAdmin and completed password setup."""
 
-    permission_classes = [IsSuperAdmin]
+    permission_classes = [IsSuperAdmin, HasCompletedPasswordSetup]
 
 
 class BaseConsumerAPIView(_BaseV1APIView):
@@ -160,38 +164,115 @@ class SuperAdminMeView(BaseSuperAdminAPIView):
         )
 
 
+def _actor_must_change_password(request) -> bool:
+    return bool(getattr(request.user, "must_change_password", False))
+
+
+def _list_tenants_response(request, *, query: str | None) -> Response:
+    uc = build_use_cases()["list_tenants"]
+    data = uc.execute(
+        actor_role=request.user.role,
+        query=query,
+        is_active=_parse_optional_bool(request.GET.get("is_active"), "is_active"),
+        page=_parse_int(request.GET.get("page"), 1, "page"),
+        page_size=_parse_int(request.GET.get("page_size"), 20, "page_size"),
+        actor_must_change_password=_actor_must_change_password(request),
+    )
+    return Response(data, status=status.HTTP_200_OK)
+
+
+def _create_tenant_response(request, serializer_cls) -> Response:
+    serializer = serializer_cls(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    uc = build_use_cases()["create_tenant"]
+    created = uc.execute(
+        CreateTenantCommand(
+            actor_id=request.user.id,
+            actor_role=request.user.role,
+            ip_address=_client_ip(request),
+            actor_must_change_password=_actor_must_change_password(request),
+            **serializer.validated_data,
+        )
+    )
+    return Response(created, status=status.HTTP_201_CREATED)
+
+
 class PlatformMetricsView(BaseSuperAdminAPIView):
     def get(self, request):
         uc = build_use_cases()["get_platform_metrics"]
-        data = uc.execute(actor_role=request.user.role)
+        data = uc.execute(
+            actor_role=request.user.role,
+            actor_must_change_password=_actor_must_change_password(request),
+        )
+        return Response(data, status=status.HTTP_200_OK)
+
+
+class SuperAdminOverviewView(BaseSuperAdminAPIView):
+    def get(self, request):
+        uc = build_use_cases()["get_platform_overview"]
+        data = uc.execute(
+            actor_role=request.user.role,
+            actor_must_change_password=_actor_must_change_password(request),
+        )
         return Response(data, status=status.HTTP_200_OK)
 
 
 class TenantListCreateView(BaseSuperAdminAPIView):
     def get(self, request):
-        uc = build_use_cases()["list_tenants"]
-        data = uc.execute(
-            actor_role=request.user.role,
-            query=request.GET.get("q"),
-            is_active=_parse_optional_bool(request.GET.get("is_active"), "is_active"),
-            page=_parse_int(request.GET.get("page"), 1, "page"),
-            page_size=_parse_int(request.GET.get("page_size"), 20, "page_size"),
-        )
-        return Response(data, status=status.HTTP_200_OK)
+        return _list_tenants_response(request, query=request.GET.get("q"))
 
     def post(self, request):
-        serializer = CreateTenantSerializer(data=request.data)
+        return _create_tenant_response(request, CreateTenantSerializer)
+
+
+class SuperAdminTenantsView(BaseSuperAdminAPIView):
+    def get(self, request):
+        return _list_tenants_response(
+            request,
+            query=request.GET.get("q") or request.GET.get("search"),
+        )
+
+    def post(self, request):
+        return _create_tenant_response(request, SuperAdminCreateTenantSerializer)
+
+
+class SuperAdminTenantDetailView(BaseSuperAdminAPIView):
+    def get(self, request, tenant_id: str):
+        uc = build_use_cases()["get_tenant_detail"]
+        tenant = uc.execute(
+            actor_role=request.user.role,
+            tenant_id=_parse_uuid(tenant_id, "tenant_id"),
+            actor_must_change_password=_actor_must_change_password(request),
+        )
+        return Response(tenant, status=status.HTTP_200_OK)
+
+    def patch(self, request, tenant_id: str):
+        serializer = SuperAdminUpdateTenantSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        uc = build_use_cases()["create_tenant"]
-        created = uc.execute(
-            CreateTenantCommand(
+        uc = build_use_cases()["update_tenant"]
+        updated = uc.execute(
+            UpdateTenantCommand(
                 actor_id=request.user.id,
                 actor_role=request.user.role,
                 ip_address=_client_ip(request),
+                tenant_id=_parse_uuid(tenant_id, "tenant_id"),
+                actor_must_change_password=_actor_must_change_password(request),
                 **serializer.validated_data,
             )
         )
-        return Response(created, status=status.HTTP_201_CREATED)
+        return Response(updated, status=status.HTTP_200_OK)
+
+    def delete(self, request, tenant_id: str):
+        uc = build_use_cases()["delete_tenant_cascade"]
+        uc.execute(
+            DeleteTenantCommand(
+                actor_id=request.user.id,
+                actor_role=request.user.role,
+                tenant_id=_parse_uuid(tenant_id, "tenant_id"),
+                actor_must_change_password=_actor_must_change_password(request),
+            )
+        )
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 class TenantSettingsUpdateView(BaseSuperAdminAPIView):
@@ -205,6 +286,7 @@ class TenantSettingsUpdateView(BaseSuperAdminAPIView):
                 actor_role=request.user.role,
                 ip_address=_client_ip(request),
                 tenant_id=_parse_uuid(tenant_id, "tenant_id"),
+                actor_must_change_password=_actor_must_change_password(request),
                 **serializer.validated_data,
             )
         )
@@ -223,6 +305,7 @@ class TenantStatusToggleView(BaseSuperAdminAPIView):
                 ip_address=_client_ip(request),
                 tenant_id=_parse_uuid(tenant_id, "tenant_id"),
                 is_active=serializer.validated_data["is_active"],
+                actor_must_change_password=_actor_must_change_password(request),
             )
         )
         return Response(updated, status=status.HTTP_200_OK)
@@ -236,6 +319,7 @@ class TenantDeleteView(BaseSuperAdminAPIView):
                 actor_id=request.user.id,
                 actor_role=request.user.role,
                 tenant_id=_parse_uuid(tenant_id, "tenant_id"),
+                actor_must_change_password=_actor_must_change_password(request),
             )
         )
         return Response(status=status.HTTP_204_NO_CONTENT)
@@ -250,6 +334,7 @@ class UniAdminListView(BaseSuperAdminAPIView):
             tenant_id=tenant_id,
             page=_parse_int(request.GET.get("page"), 1, "page"),
             page_size=_parse_int(request.GET.get("page_size"), 25, "page_size"),
+            actor_must_change_password=_actor_must_change_password(request),
         )
         return Response(data, status=status.HTTP_200_OK)
 
@@ -264,6 +349,37 @@ class ProvisionUniAdminView(BaseSuperAdminAPIView):
                 actor_id=request.user.id,
                 actor_role=request.user.role,
                 ip_address=_client_ip(request),
+                actor_must_change_password=_actor_must_change_password(request),
+                **serializer.validated_data,
+            )
+        )
+        return Response(created, status=status.HTTP_201_CREATED)
+
+
+class SuperAdminTenantUniAdminsView(BaseSuperAdminAPIView):
+    def get(self, request, tenant_id: str):
+        uc = build_use_cases()["list_uni_admins"]
+        data = uc.execute(
+            actor_role=request.user.role,
+            tenant_id=_parse_uuid(tenant_id, "tenant_id"),
+            page=_parse_int(request.GET.get("page"), 1, "page"),
+            page_size=_parse_int(request.GET.get("page_size"), 25, "page_size"),
+            actor_must_change_password=_actor_must_change_password(request),
+            verify_tenant_exists=True,
+        )
+        return Response(data, status=status.HTTP_200_OK)
+
+    def post(self, request, tenant_id: str):
+        serializer = SuperAdminProvisionUniAdminSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        uc = build_use_cases()["provision_uni_admin"]
+        created = uc.execute(
+            ProvisionTenantAdminCommand(
+                actor_id=request.user.id,
+                actor_role=request.user.role,
+                ip_address=_client_ip(request),
+                tenant_id=_parse_uuid(tenant_id, "tenant_id"),
+                actor_must_change_password=_actor_must_change_password(request),
                 **serializer.validated_data,
             )
         )
@@ -279,6 +395,7 @@ class ProvisioningAuditLogView(BaseSuperAdminAPIView):
             action=request.GET.get("action"),
             page=_parse_int(request.GET.get("page"), 1, "page"),
             page_size=_parse_int(request.GET.get("page_size"), 25, "page_size"),
+            actor_must_change_password=_actor_must_change_password(request),
         )
         return Response(data, status=status.HTTP_200_OK)
 
@@ -293,6 +410,7 @@ class SecurityAuditLogView(BaseSuperAdminAPIView):
             action_type=request.GET.get("action_type"),
             page=_parse_int(request.GET.get("page"), 1, "page"),
             page_size=_parse_int(request.GET.get("page_size"), 25, "page_size"),
+            actor_must_change_password=_actor_must_change_password(request),
         )
         return Response(data, status=status.HTTP_200_OK)
 

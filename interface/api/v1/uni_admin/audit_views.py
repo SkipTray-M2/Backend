@@ -32,12 +32,16 @@ class UnifiedProvisioningAuditView(BaseAuthenticatedV1APIView):
         use_cases = build_use_cases()
 
         if request.user.role == SUPER_ADMIN_ROLE:
+            must_change = bool(getattr(request.user, "must_change_password", False))
+            if must_change:
+                raise ForbiddenDomainException("Platform access restricted to SUPER_ADMIN.")
             data = use_cases["list_provisioning_audit"].execute(
                 actor_role=request.user.role,
                 tenant_id=_parse_optional_uuid(request.GET.get("tenant_id"), "tenant_id"),
                 action=action,
                 page=page,
                 page_size=page_size,
+                actor_must_change_password=must_change,
             )
             return Response(data, status=status.HTTP_200_OK)
 
@@ -85,6 +89,9 @@ class UnifiedSecurityAuditView(BaseAuthenticatedV1APIView):
         use_cases = build_use_cases()
 
         if request.user.role == SUPER_ADMIN_ROLE:
+            must_change = bool(getattr(request.user, "must_change_password", False))
+            if must_change:
+                raise ForbiddenDomainException("Platform access restricted to SUPER_ADMIN.")
             data = use_cases["list_security_audit"].execute(
                 actor_role=request.user.role,
                 tenant_id=_parse_optional_uuid(request.GET.get("tenant_id"), "tenant_id"),
@@ -92,6 +99,7 @@ class UnifiedSecurityAuditView(BaseAuthenticatedV1APIView):
                 action_type=action_type,
                 page=page,
                 page_size=page_size,
+                actor_must_change_password=must_change,
             )
             return Response(data, status=status.HTTP_200_OK)
 

@@ -74,9 +74,12 @@ from application.tenants.use_cases import (
     CreateTenantUseCase,
     DeleteTenantCascadeUseCase,
     GetPlatformMetricsUseCase,
+    GetPlatformOverviewUseCase,
+    GetTenantDetailUseCase,
     ListTenantsUseCase,
     ToggleTenantStatusUseCase,
     UpdateTenantSettingsUseCase,
+    UpdateTenantUseCase,
 )
 from infrastructure.notifications.expo import ExpoPushGateway
 from infrastructure.persistence.repositories import (
@@ -126,12 +129,15 @@ def build_use_cases(auth_gateway=None, push_gateway=None):
     return {
         # PRD 5B
         "get_platform_metrics": GetPlatformMetricsUseCase(tenant_repo),
+        "get_platform_overview": GetPlatformOverviewUseCase(tenant_repo),
         "list_tenants": ListTenantsUseCase(tenant_repo),
+        "get_tenant_detail": GetTenantDetailUseCase(tenant_repo),
         "create_tenant": CreateTenantUseCase(DjangoUnitOfWork, tenant_repo, audit_repo),
+        "update_tenant": UpdateTenantUseCase(DjangoUnitOfWork, tenant_repo, audit_repo, gateway),
         "update_tenant_settings": UpdateTenantSettingsUseCase(DjangoUnitOfWork, tenant_repo, audit_repo),
         "toggle_tenant_status": ToggleTenantStatusUseCase(DjangoUnitOfWork, tenant_repo, audit_repo, gateway),
         "delete_tenant_cascade": DeleteTenantCascadeUseCase(DjangoUnitOfWork, tenant_repo, gateway),
-        "list_uni_admins": ListUniAdminsUseCase(account_repo),
+        "list_uni_admins": ListUniAdminsUseCase(account_repo, tenant_repo=tenant_repo),
         "provision_uni_admin": ProvisionTenantAdminUseCase(
             DjangoUnitOfWork,
             tenant_repo,

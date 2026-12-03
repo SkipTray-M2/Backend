@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 import re
+import secrets
+import string
 from typing import Any
 from uuid import UUID
 
@@ -26,9 +28,13 @@ DEVICE_PLATFORMS: frozenset[str] = frozenset({"IOS", "ANDROID"})
 _EMAIL_REGEX = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
-def verify_super_admin_access(actor_role: str | None) -> None:
-    """Tier 1 Super Admin guard: bypasses single-tenant equality checks for SUPER_ADMIN only."""
-    if actor_role != SUPER_ADMIN_ROLE:
+def verify_super_admin_access(
+    actor_role: str | None,
+    *,
+    must_change_password: bool = False,
+) -> None:
+    """Tier 1 Super Admin guard: allows only SUPER_ADMIN with completed password setup."""
+    if actor_role != SUPER_ADMIN_ROLE or must_change_password:
         raise ForbiddenDomainException("Platform access restricted to SUPER_ADMIN.")
 
 
@@ -63,6 +69,25 @@ def _validate_account_credentials(*, email: str, name: str, password: str) -> tu
             code="WEAK_PASSWORD",
         )
     return normalized_email, cleaned_name
+
+
+def generate_temporary_password(length: int = 16) -> str:
+    """Generate a cryptographically strong temporary password meeting complexity rules."""
+    target_len = max(12, length)
+    upper = string.ascii_uppercase
+    lower = string.ascii_lowercase
+    digits = string.digits
+    symbols = "!@#$%^&*-_"
+    pool = upper + lower + digits + symbols
+    chars = [
+        secrets.choice(upper),
+        secrets.choice(lower),
+        secrets.choice(digits),
+        secrets.choice(symbols),
+        *[secrets.choice(pool) for _ in range(target_len - 4)],
+    ]
+    secrets.SystemRandom().shuffle(chars)
+    return "".join(chars)
 
 
 def validate_uni_admin_inputs(*, email: str, name: str, password: str) -> tuple[str, str]:

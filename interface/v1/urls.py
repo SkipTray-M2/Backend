@@ -48,6 +48,10 @@ from interface.v1.views import (
     RequestCollectionOTPView,
     ReviewReplyView,
     ReviewsView,
+    SuperAdminOverviewView,
+    SuperAdminTenantDetailView,
+    SuperAdminTenantsView,
+    SuperAdminTenantUniAdminsView,
     TenantDeleteView,
     TenantListCreateView,
     TenantSettingsUpdateView,
@@ -74,6 +78,11 @@ urlpatterns = [
     re_path(rf"^tenants/{_UUID}/?$", TenantDeleteView.as_view(), name="tenant-delete"),
     re_path(r"^accounts/uni-admins/?$", UniAdminListView.as_view(), name="uni-admins-list"),
     re_path(r"^accounts/provision-uni-admin/?$", ProvisionUniAdminView.as_view(), name="provision-uni-admin"),
+    # PRD 5B /api/v1/super-admin/* Control Plane aliases
+    re_path(r"^super-admin/overview/?$", SuperAdminOverviewView.as_view(), name="super-admin-overview"),
+    re_path(r"^super-admin/tenants/?$", SuperAdminTenantsView.as_view(), name="super-admin-tenants"),
+    re_path(rf"^super-admin/tenants/{_UUID}/?$", SuperAdminTenantDetailView.as_view(), name="super-admin-tenant-detail"),
+    re_path(rf"^super-admin/tenants/{_UUID}/uni-admins/?$", SuperAdminTenantUniAdminsView.as_view(), name="super-admin-tenant-uni-admins"),
     # PRD 3B: Canteen Administration Backend (v2 schema compliant)
     re_path(rf"^canteens/{_CANTEEN_UUID}/items/?$", CanteenMenuItemsView.as_view(), name="canteen-items"),
     re_path(rf"^canteens/{_CANTEEN_UUID}/items/{_ITEM_UUID}/?$", CanteenMenuItemDetailView.as_view(), name="canteen-item-detail"),

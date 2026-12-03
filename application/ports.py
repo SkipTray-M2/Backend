@@ -20,6 +20,8 @@ from domain.tenants.settings_vo import TenantSettingsVO
 class TenantRepository(Protocol):
     def get_platform_metrics(self) -> dict[str, Any]: ...
 
+    def get_platform_overview(self) -> dict[str, Any]: ...
+
     def list_tenants(
         self,
         *,
@@ -33,13 +35,22 @@ class TenantRepository(Protocol):
 
     def get_by_slug(self, slug: str) -> dict[str, Any] | None: ...
 
-    def slug_exists(self, slug: str) -> bool: ...
+    def slug_exists(self, slug: str, *, exclude_tenant_id: UUID | None = None) -> bool: ...
 
     def create_tenant_with_settings(
         self,
         *,
         tenant: TenantEntity,
         settings: TenantSettingsEntity,
+    ) -> dict[str, Any]: ...
+
+    def update_tenant(
+        self,
+        *,
+        tenant_id: UUID,
+        name: str | None = None,
+        slug: str | None = None,
+        is_active: bool | None = None,
     ) -> dict[str, Any]: ...
 
     def update_tenant_settings(

@@ -25,6 +25,7 @@ class IsSuperAdmin(BasePermission):
             user
             and getattr(user, "is_authenticated", False)
             and getattr(user, "role", None) == SUPER_ADMIN_ROLE
+            and not getattr(user, "must_change_password", False)
         )
 
 

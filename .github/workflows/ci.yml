@@ -75,11 +75,11 @@ jobs:
           import sys
 
           FORBIDDEN_IN_DOMAIN = {
-              "django", "rest_framework", "application", "infrastructure", "interface",
+              "django", "rest_framework", "supabase", "application", "infrastructure", "interface",
               "accounts", "canteens", "menu", "orders", "payments", "pickups", "tenants",
           }
           FORBIDDEN_IN_APPLICATION = {
-              "django", "rest_framework", "infrastructure", "interface",
+              "django", "rest_framework", "supabase", "infrastructure", "interface",
               "accounts", "canteens", "menu", "orders", "payments", "pickups", "tenants",
           }
 

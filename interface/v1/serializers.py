@@ -35,6 +35,78 @@ class ProvisionUniAdminSerializer(serializers.Serializer):
     password = serializers.CharField(min_length=8, write_only=True)
 
 
+def _resolve_slug_alias(attrs: dict, *, required: bool) -> str | None:
+    has_slug = "slug" in attrs
+    has_code = "code" in attrs
+    raw_slug = attrs.pop("slug", None)
+    raw_code = attrs.pop("code", None)
+    if has_slug and has_code:
+        if (raw_slug or "").strip().lower() != (raw_code or "").strip().lower():
+            raise serializers.ValidationError({"slug": ["Conflicting 'slug' and 'code' values provided."]})
+    resolved = raw_slug if has_slug else raw_code
+    if required and resolved is None:
+        raise serializers.ValidationError({"slug": ["This field is required."]})
+    return resolved
+
+
+class SuperAdminCreateTenantSerializer(serializers.Serializer):
+    name = serializers.CharField(max_length=150)
+    slug = serializers.CharField(max_length=40, required=False)
+    code = serializers.CharField(max_length=40, required=False)
+    display_name = serializers.CharField(max_length=150, required=False, allow_blank=True, default="")
+    logo_url = serializers.CharField(required=False, allow_blank=True, default="")
+    primary_color = serializers.CharField(required=False, default="#1B365D")
+    timezone = serializers.CharField(required=False, default="Asia/Kolkata")
+
+    def validate(self, attrs: dict) -> dict:
+        attrs["slug"] = _resolve_slug_alias(attrs, required=True)
+        if not (attrs.get("display_name") or "").strip():
+            attrs["display_name"] = (attrs.get("name") or "").strip()
+        return attrs
+
+
+class _PartialTenantSettingsSerializer(serializers.Serializer):
+    display_name = serializers.CharField(max_length=150, required=False)
+    logo_url = serializers.CharField(required=False, allow_blank=True)
+    primary_color = serializers.CharField(required=False)
+    timezone = serializers.CharField(required=False)
+
+
+class SuperAdminUpdateTenantSerializer(serializers.Serializer):
+    name = serializers.CharField(max_length=150, required=False)
+    slug = serializers.CharField(max_length=40, required=False)
+    code = serializers.CharField(max_length=40, required=False)
+    is_active = serializers.BooleanField(required=False)
+    display_name = serializers.CharField(max_length=150, required=False)
+    logo_url = serializers.CharField(required=False, allow_blank=True)
+    primary_color = serializers.CharField(required=False)
+    timezone = serializers.CharField(required=False)
+    settings = _PartialTenantSettingsSerializer(required=False)
+
+    def validate(self, attrs: dict) -> dict:
+        resolved_slug = _resolve_slug_alias(attrs, required=False)
+        if resolved_slug is not None:
+            attrs["slug"] = resolved_slug
+        nested_settings = attrs.pop("settings", None)
+        if isinstance(nested_settings, dict):
+            for key in ("display_name", "logo_url", "primary_color", "timezone"):
+                if key in nested_settings and key not in attrs:
+                    attrs[key] = nested_settings[key]
+        return attrs
+
+
+class SuperAdminProvisionUniAdminSerializer(serializers.Serializer):
+    name = serializers.CharField(max_length=150)
+    email = serializers.EmailField(max_length=254)
+    password = serializers.CharField(
+        min_length=8,
+        write_only=True,
+        required=False,
+        allow_null=True,
+        default=None,
+    )
+
+
 # --- PRD 1B (Consumer) ---
 
 
