@@ -1,4 +1,5 @@
 from django.contrib import admin
+from django.http import JsonResponse
 from django.urls import include, path
 
 from tenants.governance import (
@@ -15,7 +16,18 @@ from tenants.governance import (
     StudentStrikesListV1View,
 )
 
+def root_health_view(request):
+    return JsonResponse(
+        {
+            "service": "SkipTray V2 Backend",
+            "status": "ok",
+            "api_prefix": "/api/v1/",
+        }
+    )
+
+
 urlpatterns = [
+    path("", root_health_view, name="root-health"),
     path("admin/", admin.site.urls),
     # PRD 4B University Governance (/api/v1/)
     path("api/v1/accounts/me", AccountsMeV1View.as_view(), name="v1-accounts-me"),
