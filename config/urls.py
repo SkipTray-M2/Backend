@@ -1,8 +1,22 @@
 from django.contrib import admin
+from django.http import JsonResponse
 from django.urls import include, path
 from drf_spectacular.views import SpectacularAPIView, SpectacularSwaggerView
 
+
+def root_health_view(request):
+    return JsonResponse(
+        {
+            "service": "SkipTray V2 Backend",
+            "status": "ok",
+            "docs": "/api/v1/docs/",
+            "schema": "/api/v1/schema/",
+        }
+    )
+
+
 urlpatterns = [
+    path("", root_health_view, name="root-health"),
     path("admin/", admin.site.urls),
     # OpenAPI / Swagger UI
     path("api/v1/schema/", SpectacularAPIView.as_view(), name="schema"),
