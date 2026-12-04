@@ -563,3 +563,72 @@ class Dev3KitchenQueueAndLifecycleAPITests(APITestCase):
             **self.admin_headers,
         )
         self.assertEqual(r_bool_delay.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_staff_role_kitchen_queue_status_batch_and_delay(self) -> None:
+        staff_id = uuid.uuid4()
+        other_staff_id = uuid.uuid4()
+        PublicProfile.objects.create(
+            id=staff_id,
+            tenant_id=self.tenant_id,
+            canteen_id=self.canteen_id,
+            name="Counter Staff",
+            role="STAFF",
+        )
+        PublicProfile.objects.create(
+            id=other_staff_id,
+            tenant_id=self.tenant_id,
+            canteen_id=self.other_canteen_id,
+            name="Other Canteen Staff",
+            role="STAFF",
+        )
+        staff_headers = {
+            "HTTP_AUTHORIZATION": f"Bearer {_make_jwt(staff_id, 'staff@uni.edu')}",
+            "HTTP_X_TENANT_SLUG": "alpha-uni",
+        }
+        other_staff_headers = {
+            "HTTP_AUTHORIZATION": f"Bearer {_make_jwt(other_staff_id, 'otherstaff@uni.edu')}",
+            "HTTP_X_TENANT_SLUG": "alpha-uni",
+        }
+
+        base_time = datetime(2026, 12, 3, 13, 0, tzinfo=dt_timezone.utc)
+        order_placed = self._create_order(status_val="PLACED", order_number=60, pickup_time="13:00", target_ready_by_time=base_time)
+        order_accepted = self._create_order(status_val="ACCEPTED", order_number=61, pickup_time="13:00", target_ready_by_time=base_time)
+
+        r_q = self.client.get("/api/v1/orders/kitchen-queue", **staff_headers)
+        self.assertEqual(r_q.status_code, status.HTTP_200_OK)
+        self.assertEqual(r_q.data["metrics"]["active_orders"], 2)
+
+        with patch("interface.v1.container.ExpoPushAdapter", return_value=_FakePushGateway()):
+            r_acc = self.client.patch(
+                f"/api/v1/orders/{order_placed.id}/status",
+                {"status": "ACCEPTED"},
+                format="json",
+                **staff_headers,
+            )
+            self.assertEqual(r_acc.status_code, status.HTTP_200_OK)
+
+            r_batch = self.client.post(
+                "/api/v1/orders/batch-prepare",
+                {"order_ids": [str(order_accepted.id)]},
+                format="json",
+                **staff_headers,
+            )
+            self.assertEqual(r_batch.status_code, status.HTTP_200_OK)
+
+            r_delay = self.client.post(
+                "/api/v1/orders/broadcast-delay",
+                {"slot_label": "13:00", "delay_minutes": 5, "reason": "Staff shift handover"},
+                format="json",
+                **staff_headers,
+            )
+            self.assertEqual(r_delay.status_code, status.HTTP_200_OK)
+            self.assertEqual(r_delay.data["affected_orders_count"], 2)
+
+        # Cross-canteen STAFF is blocked
+        r_cross = self.client.patch(
+            f"/api/v1/orders/{order_accepted.id}/status",
+            {"status": "READY"},
+            format="json",
+            **other_staff_headers,
+        )
+        self.assertEqual(r_cross.status_code, status.HTTP_403_FORBIDDEN)
