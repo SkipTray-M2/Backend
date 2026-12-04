@@ -1,0 +1,145 @@
+"""Supabase GoTrue Admin API client and session revocation adapter."""
+
+from __future__ import annotations
+
+import json
+import logging
+from urllib import error as urllib_error
+from urllib import request as urllib_request
+from uuid import UUID
+
+from django.conf import settings
+from django.db import connection
+
+from domain.common.exceptions import EmailExistsException, UpstreamAuthException
+
+logger = logging.getLogger(__name__)
+
+
+class SupabaseAdminClient:
+    """Server-side client for Supabase Auth Admin operations."""
+
+    def __init__(
+        self,
+        *,
+        supabase_url: str | None = None,
+        service_role_key: str | None = None,
+    ) -> None:
+        self._base_url = (supabase_url if supabase_url is not None else getattr(settings, "SUPABASE_URL", "")).rstrip("/")
+        self._service_role_key = (
+            service_role_key
+            if service_role_key is not None
+            else getattr(settings, "SUPABASE_SERVICE_ROLE_KEY", "")
+        )
+
+    def create_user(self, *, email: str, password: str, name: str) -> UUID:
+        if not self._base_url or not self._service_role_key:
+            raise UpstreamAuthException("Supabase Admin credentials are not configured.")
+
+        url = f"{self._base_url}/auth/v1/admin/users"
+        payload = json.dumps(
+            {
+                "email": email,
+                "password": password,
+                "email_confirm": True,
+                "user_metadata": {"name": name},
+            }
+        ).encode("utf-8")
+
+        req = urllib_request.Request(
+            url,
+            data=payload,
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "apikey": self._service_role_key,
+                "Authorization": f"Bearer {self._service_role_key}",
+            },
+        )
+        try:
+            with urllib_request.urlopen(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                return UUID(str(data["id"]))
+        except urllib_error.HTTPError as exc:
+            body_text = exc.read().decode("utf-8", errors="replace")
+            lowered = body_text.lower()
+            if exc.code == 409 or (
+                exc.code == 422
+                and ("already" in lowered or "email_exists" in lowered or "exists" in lowered)
+            ):
+                raise EmailExistsException(email) from exc
+            logger.error("Supabase Admin create_user failed with HTTP %s", exc.code)
+            raise UpstreamAuthException("Failed to create Supabase Auth account.") from exc
+        except Exception as exc:
+            logger.error("Supabase Admin create_user error: %s", type(exc).__name__)
+            raise UpstreamAuthException("Failed to communicate with Supabase Auth.") from exc
+
+    def update_user_password(self, *, user_id: UUID, new_password: str) -> None:
+        if not self._base_url or not self._service_role_key:
+            raise UpstreamAuthException("Supabase Admin credentials are not configured.")
+
+        url = f"{self._base_url}/auth/v1/admin/users/{user_id}"
+        payload = json.dumps({"password": new_password}).encode("utf-8")
+
+        req = urllib_request.Request(
+            url,
+            data=payload,
+            method="PUT",
+            headers={
+                "Content-Type": "application/json",
+                "apikey": self._service_role_key,
+                "Authorization": f"Bearer {self._service_role_key}",
+            },
+        )
+        try:
+            with urllib_request.urlopen(req, timeout=10):
+                return
+        except urllib_error.HTTPError as exc:
+            logger.error("Supabase Admin update_user_password failed with HTTP %s", exc.code)
+            raise UpstreamAuthException("Failed to update user password in Supabase Auth.") from exc
+        except Exception as exc:
+            logger.error("Supabase Admin update_user_password error: %s", type(exc).__name__)
+            raise UpstreamAuthException("Failed to communicate with Supabase Auth.") from exc
+
+    def delete_user(self, user_id: UUID) -> None:
+        if not self._base_url or not self._service_role_key:
+            return
+
+        url = f"{self._base_url}/auth/v1/admin/users/{user_id}"
+        req = urllib_request.Request(
+            url,
+            method="DELETE",
+            headers={
+                "apikey": self._service_role_key,
+                "Authorization": f"Bearer {self._service_role_key}",
+            },
+        )
+        try:
+            with urllib_request.urlopen(req, timeout=10):
+                return
+        except Exception as exc:
+            logger.warning("Supabase Admin delete_user failed for %s: %s", user_id, type(exc).__name__)
+
+    def revoke_sessions_for_users(self, user_ids: list[UUID]) -> None:
+        """Delete active refresh tokens and sessions in Supabase auth schema on PostgreSQL."""
+        if not user_ids:
+            return
+        if connection.vendor != "postgresql":
+            logger.info("Skipping auth.sessions revocation on non-PostgreSQL backend (%s).", connection.vendor)
+            return
+
+        str_ids = [str(uid) for uid in user_ids]
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                DELETE FROM auth.refresh_tokens
+                WHERE session_id IN (
+                    SELECT id FROM auth.sessions WHERE user_id = ANY(%s::uuid[])
+                )
+                """,
+                [str_ids],
+            )
+            cursor.execute(
+                "DELETE FROM auth.sessions WHERE user_id = ANY(%s::uuid[])",
+                [str_ids],
+            )
