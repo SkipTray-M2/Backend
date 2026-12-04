@@ -25,7 +25,7 @@ from application.ports import (
     PushNotificationGateway,
 )
 from domain.accounts.policies import StrikePolicy
-from domain.canteens.entities import apply_stock_movement
+from domain.canteens.entities import apply_stock_movement, resolve_effective_special
 from domain.canteens.scheduling import (
     IST,
     calculate_order_schedule,
@@ -376,6 +376,8 @@ class OneTapReorderPreviewUseCase:
         item_ids = [it["menu_item_id"] for it in src_items]
         current_items = {m["id"]: m for m in self._menu_repo.get_menu_items_by_ids(item_ids)}
 
+        current_ist = now_ist or datetime.now(IST)
+        now_utc = current_ist.astimezone(timezone.utc)
         preview_items: list[dict[str, Any]] = []
         available_prep_times: list[int] = []
         available_qty = 0
@@ -387,6 +389,16 @@ class OneTapReorderPreviewUseCase:
             cur_price = _quantize_2dp(Decimal(str(cur["price"]))) if cur else None
             prev_price = src["previous_unit_price"]
             price_changed = prev_price is not None and cur_price is not None and cur_price != prev_price
+            eff_special, eff_tag = (
+                resolve_effective_special(
+                    is_special=bool(cur.get("is_special", False)),
+                    special_tag=cur.get("special_tag"),
+                    special_expires_at=cur.get("special_expires_at"),
+                    now_utc=now_utc,
+                )
+                if cur is not None
+                else (False, None)
+            )
 
             if not is_sold_out and cur is not None:
                 available_prep_times.append(int(cur.get("prep_time_minutes", 10)))
@@ -398,13 +410,14 @@ class OneTapReorderPreviewUseCase:
                     "name": cur["name"] if cur else None,
                     "quantity": src["quantity"],
                     "is_sold_out": is_sold_out,
+                    "is_special": eff_special,
+                    "special_tag": eff_tag,
                     "previous_unit_price": str(prev_price) if prev_price is not None else None,
                     "current_unit_price": str(cur_price) if cur_price is not None else None,
                     "price_changed": price_changed,
                 }
             )
 
-        current_ist = now_ist or datetime.now(IST)
         config = config_entity_from_row(self._canteen_repo.get_lunch_slot_config(canteen_id))
         prep_minutes = compute_prep_minutes(available_prep_times, available_qty)
         next_slot = find_next_feasible_slot(
@@ -466,9 +479,20 @@ class OneTapReorderUseCase:
             raise ValidationDomainException("No items remain after exclusions.", code="EMPTY_ORDER")
 
         current_ist = now_ist or datetime.now(IST)
+        current_utc = current_ist.astimezone(timezone.utc)
+        item_rows = self._menu_repo.get_menu_items_by_ids([it["menu_item_id"] for it in filtered])
+        for row in item_rows:
+            eff_special, eff_tag = resolve_effective_special(
+                is_special=bool(row.get("is_special", False)),
+                special_tag=row.get("special_tag"),
+                special_expires_at=row.get("special_expires_at"),
+                now_utc=current_utc,
+            )
+            row["is_special"] = eff_special
+            row["special_tag"] = eff_tag
+
         chosen_slot = pickup_time
         if not chosen_slot:
-            item_rows = self._menu_repo.get_menu_items_by_ids([it["menu_item_id"] for it in filtered])
             prep_times = [int(r.get("prep_time_minutes", 10)) for r in item_rows]
             total_qty = sum(it["quantity"] for it in filtered)
             config = config_entity_from_row(self._canteen_repo.get_lunch_slot_config(canteen_id))
@@ -623,6 +647,7 @@ class RequestCollectionOTPUseCase:
                     max_attempts=int(existing.get("max_attempts", OTP_MAX_ATTEMPTS)),
                     resend_available_at=existing.get("resend_available_at"),
                     now_utc=current_utc,
+                    status=existing.get("status"),
                 )
 
             challenge = create_otp_challenge(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import re
 from uuid import UUID
@@ -215,3 +216,24 @@ class CanteenTaxConfigEntity:
                     code="INVALID_GSTIN",
                 )
             object.__setattr__(self, "gstin", cleaned_gstin or None)
+
+
+def resolve_effective_special(
+    *,
+    is_special: bool,
+    special_tag: str | None,
+    special_expires_at: datetime | None,
+    now_utc: datetime,
+) -> tuple[bool, str | None]:
+    """Downgrade expired daily specials to (False, None) without mutating pricing."""
+    if not is_special:
+        return False, None
+    if special_expires_at is not None:
+        exp_utc = (
+            special_expires_at.replace(tzinfo=timezone.utc)
+            if special_expires_at.tzinfo is None
+            else special_expires_at.astimezone(timezone.utc)
+        )
+        if exp_utc <= now_utc:
+            return False, None
+    return True, special_tag

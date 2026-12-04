@@ -9,8 +9,16 @@ from uuid import UUID
 from application.common.uow import UnitOfWork
 from application.ports import AuditLogRepository, CanteenRepository
 from application.tenants.resolve_tenant import verify_tenant_access
-from domain.accounts.policies import verify_uni_admin_access
-from domain.common.exceptions import ValidationDomainException
+from domain.accounts.policies import (
+    CANTEEN_ADMIN_ROLE,
+    CONSUMER_ROLES,
+    STAFF_ROLE,
+    UNI_ADMIN_ROLE,
+    verify_uni_admin_access,
+)
+from domain.common.exceptions import ForbiddenDomainException, ValidationDomainException
+
+_TENANT_CANTEEN_READ_ROLES = frozenset({UNI_ADMIN_ROLE, CANTEEN_ADMIN_ROLE, STAFF_ROLE, *CONSUMER_ROLES})
 
 
 class ListCanteensUseCase:
@@ -24,12 +32,16 @@ class ListCanteensUseCase:
         actor_tenant_id: UUID | None,
         resolved_tenant_id: UUID,
     ) -> list[dict[str, Any]]:
-        verify_uni_admin_access(actor_role)
+        if actor_role not in _TENANT_CANTEEN_READ_ROLES:
+            raise ForbiddenDomainException("Canteen listing is restricted to authenticated tenant members.")
         verify_tenant_access(
             actor_tenant_id=actor_tenant_id,
             resolved_tenant_id=resolved_tenant_id,
         )
-        return self._canteen_repo.list_by_tenant(resolved_tenant_id)
+        canteens = self._canteen_repo.list_by_tenant(resolved_tenant_id)
+        if actor_role != UNI_ADMIN_ROLE:
+            return [c for c in canteens if c.get("is_active", True)]
+        return canteens
 
 
 @dataclass(frozen=True)

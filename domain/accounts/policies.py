@@ -127,14 +127,17 @@ class StrikePolicy:
     SUSPENSION_THRESHOLD = 3
     SUSPENSION_DAYS = 7
 
-    @staticmethod
+    @classmethod
     def ensure_not_suspended(
+        cls,
         *,
         strike_count: int,
         suspended_until: datetime | None,
         now_utc: datetime,
     ) -> None:
-        if suspended_until is not None and suspended_until > now_utc:
+        if (suspended_until is not None and suspended_until > now_utc) or (
+            strike_count >= cls.SUSPENSION_THRESHOLD
+        ):
             raise UserSuspendedException(
                 strike_count=strike_count,
                 suspended_until=suspended_until,

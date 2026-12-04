@@ -64,9 +64,11 @@ def _uni_ddl_statements(is_postgres: bool) -> list[str]:
             disabled_slots {json_type} NOT NULL DEFAULT {arr_default},
             slot_capacities {json_type} NOT NULL DEFAULT {obj_default},
             custom_slots {json_type} NOT NULL DEFAULT {arr_default},
+            default_slot_capacity INTEGER NOT NULL DEFAULT 20,
             default_prep_time_minutes INTEGER NULL DEFAULT 10,
             max_concurrent_orders INTEGER NULL DEFAULT 15,
             order_cutoff_minutes INTEGER NULL DEFAULT 15,
+            kitchen_parallelism INTEGER NOT NULL DEFAULT 3,
             slot_mode TEXT NOT NULL DEFAULT 'FIXED',
             created_at {dt_type} NOT NULL,
             updated_at {dt_type} NOT NULL

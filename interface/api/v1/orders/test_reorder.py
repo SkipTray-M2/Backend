@@ -15,6 +15,7 @@ from rest_framework.test import APITestCase
 
 from application.orders.consumer_use_cases import PlaceOrderCommand
 from application.orders.reorder import OneTapReorderPreviewUseCase, OneTapReorderUseCase
+from domain.canteens.entities import resolve_effective_special
 from domain.canteens.scheduling import IST
 from domain.common.exceptions import (
     ForbiddenDomainException,
@@ -34,6 +35,7 @@ from infrastructure.persistence.models import (
     PublicUserFavorite,
     PublicUserNotification,
 )
+from infrastructure.persistence.repositories import DjangoMenuRepository
 from interface.v1.tests import TEST_JWT_SECRET, _build_ddl_statements
 
 
@@ -167,6 +169,98 @@ class OneTapReorderUnitTests(SimpleTestCase):
                 idempotency_key="   ",
             )
         self.assertEqual(id_ctx.exception.code, "MISSING_IDEMPOTENCY_KEY")
+
+    def test_expired_special_downgraded_in_reorder_preview_and_execute(self) -> None:
+        tenant_id = uuid.uuid4()
+        user_id = uuid.uuid4()
+        canteen_id = uuid.uuid4()
+        order_id = uuid.uuid4()
+        item1 = uuid.uuid4()
+        fixed_ist = datetime(2026, 12, 3, 10, 30, tzinfo=IST)
+        past_utc = fixed_ist.astimezone(dt_timezone.utc) - timedelta(minutes=5)
+
+        eff, tag = resolve_effective_special(
+            is_special=True,
+            special_tag="Chef Special",
+            special_expires_at=past_utc,
+            now_utc=fixed_ist.astimezone(dt_timezone.utc),
+        )
+        self.assertFalse(eff)
+        self.assertIsNone(tag)
+
+        order_repo = MagicMock()
+        order_repo.get_order_by_id.return_value = {
+            "id": order_id,
+            "tenant_id": tenant_id,
+            "canteen_id": canteen_id,
+            "user_id": user_id,
+            "status": "COLLECTED",
+            "items": [{"menu_item_id": item1, "quantity": 1, "unit_price": "75.00"}],
+        }
+        expired_row = {
+            "id": item1,
+            "name": "Special Biryani",
+            "price": "75.00",
+            "is_sold_out": False,
+            "is_special": True,
+            "special_tag": "Chef Special",
+            "special_expires_at": past_utc,
+            "prep_time_minutes": 10,
+        }
+        menu_repo = MagicMock()
+        menu_repo.get_menu_items_by_ids.return_value = [expired_row]
+        canteen_repo = MagicMock()
+        canteen_repo.get_lunch_slot_config.return_value = {
+            "is_lunch_enabled": True,
+            "is_sunday_closed": True,
+            "slot_mode": "FIXED",
+            "service_start_time": "11:30",
+            "service_end_time": "14:00",
+            "slot_duration_minutes": 15,
+            "custom_slots": [],
+            "disabled_slots": [],
+            "slot_capacities": {},
+            "default_slot_capacity": 20,
+            "max_concurrent_orders": 30,
+            "min_notice_minutes": 10,
+            "order_cutoff_minutes": 5,
+            "kitchen_parallelism": 3,
+        }
+        canteen_repo.get_slot_order_counts.return_value = {}
+        canteen_repo.count_concurrent_active_orders.return_value = 0
+        canteen_repo.get_canteen.return_value = {"id": canteen_id, "tenant_id": tenant_id, "is_active": True}
+
+        preview_uc = OneTapReorderPreviewUseCase(order_repo, MagicMock(), menu_repo, canteen_repo)
+        preview = preview_uc.execute(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            source_type="ORDER",
+            source_id=order_id,
+            now_ist=fixed_ist,
+        )
+        self.assertTrue(preview["can_reorder"])
+        self.assertFalse(preview["items"][0]["is_special"])
+        self.assertIsNone(preview["items"][0]["special_tag"])
+        self.assertEqual(preview["items"][0]["current_unit_price"], "75.00")
+
+        place_order_uc = MagicMock()
+        place_order_uc.execute.return_value = {"id": str(uuid.uuid4()), "status": "PLACED"}
+        reorder_uc = OneTapReorderUseCase(
+            order_repo, MagicMock(), menu_repo, canteen_repo, place_order_uc
+        )
+        reorder_uc.execute(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            source_type="ORDER",
+            source_id=order_id,
+            pickup_time="12:00",
+            is_takeaway=False,
+            exclude_item_ids=[],
+            idempotency_key="expired-special-idem",
+            now_ist=fixed_ist,
+        )
+        self.assertFalse(expired_row["is_special"])
+        self.assertIsNone(expired_row["special_tag"])
 
 
 @override_settings(
@@ -465,3 +559,76 @@ class OneTapReorderAPITests(APITestCase):
             **self.other_student_headers,
         )
         self.assertEqual(r_other_preset.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_expired_special_auto_downgrade_in_menu_repo_and_reorder_api(self) -> None:
+        past_exp = datetime.now(dt_timezone.utc) - timedelta(minutes=15)
+        expired_special = PublicMenuItem.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant_id,
+            canteen_id=self.canteen_id,
+            name="Special Khichdi",
+            price=Decimal("75.00"),
+            veg_non_veg="VEG",
+            category="Meals",
+            prep_time_minutes=10,
+            is_special=True,
+            special_tag="Chef Special",
+            special_expires_at=past_exp,
+        )
+        prior_order = PublicOrder.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant_id,
+            canteen_id=self.canteen_id,
+            user_id=self.student_id,
+            order_number=99,
+            status="COLLECTED",
+            pickup_time="12:00",
+        )
+        PublicOrderItem.objects.create(
+            id=uuid.uuid4(),
+            order_id=prior_order.id,
+            menu_item_id=expired_special.id,
+            quantity=1,
+            unit_price=Decimal("75.00"),
+        )
+
+        # Repository read auto-downgrades expired special without mutating base price
+        items_by_id = {
+            item["id"]: item for item in DjangoMenuRepository().list_menu_items(self.canteen_id)
+        }
+        self.assertFalse(items_by_id[expired_special.id]["is_special"])
+        self.assertIsNone(items_by_id[expired_special.id]["special_tag"])
+        self.assertEqual(items_by_id[expired_special.id]["price"], "75.00")
+
+        fixed_ist = datetime(2026, 12, 3, 10, 30, tzinfo=IST)
+        with patch("application.orders.consumer_use_cases.datetime") as mock_dt:
+            mock_dt.now.return_value = fixed_ist
+            mock_dt.combine = datetime.combine
+
+            r_prev = self.client.post(
+                "/api/v1/orders/reorder/preview",
+                {"source_type": "ORDER", "source_id": str(prior_order.id)},
+                format="json",
+                **self.student_headers,
+            )
+            self.assertEqual(r_prev.status_code, status.HTTP_200_OK)
+            self.assertFalse(r_prev.data["items"][0]["is_special"])
+            self.assertIsNone(r_prev.data["items"][0]["special_tag"])
+            self.assertEqual(r_prev.data["items"][0]["current_unit_price"], "75.00")
+
+            r_exec = self.client.post(
+                "/api/v1/orders/reorder",
+                {
+                    "source_type": "ORDER",
+                    "source_id": str(prior_order.id),
+                    "pickup_time": "12:30",
+                    "is_takeaway": False,
+                    "idempotency_key": "expired-special-api-1",
+                },
+                format="json",
+                **self.student_headers,
+            )
+            self.assertEqual(r_exec.status_code, status.HTTP_201_CREATED)
+            self.assertEqual(r_exec.data["items"][0]["unit_price"], "75.00")
+        expired_special.refresh_from_db()
+        self.assertEqual(expired_special.price, Decimal("75.00"))

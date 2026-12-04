@@ -6,7 +6,7 @@ from rest_framework import serializers, status
 from rest_framework.response import Response
 
 from interface.v1.container import build_use_cases
-from interface.v1.views import BaseCanteenAdminAPIView, _parse_uuid
+from interface.v1.views import BaseCanteenStaffOrAdminAPIView, _parse_uuid
 
 
 class OrderStatusTransitionSerializer(serializers.Serializer):
@@ -39,7 +39,7 @@ class BroadcastPrepDelaySerializer(serializers.Serializer):
         return value
 
 
-class KitchenQueueView(BaseCanteenAdminAPIView):
+class KitchenQueueView(BaseCanteenStaffOrAdminAPIView):
     """GET /api/v1/orders/kitchen-queue."""
 
     def get(self, request):
@@ -53,7 +53,7 @@ class KitchenQueueView(BaseCanteenAdminAPIView):
         return Response(data, status=status.HTTP_200_OK)
 
 
-class OrderStatusTransitionView(BaseCanteenAdminAPIView):
+class OrderStatusTransitionView(BaseCanteenStaffOrAdminAPIView):
     """PATCH /api/v1/orders/{order_id}/status."""
 
     def patch(self, request, order_id: str):
@@ -71,7 +71,7 @@ class OrderStatusTransitionView(BaseCanteenAdminAPIView):
         return Response(updated, status=status.HTTP_200_OK)
 
 
-class BatchPrepareOrdersView(BaseCanteenAdminAPIView):
+class BatchPrepareOrdersView(BaseCanteenStaffOrAdminAPIView):
     """POST /api/v1/orders/batch-prepare."""
 
     def post(self, request):
@@ -86,7 +86,7 @@ class BatchPrepareOrdersView(BaseCanteenAdminAPIView):
         return Response(result, status=status.HTTP_200_OK)
 
 
-class BroadcastPrepDelayView(BaseCanteenAdminAPIView):
+class BroadcastPrepDelayView(BaseCanteenStaffOrAdminAPIView):
     """POST /api/v1/orders/broadcast-delay."""
 
     def post(self, request):

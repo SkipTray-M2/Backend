@@ -22,6 +22,7 @@ from domain.canteens.entities import (
     CanteenTaxConfigEntity,
     InventoryProductEntity,
     MenuItemEntity,
+    resolve_effective_special,
 )
 from domain.canteens.scheduling import IST, LunchSlotConfigEntity
 from domain.common.exceptions import ConflictDomainException, SlugExistsException
@@ -759,9 +760,11 @@ class DjangoCanteenRepository:
                 "custom_slots": list(config.custom_slots),
                 "disabled_slots": list(config.disabled_slots),
                 "slot_capacities": dict(config.slot_capacities),
+                "default_slot_capacity": config.default_slot_capacity,
                 "max_concurrent_orders": config.max_concurrent_orders,
                 "min_notice_minutes": config.min_notice_minutes,
                 "order_cutoff_minutes": config.order_cutoff_minutes,
+                "kitchen_parallelism": config.kitchen_parallelism,
                 "updated_at": timezone.now(),
             },
         )
@@ -971,12 +974,14 @@ class DjangoAuditLogRepository:
     def list_strike_logs(
         self,
         *,
-        tenant_id: UUID,
+        tenant_id: UUID | None,
         student_id: UUID | None,
         page: int,
         page_size: int,
     ) -> dict[str, Any]:
-        qs = PublicStrikeAudit.objects.filter(tenant_id=tenant_id).order_by("-created_at")
+        qs = PublicStrikeAudit.objects.order_by("-created_at")
+        if tenant_id is not None:
+            qs = qs.filter(tenant_id=tenant_id)
         if student_id is not None:
             qs = qs.filter(student_id=student_id)
         total, items = _paginate_queryset(qs, page, page_size)
@@ -1041,14 +1046,22 @@ def _serialize_lunch_config(obj: PublicLunchSlotConfig) -> dict[str, Any]:
         "custom_slots": list(obj.custom_slots or []),
         "disabled_slots": list(obj.disabled_slots or []),
         "slot_capacities": dict(obj.slot_capacities or {}),
+        "default_slot_capacity": obj.default_slot_capacity,
         "default_prep_time_minutes": obj.default_prep_time_minutes,
         "max_concurrent_orders": obj.max_concurrent_orders,
         "min_notice_minutes": obj.min_notice_minutes,
         "order_cutoff_minutes": obj.order_cutoff_minutes,
+        "kitchen_parallelism": obj.kitchen_parallelism,
     }
 
 
 def _serialize_menu_item(obj: PublicMenuItem) -> dict[str, Any]:
+    effective_is_special, effective_tag = resolve_effective_special(
+        is_special=bool(obj.is_special),
+        special_tag=obj.special_tag,
+        special_expires_at=obj.special_expires_at,
+        now_utc=timezone.now(),
+    )
     return {
         "id": obj.id,
         "tenant_id": obj.tenant_id,
@@ -1060,8 +1073,8 @@ def _serialize_menu_item(obj: PublicMenuItem) -> dict[str, Any]:
         "prep_time_minutes": obj.prep_time_minutes,
         "gst_rate_percent": str(obj.gst_rate_percent) if obj.gst_rate_percent is not None else None,
         "hsn_code": obj.hsn_code,
-        "is_special": obj.is_special,
-        "special_tag": obj.special_tag,
+        "is_special": effective_is_special,
+        "special_tag": effective_tag,
         "special_expires_at": obj.special_expires_at,
         "inv_product_id": obj.inv_product_id,
         "is_sold_out": obj.is_sold_out,
@@ -1643,7 +1656,10 @@ class DjangoOrderRepository:
 
     def get_otp_challenge(self, order_id: UUID, *, for_update: bool = False) -> dict[str, Any] | None:
         qs = _lock_qs(
-            PublicOrderOtpChallenge.objects.filter(order_id=order_id, status="ACTIVE").order_by("-created_at"),
+            PublicOrderOtpChallenge.objects.filter(
+                order_id=order_id,
+                status__in=("ACTIVE", "LOCKED"),
+            ).order_by("-created_at"),
             for_update,
         )
         obj = qs.first()
@@ -1652,6 +1668,7 @@ class DjangoOrderRepository:
         return {
             "id": obj.id,
             "order_id": obj.order_id,
+            "status": obj.status,
             "otp_hash": obj.otp_hash,
             "attempts": obj.attempts,
             "max_attempts": obj.max_attempts,

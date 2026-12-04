@@ -22,6 +22,12 @@ def _enforce_uni_admin_password_setup(user) -> None:
         raise PasswordSetupRequiredException()
 
 
+def _assert_no_cross_tenant_query(request, resolved_tenant_id) -> None:
+    requested_tid = _parse_optional_uuid(request.GET.get("tenant_id"), "tenant_id")
+    if requested_tid is not None and requested_tid != resolved_tenant_id:
+        raise ForbiddenDomainException("Cross-tenant audit queries are restricted to SUPER_ADMIN.")
+
+
 class UnifiedProvisioningAuditView(BaseAuthenticatedV1APIView):
     permission_classes = [IsAuthenticated]
 
@@ -48,6 +54,7 @@ class UnifiedProvisioningAuditView(BaseAuthenticatedV1APIView):
         if request.user.role == UNI_ADMIN_ROLE:
             _enforce_uni_admin_password_setup(request.user)
             tenant = resolve_request_tenant(request)
+            _assert_no_cross_tenant_query(request, tenant["id"])
             data = use_cases["uni_query_audit"].list_provisioning(
                 actor_role=request.user.role,
                 actor_tenant_id=request.user.tenant_id,
@@ -64,6 +71,7 @@ class UnifiedProvisioningAuditView(BaseAuthenticatedV1APIView):
 class UniStrikeAuditView(BaseUniAdminAPIView):
     def get(self, request):
         tenant = resolve_request_tenant(request)
+        _assert_no_cross_tenant_query(request, tenant["id"])
         page = _parse_int(request.GET.get("page"), 1, "page")
         page_size = _parse_int(request.GET.get("page_size"), 20, "page_size")
         student_id = _parse_optional_uuid(request.GET.get("student_id"), "student_id")
@@ -106,6 +114,7 @@ class UnifiedSecurityAuditView(BaseAuthenticatedV1APIView):
         if request.user.role == UNI_ADMIN_ROLE:
             _enforce_uni_admin_password_setup(request.user)
             tenant = resolve_request_tenant(request)
+            _assert_no_cross_tenant_query(request, tenant["id"])
             data = use_cases["uni_query_audit"].list_security(
                 actor_role=request.user.role,
                 actor_tenant_id=request.user.tenant_id,

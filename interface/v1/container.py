@@ -23,6 +23,7 @@ from application.audit.query_tenant_audit import QueryTenantAuditUseCase
 from application.audit.use_cases import (
     ListProvisioningAuditLogsUseCase,
     ListSecurityAuditLogsUseCase,
+    ListStrikeAuditLogsUseCase,
 )
 from application.canteens.create_canteen import (
     CreateCanteenUseCase,
@@ -169,6 +170,7 @@ def build_use_cases(auth_gateway=None, push_gateway=None):
         ),
         "list_provisioning_audit": ListProvisioningAuditLogsUseCase(audit_repo),
         "list_security_audit": ListSecurityAuditLogsUseCase(audit_repo),
+        "list_strike_audit": ListStrikeAuditLogsUseCase(audit_repo),
         # PRD 4B University Governance
         "resolve_tenant": ResolveTenantUseCase(tenant_repo),
         "uni_update_tenant_settings": UniUpdateTenantSettingsUseCase(
@@ -215,7 +217,7 @@ def build_use_cases(auth_gateway=None, push_gateway=None):
         "register_device": RegisterDeviceTokenUseCase(account_repo),
         "dispatch_order_notification": dispatch_notification,
         # PRD 3B (Canteen Admin)
-        "list_menu_items": ListMenuItemsUseCase(menu_repo),
+        "list_menu_items": ListMenuItemsUseCase(menu_repo, canteen_repo=canteen_repo),
         "upsert_menu_item": UpsertMenuItemUseCase(DjangoUnitOfWork, menu_repo, inventory_repo),
         "delete_menu_item": DeleteMenuItemUseCase(menu_repo),
         "get_canteen_schedule": GetCanteenScheduleUseCase(canteen_repo),

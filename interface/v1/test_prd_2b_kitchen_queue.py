@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone as dt_timezone
 from decimal import Decimal
+from types import SimpleNamespace
 from unittest.mock import patch
 import uuid
 
@@ -22,6 +23,7 @@ from domain.orders.state_machine import (
     validate_batch_prepare_inputs,
     validate_delay_broadcast,
 )
+from infrastructure.auth.permissions import IsStaff
 from infrastructure.persistence.models import (
     PublicCanteen,
     PublicInvProduct,
@@ -120,6 +122,31 @@ class Dev3StateMachineUnitTests(SimpleTestCase):
             with self.subTest(delay=bad_delay, reason=bad_reason):
                 with self.assertRaises(ValidationDomainException):
                     validate_delay_broadcast(bad_delay, bad_reason)
+
+    def test_is_staff_permission_class(self) -> None:
+        perm = IsStaff()
+        tid = uuid.uuid4()
+        cid = uuid.uuid4()
+        staff_user = SimpleNamespace(
+            is_authenticated=True,
+            role="STAFF",
+            tenant_id=tid,
+            canteen_id=cid,
+            must_change_password=False,
+        )
+        req_ok = SimpleNamespace(user=staff_user, tenant=SimpleNamespace(id=tid))
+        self.assertTrue(perm.has_permission(req_ok, SimpleNamespace(kwargs={"canteen_id": str(cid)})))
+        self.assertFalse(perm.has_permission(req_ok, SimpleNamespace(kwargs={"canteen_id": str(uuid.uuid4())})))
+
+        for role in ("CANTEEN_ADMIN", "UNI_ADMIN", "SUPER_ADMIN", "STUDENT", "TEACHER"):
+            non_staff = SimpleNamespace(
+                is_authenticated=True,
+                role=role,
+                tenant_id=tid,
+                canteen_id=cid,
+                must_change_password=False,
+            )
+            self.assertFalse(perm.has_permission(SimpleNamespace(user=non_staff, tenant=None), SimpleNamespace(kwargs={})))
 
 
 @override_settings(
@@ -563,3 +590,96 @@ class Dev3KitchenQueueAndLifecycleAPITests(APITestCase):
             **self.admin_headers,
         )
         self.assertEqual(r_bool_delay.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_staff_kitchen_endpoints_own_canteen_200_and_cross_canteen_403(self) -> None:
+        staff_id = uuid.uuid4()
+        PublicProfile.objects.create(
+            id=staff_id,
+            name="Kitchen Staff",
+            role="STAFF",
+            tenant_id=self.tenant_id,
+            canteen_id=self.canteen_id,
+            must_change_password=False,
+        )
+        staff_headers = {
+            "HTTP_AUTHORIZATION": f"Bearer {_make_jwt(staff_id, 'staff@uni.edu')}",
+            "HTTP_X_TENANT_SLUG": "alpha-uni",
+        }
+
+        base_time = datetime(2026, 12, 3, 12, 30, tzinfo=dt_timezone.utc)
+        own_placed = self._create_order(
+            status_val="PLACED",
+            order_number=60,
+            pickup_time="12:30",
+            target_ready_by_time=base_time,
+        )
+        own_accepted = self._create_order(
+            status_val="ACCEPTED",
+            order_number=61,
+            pickup_time="12:30",
+            target_ready_by_time=base_time,
+        )
+        other_placed = self._create_order(
+            status_val="PLACED",
+            order_number=62,
+            canteen_id=self.other_canteen_id,
+            target_ready_by_time=base_time,
+        )
+        other_accepted = self._create_order(
+            status_val="ACCEPTED",
+            order_number=63,
+            canteen_id=self.other_canteen_id,
+            target_ready_by_time=base_time,
+        )
+
+        # Own canteen kitchen queue -> 200 OK
+        r_queue = self.client.get("/api/v1/orders/kitchen-queue", **staff_headers)
+        self.assertEqual(r_queue.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(r_queue.data["orders"]), 2)
+
+        with patch("interface.v1.container.ExpoPushAdapter", return_value=_FakePushGateway()):
+            # Own canteen status transition -> 200 OK
+            r_status = self.client.patch(
+                f"/api/v1/orders/{own_placed.id}/status",
+                {"status": "ACCEPTED"},
+                format="json",
+                **staff_headers,
+            )
+            self.assertEqual(r_status.status_code, status.HTTP_200_OK)
+
+            # Own canteen batch-prepare -> 200 OK
+            r_batch = self.client.post(
+                "/api/v1/orders/batch-prepare",
+                {"order_ids": [str(own_placed.id), str(own_accepted.id)]},
+                format="json",
+                **staff_headers,
+            )
+            self.assertEqual(r_batch.status_code, status.HTTP_200_OK)
+            self.assertEqual(r_batch.data["updated_count"], 2)
+
+            # Own canteen broadcast-delay -> 200 OK
+            r_delay = self.client.post(
+                "/api/v1/orders/broadcast-delay",
+                {"slot_label": "12:30", "delay_minutes": 10, "reason": "Staff shift rush"},
+                format="json",
+                **staff_headers,
+            )
+            self.assertEqual(r_delay.status_code, status.HTTP_200_OK)
+            self.assertEqual(r_delay.data["affected_orders_count"], 2)
+
+        # Other canteen orders -> 403 Forbidden
+        r_cross_status = self.client.patch(
+            f"/api/v1/orders/{other_placed.id}/status",
+            {"status": "ACCEPTED"},
+            format="json",
+            **staff_headers,
+        )
+        self.assertEqual(r_cross_status.status_code, status.HTTP_403_FORBIDDEN)
+
+        r_cross_batch = self.client.post(
+            "/api/v1/orders/batch-prepare",
+            {"order_ids": [str(other_accepted.id)]},
+            format="json",
+            **staff_headers,
+        )
+        self.assertEqual(r_cross_batch.status_code, status.HTTP_403_FORBIDDEN)

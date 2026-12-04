@@ -19,6 +19,7 @@ from infrastructure.persistence.models import (
     PublicOrder,
     PublicOrderSecurityAuditLog,
     PublicProfile,
+    PublicStrikeAudit,
     PublicTenant,
     PublicTenantSettings,
 )
@@ -127,6 +128,7 @@ class SuperAdminControlPlanePRD5BTests(APITestCase):
         )
 
     def tearDown(self) -> None:
+        PublicStrikeAudit.objects.all().delete()
         PublicOrderSecurityAuditLog.objects.all().delete()
         PublicAdminProvisioningAuditLog.objects.all().delete()
         PublicOrder.objects.all().delete()
@@ -485,3 +487,140 @@ class SuperAdminControlPlanePRD5BTests(APITestCase):
         self.assertEqual(overview.data["total_users"], 4)  # 2 super admins + uni_admin + student
         self.assertEqual(overview.data["total_orders"], 2)
         self.assertEqual(overview.data["total_uni_admins"], 1)
+
+    def test_platform_audit_routes_and_suspended_tenant_403(self) -> None:
+        other_tenant = PublicTenant.objects.create(
+            id=uuid.uuid4(),
+            name="Beta University",
+            slug="beta-univ",
+            is_active=True,
+        )
+        uni_admin_id = uuid.uuid4()
+        PublicProfile.objects.create(
+            id=uni_admin_id,
+            name="Anna Uni Admin",
+            role="UNI_ADMIN",
+            tenant_id=self.tenant.id,
+            must_change_password=False,
+        )
+        student_id = uuid.uuid4()
+        PublicProfile.objects.create(
+            id=student_id,
+            name="Anna Student",
+            role="STUDENT",
+            tenant_id=self.tenant.id,
+            must_change_password=False,
+        )
+        canteen = PublicCanteen.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant.id,
+            name="North Canteen",
+            is_active=True,
+        )
+
+        PublicAdminProvisioningAuditLog.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant.id,
+            actor_id=self.super_admin_id,
+            action="UNI_ADMIN_PROVISIONED",
+        )
+        PublicAdminProvisioningAuditLog.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=other_tenant.id,
+            actor_id=self.super_admin_id,
+            action="UNI_ADMIN_PROVISIONED",
+        )
+        PublicStrikeAudit.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant.id,
+            actor_id=uni_admin_id,
+            student_id=student_id,
+            action="STRIKES_RESET",
+            strikes_before=3,
+            strikes_after=0,
+        )
+        PublicStrikeAudit.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=other_tenant.id,
+            actor_id=self.super_admin_id,
+            student_id=uuid.uuid4(),
+            action="STRIKES_RESET",
+            strikes_before=1,
+            strikes_after=0,
+        )
+        PublicOrderSecurityAuditLog.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant.id,
+            canteen_id=canteen.id,
+            order_id=uuid.uuid4(),
+            actor_id=student_id,
+            action_type="OTP_GENERATED",
+        )
+        PublicOrderSecurityAuditLog.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=other_tenant.id,
+            canteen_id=uuid.uuid4(),
+            order_id=uuid.uuid4(),
+            actor_id=uuid.uuid4(),
+            action_type="OTP_LOCKED",
+        )
+
+        uni_token = _make_supabase_jwt(uni_admin_id, "uni@annauniv.edu")
+        student_token = _make_supabase_jwt(student_id, "stu@annauniv.edu")
+
+        # UNI_ADMIN gets 403 Forbidden on /api/v1/platform/audit/*
+        self._auth(uni_token)
+        for path in (
+            "/api/v1/platform/audit/provisioning",
+            "/api/v1/platform/audit/strikes",
+            "/api/v1/platform/audit/security",
+        ):
+            r_forbidden = self.client.get(path, HTTP_X_TENANT_SLUG="anna-univ")
+            self.assertEqual(r_forbidden.status_code, status.HTTP_403_FORBIDDEN)
+
+        # UNI_ADMIN cannot query cross-tenant via ?tenant_id= on /api/v1/audit/*
+        for path in (
+            f"/api/v1/audit/provisioning?tenant_id={other_tenant.id}",
+            f"/api/v1/audit/strikes?tenant_id={other_tenant.id}",
+            f"/api/v1/audit/security?tenant_id={other_tenant.id}",
+        ):
+            r_cross = self.client.get(path, HTTP_X_TENANT_SLUG="anna-univ")
+            self.assertEqual(r_cross.status_code, status.HTTP_403_FORBIDDEN)
+
+        # UNI_ADMIN gets 200 OK scoped strictly to own tenant on /api/v1/audit/*
+        for path in (
+            "/api/v1/audit/provisioning",
+            "/api/v1/audit/strikes",
+            "/api/v1/audit/security",
+        ):
+            r_own = self.client.get(path, HTTP_X_TENANT_SLUG="anna-univ")
+            self.assertEqual(r_own.status_code, status.HTTP_200_OK)
+            self.assertEqual(r_own.data["count"], 1)
+
+        # SUPER_ADMIN gets 200 OK with cross-tenant results on /api/v1/platform/audit/*
+        self._auth(self.super_token)
+        for path in (
+            "/api/v1/platform/audit/provisioning",
+            "/api/v1/platform/audit/strikes",
+            "/api/v1/platform/audit/security",
+        ):
+            r_super = self.client.get(path)
+            self.assertEqual(r_super.status_code, status.HTTP_200_OK)
+            self.assertEqual(r_super.data["count"], 2)
+
+        # Suspended tenant returns 403 TENANT_SUSPENDED consistently for non-SUPER_ADMIN users
+        PublicTenant.objects.filter(id=self.tenant.id).update(is_active=False)
+        self._auth(uni_token)
+        r_uni_susp = self.client.get("/api/v1/canteens/", HTTP_X_TENANT_SLUG="anna-univ")
+        self.assertEqual(r_uni_susp.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(r_uni_susp.data["code"], "TENANT_SUSPENDED")
+
+        self._auth(student_token)
+        r_stu_susp = self.client.get("/api/v1/orders/active", HTTP_X_TENANT_SLUG="anna-univ")
+        self.assertEqual(r_stu_susp.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(r_stu_susp.data["code"], "TENANT_SUSPENDED")
+
+        # SUPER_ADMIN remains unaffected when inspecting platform control plane
+        self._auth(self.super_token)
+        r_super_ok = self.client.get("/api/v1/super-admin/tenants")
+        self.assertEqual(r_super_ok.status_code, status.HTTP_200_OK)

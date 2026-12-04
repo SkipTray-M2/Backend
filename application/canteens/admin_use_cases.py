@@ -6,7 +6,10 @@ from decimal import Decimal
 from typing import Any, Callable
 from uuid import UUID
 
-from application.canteens.consumer_use_cases import config_entity_from_row
+from application.canteens.consumer_use_cases import (
+    config_entity_from_row,
+    verify_canteen_in_tenant,
+)
 from application.common.uow import UnitOfWork
 from application.ports import CanteenRepository, InventoryRepository, MenuRepository
 from domain.canteens.entities import CanteenTaxConfigEntity, MenuItemEntity
@@ -15,11 +18,33 @@ from domain.common.exceptions import NotFoundDomainException, ValidationDomainEx
 
 
 class ListMenuItemsUseCase:
-    def __init__(self, menu_repo: MenuRepository) -> None:
+    def __init__(
+        self,
+        menu_repo: MenuRepository,
+        canteen_repo: CanteenRepository | None = None,
+    ) -> None:
         self._menu_repo = menu_repo
+        self._canteen_repo = canteen_repo
 
-    def execute(self, *, canteen_id: UUID) -> list[dict[str, Any]]:
-        return self._menu_repo.list_menu_items(canteen_id)
+    def execute(
+        self,
+        *,
+        canteen_id: UUID,
+        tenant_id: UUID | None = None,
+        available_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        if tenant_id is not None and self._canteen_repo is not None:
+            canteen = verify_canteen_in_tenant(
+                self._canteen_repo,
+                canteen_id=canteen_id,
+                tenant_id=tenant_id,
+            )
+            if available_only and not canteen.get("is_active", True):
+                raise NotFoundDomainException("Canteen is not active.", code="CANTEEN_INACTIVE")
+        items = self._menu_repo.list_menu_items(canteen_id)
+        if available_only:
+            return [item for item in items if not item.get("is_sold_out", False)]
+        return items
 
 
 class UpsertMenuItemUseCase:

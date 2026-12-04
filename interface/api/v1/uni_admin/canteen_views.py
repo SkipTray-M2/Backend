@@ -7,19 +7,36 @@ from rest_framework.response import Response
 
 from application.canteens.create_canteen import CreateCanteenCommand
 from application.canteens.delete_canteen import DeleteCanteenCommand
-from interface.api.v1.uni_admin.base import BaseUniAdminAPIView, resolve_request_tenant
+from infrastructure.auth.permissions import (
+    IsUniAdmin,
+    MustChangePasswordCompleted,
+    ResolveTenantPermission,
+)
+from interface.api.v1.uni_admin.base import (
+    BaseAuthenticatedV1APIView,
+    BaseUniAdminAPIView,
+    resolve_request_tenant,
+)
 from interface.api.v1.uni_admin.serializers import CreateCanteenSerializer
 from interface.v1.container import build_use_cases
 from interface.v1.views import _client_ip, _parse_uuid
 
 
-class CanteenListCreateView(BaseUniAdminAPIView):
+class CanteenListCreateView(BaseAuthenticatedV1APIView):
+    def get_permissions(self):
+        if self.request.method == "GET":
+            return [ResolveTenantPermission(), MustChangePasswordCompleted()]
+        return [IsUniAdmin(), MustChangePasswordCompleted()]
+
     def get(self, request):
-        tenant = resolve_request_tenant(request)
+        if request.headers.get("X-Tenant-Slug") or request.GET.get("tenant"):
+            resolved_tenant_id = resolve_request_tenant(request)["id"]
+        else:
+            resolved_tenant_id = request.tenant.id
         canteens = build_use_cases()["uni_list_canteens"].execute(
             actor_role=request.user.role,
             actor_tenant_id=request.user.tenant_id,
-            resolved_tenant_id=tenant["id"],
+            resolved_tenant_id=resolved_tenant_id,
         )
         return Response({"results": canteens}, status=status.HTTP_200_OK)
 

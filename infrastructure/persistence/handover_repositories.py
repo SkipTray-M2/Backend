@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
 from application.canteens.tag_special import MenuItemSnapshot
 from application.orders.verify_pickup import OrderSnapshot, OtpChallengeSnapshot
+from domain.canteens.entities import resolve_effective_special
 from infrastructure.persistence.models import (
     PublicHandoverOrder,
     PublicOrderCollectionOverride,
@@ -19,13 +20,19 @@ from infrastructure.persistence.models import (
 
 
 def _to_menu_snapshot(row: PublicQuickMenuItem) -> MenuItemSnapshot:
+    effective_special, effective_tag = resolve_effective_special(
+        is_special=bool(row.is_special),
+        special_tag=row.special_tag,
+        special_expires_at=row.special_expires_at,
+        now_utc=datetime.now(UTC),
+    )
     return MenuItemSnapshot(
         id=row.id,
         tenant_id=row.tenant_id,
         canteen_id=row.canteen_id,
         name=row.name,
-        is_special=bool(row.is_special),
-        special_tag=row.special_tag,
+        is_special=effective_special,
+        special_tag=effective_tag,
         special_expires_at=row.special_expires_at,
         is_sold_out=bool(row.is_sold_out),
     )

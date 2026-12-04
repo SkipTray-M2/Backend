@@ -9,10 +9,11 @@ from rest_framework.permissions import BasePermission
 from domain.accounts.policies import (
     CANTEEN_ADMIN_ROLE,
     CONSUMER_ROLES,
+    STAFF_ROLE,
     SUPER_ADMIN_ROLE,
     UNI_ADMIN_ROLE,
 )
-from domain.common.exceptions import PasswordSetupRequiredException
+from domain.common.exceptions import PasswordSetupRequiredException, TenantSuspendedException
 from infrastructure.persistence.models import PublicTenant
 
 
@@ -97,9 +98,11 @@ class ResolveTenantPermission(BasePermission):
         if tenant_id is None:
             return False
 
-        tenant = PublicTenant.objects.filter(id=tenant_id, is_active=True).first()
+        tenant = PublicTenant.objects.filter(id=tenant_id).first()
         if tenant is None:
             return False
+        if not tenant.is_active:
+            raise TenantSuspendedException()
 
         header_tid = request.headers.get("X-Tenant-ID")
         if header_tid:
@@ -141,7 +144,7 @@ class IsStudentOrTeacher(BasePermission):
         )
 
 
-def _has_canteen_role(request, allowed_roles: set[str]) -> bool:
+def _has_canteen_role(request, view, allowed_roles: set[str]) -> bool:
     user = getattr(request, "user", None)
     if not user or not getattr(user, "is_authenticated", False):
         return False
@@ -155,7 +158,21 @@ def _has_canteen_role(request, allowed_roles: set[str]) -> bool:
     ):
         return False
     tenant = getattr(request, "tenant", None)
-    return not (tenant is not None and str(user.tenant_id) != str(tenant.id))
+    if tenant is not None and str(user.tenant_id) != str(tenant.id):
+        return False
+    target_canteen_id = view.kwargs.get("canteen_id") if hasattr(view, "kwargs") else None
+    if target_canteen_id is not None and str(user.canteen_id) != str(target_canteen_id):
+        return False
+    return True
+
+
+class IsStaff(BasePermission):
+    """Allows active STAFF users bound to a tenant and canteen who completed password setup."""
+
+    message = "Canteen staff access restricted to STAFF."
+
+    def has_permission(self, request, view) -> bool:
+        return _has_canteen_role(request, view, {STAFF_ROLE})
 
 
 class IsCanteenStaffOrAdmin(BasePermission):
@@ -164,4 +181,4 @@ class IsCanteenStaffOrAdmin(BasePermission):
     message = "Canteen access restricted to STAFF or CANTEEN_ADMIN."
 
     def has_permission(self, request, view) -> bool:
-        return _has_canteen_role(request, {"STAFF", "CANTEEN_ADMIN"})
+        return _has_canteen_role(request, view, {STAFF_ROLE, CANTEEN_ADMIN_ROLE})

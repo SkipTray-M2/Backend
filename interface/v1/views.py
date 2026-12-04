@@ -22,11 +22,18 @@ from application.tenants.use_cases import (
     UpdateTenantCommand,
     UpdateTenantSettingsCommand,
 )
-from domain.common.exceptions import ValidationDomainException
+from domain.accounts.policies import (
+    CANTEEN_ADMIN_ROLE,
+    CONSUMER_ROLES,
+    STAFF_ROLE,
+    UNI_ADMIN_ROLE,
+)
+from domain.common.exceptions import ForbiddenDomainException, ValidationDomainException
 from infrastructure.auth.authentication import SupabaseJWTAuthentication
 from infrastructure.auth.permissions import (
     HasCompletedPasswordSetup,
     IsCanteenAdmin,
+    IsCanteenStaffOrAdmin,
     IsStudentOrTeacher,
     IsSuperAdmin,
     ResolveTenantPermission,
@@ -146,6 +153,12 @@ class BaseCanteenAdminAPIView(_BaseV1APIView):
     """Base view enforcing tenant resolution, password setup, and CANTEEN_ADMIN role + canteen scope."""
 
     permission_classes = [ResolveTenantPermission, HasCompletedPasswordSetup, IsCanteenAdmin]
+
+
+class BaseCanteenStaffOrAdminAPIView(_BaseV1APIView):
+    """Base view enforcing tenant resolution, password setup, and STAFF/CANTEEN_ADMIN + canteen scope."""
+
+    permission_classes = [ResolveTenantPermission, HasCompletedPasswordSetup, IsCanteenStaffOrAdmin]
 
 
 class SuperAdminMeView(BaseSuperAdminAPIView):
@@ -404,6 +417,20 @@ class SecurityAuditLogView(BaseSuperAdminAPIView):
         return Response(data, status=status.HTTP_200_OK)
 
 
+class StrikeAuditLogView(BaseSuperAdminAPIView):
+    def get(self, request):
+        uc = build_use_cases()["list_strike_audit"]
+        data = uc.execute(
+            actor_role=request.user.role,
+            tenant_id=_parse_optional_uuid(request.GET.get("tenant_id"), "tenant_id"),
+            student_id=_parse_optional_uuid(request.GET.get("student_id"), "student_id"),
+            page=_parse_int(request.GET.get("page"), 1, "page"),
+            page_size=_parse_int(request.GET.get("page_size"), 25, "page_size"),
+            actor_must_change_password=_actor_must_change_password(request),
+        )
+        return Response(data, status=status.HTTP_200_OK)
+
+
 # --- PRD 1B (Consumer) Views ---
 
 
@@ -560,10 +587,27 @@ class RegisterDeviceView(BaseConsumerAPIView):
 # --- PRD 3B (Canteen Admin) Views ---
 
 
-class CanteenMenuItemsView(BaseCanteenAdminAPIView):
+class CanteenMenuItemsView(_BaseV1APIView):
+    def get_permissions(self):
+        if self.request.method == "GET":
+            return [ResolveTenantPermission(), HasCompletedPasswordSetup()]
+        return [ResolveTenantPermission(), HasCompletedPasswordSetup(), IsCanteenAdmin()]
+
     def get(self, request, canteen_id: str):
+        parsed_canteen_id = _parse_uuid(canteen_id, "canteen_id")
+        role = getattr(request.user, "role", None)
+        if role in {CANTEEN_ADMIN_ROLE, STAFF_ROLE}:
+            actor_canteen_id = getattr(request.user, "canteen_id", None)
+            if actor_canteen_id is None or str(actor_canteen_id) != str(parsed_canteen_id):
+                raise ForbiddenDomainException("Cannot access menu items for another canteen.")
+        elif role not in (*CONSUMER_ROLES, UNI_ADMIN_ROLE):
+            raise ForbiddenDomainException("Access denied.")
         uc = build_use_cases()["list_menu_items"]
-        data = uc.execute(canteen_id=_parse_uuid(canteen_id, "canteen_id"))
+        data = uc.execute(
+            canteen_id=parsed_canteen_id,
+            tenant_id=request.tenant.id,
+            available_only=role in CONSUMER_ROLES,
+        )
         return Response({"results": data}, status=status.HTTP_200_OK)
 
     def post(self, request, canteen_id: str):

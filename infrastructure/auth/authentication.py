@@ -15,6 +15,7 @@ from rest_framework.authentication import BaseAuthentication
 from rest_framework.exceptions import AuthenticationFailed
 
 from domain.accounts.policies import CONSUMER_ROLES, SUPER_ADMIN_ROLE
+from domain.common.exceptions import TenantSuspendedException
 from infrastructure.persistence.models import PublicProfile, PublicTenant
 
 logger = logging.getLogger(__name__)
@@ -77,12 +78,11 @@ class SupabaseJWTAuthentication(BaseAuthentication):
             raise AuthenticationFailed("Account is currently suspended.")
 
         if profile.role != SUPER_ADMIN_ROLE and profile.tenant_id is not None:
-            is_tenant_active = PublicTenant.objects.filter(
-                id=profile.tenant_id,
-                is_active=True,
-            ).exists()
-            if not is_tenant_active:
-                raise AuthenticationFailed("University tenant is suspended.")
+            tenant = PublicTenant.objects.filter(id=profile.tenant_id).first()
+            if tenant is None:
+                raise AuthenticationFailed("University tenant not found.")
+            if not tenant.is_active:
+                raise TenantSuspendedException()
 
         user = AuthenticatedSupabaseUser(
             id=profile.id,

@@ -233,6 +233,12 @@ class DomainSchedulingAndOtpTests(SimpleTestCase):
                 suspended_until=now_utc + timedelta(days=2),
                 now_utc=now_utc,
             )
+        with self.assertRaises(UserSuspendedException):
+            StrikePolicy.ensure_not_suspended(
+                strike_count=3,
+                suspended_until=None,
+                now_utc=now_utc,
+            )
         ensure_no_show_eligible(
             current_status="READY",
             target_ready_by_time=now_utc - timedelta(minutes=20),
@@ -352,13 +358,25 @@ class ConsumerAndCanteenAdminAPITests(APITestCase):
             model.objects.all().delete()
 
     def test_prd_3b_menu_inventory_schedule_tax_and_cross_canteen_rbac(self) -> None:
-        # Student forbidden on canteen admin route
-        r_forbidden = self.client.get(f"/api/v1/canteens/{self.canteen_id}/items", **self.student_headers)
+        # Student forbidden on canteen admin write route
+        r_forbidden = self.client.post(
+            f"/api/v1/canteens/{self.canteen_id}/items",
+            {"name": "Unauthorized Item", "price": "10.00", "veg_non_veg": "VEG", "category": "Snacks"},
+            format="json",
+            **self.student_headers,
+        )
         self.assertEqual(r_forbidden.status_code, status.HTTP_403_FORBIDDEN)
 
-        # Cross-canteen admin forbidden
-        r_cross = self.client.get(f"/api/v1/canteens/{self.canteen_id}/items", **self.other_admin_headers)
+        # Cross-canteen admin forbidden on canteen admin routes
+        r_cross = self.client.get(f"/api/v1/canteens/{self.canteen_id}/schedule", **self.other_admin_headers)
         self.assertEqual(r_cross.status_code, status.HTTP_403_FORBIDDEN)
+        r_cross_post = self.client.post(
+            f"/api/v1/canteens/{self.canteen_id}/items",
+            {"name": "Cross Canteen Item", "price": "10.00", "veg_non_veg": "VEG", "category": "Snacks"},
+            format="json",
+            **self.other_admin_headers,
+        )
+        self.assertEqual(r_cross_post.status_code, status.HTTP_403_FORBIDDEN)
 
         # Create inventory product
         r_prod = self.client.post(
@@ -436,11 +454,22 @@ class ConsumerAndCanteenAdminAPITests(APITestCase):
                 "slot_duration_minutes": 15,
                 "default_slot_capacity": 10,
                 "max_concurrent_orders": 20,
+                "kitchen_parallelism": 4,
             },
             format="json",
             **self.admin_headers,
         )
         self.assertEqual(r_sched.status_code, status.HTTP_200_OK)
+        self.assertEqual(r_sched.data["default_slot_capacity"], 10)
+        self.assertEqual(r_sched.data["kitchen_parallelism"], 4)
+
+        r_sched_get = self.client.get(
+            f"/api/v1/canteens/{self.canteen_id}/schedule",
+            **self.admin_headers,
+        )
+        self.assertEqual(r_sched_get.status_code, status.HTTP_200_OK)
+        self.assertEqual(r_sched_get.data["default_slot_capacity"], 10)
+        self.assertEqual(r_sched_get.data["kitchen_parallelism"], 4)
 
         r_tax = self.client.put(
             f"/api/v1/canteens/{self.canteen_id}/tax-config",
@@ -693,6 +722,23 @@ class ConsumerAndCanteenAdminAPITests(APITestCase):
         self.assertEqual(r_place.status_code, status.HTTP_403_FORBIDDEN)
         self.assertEqual(r_place.data["code"], "USER_SUSPENDED")
 
+        # Defensive strike_count >= 3 guard even if suspended_until is None
+        PublicProfile.objects.filter(id=self.student_id).update(strike_count=3, suspended_until=None)
+        r_place_no_ts = self.client.post(
+            "/api/v1/orders/",
+            {
+                "canteen_id": str(self.canteen_id),
+                "pickup_time": "12:00",
+                "is_takeaway": True,
+                "idempotency_key": "suspended-no-ts-test",
+                "items": [{"menu_item_id": str(item.id), "quantity": 1}],
+            },
+            format="json",
+            **self.student_headers,
+        )
+        self.assertEqual(r_place_no_ts.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(r_place_no_ts.data["code"], "USER_SUSPENDED")
+
     def test_provision_canteen_staff(self) -> None:
         fake_auth = _FakeAuthGateway()
         with patch("interface.v1.views.build_use_cases") as mock_build:
@@ -712,3 +758,97 @@ class ConsumerAndCanteenAdminAPITests(APITestCase):
         r_list = self.client.get("/api/v1/accounts/staff", **self.admin_headers)
         self.assertEqual(r_list.status_code, status.HTTP_200_OK)
         self.assertEqual(len(r_list.data["results"]), 1)
+
+    def test_consumer_read_canteens_and_menu_items_with_rbac(self) -> None:
+        PublicCanteen.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant_id,
+            name="Inactive Canteen",
+            is_active=False,
+        )
+        other_tenant_id = uuid.uuid4()
+        PublicTenant.objects.create(
+            id=other_tenant_id,
+            name="Beta University",
+            slug="beta-uni",
+            is_active=True,
+        )
+        other_tenant_canteen_id = uuid.uuid4()
+        PublicCanteen.objects.create(
+            id=other_tenant_canteen_id,
+            tenant_id=other_tenant_id,
+            name="Beta Canteen",
+            is_active=True,
+        )
+        available_item = PublicMenuItem.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant_id,
+            canteen_id=self.canteen_id,
+            name="Veg Pulao",
+            category="LUNCH",
+            veg_non_veg="VEG",
+            price=Decimal("70.00"),
+            prep_time_minutes=10,
+            is_sold_out=False,
+        )
+        PublicMenuItem.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant_id,
+            canteen_id=self.canteen_id,
+            name="Sold Out Item",
+            category="LUNCH",
+            veg_non_veg="VEG",
+            price=Decimal("40.00"),
+            prep_time_minutes=10,
+            is_sold_out=True,
+        )
+
+        # Student can list active canteens in their own tenant
+        r_canteens = self.client.get("/api/v1/canteens/", **self.student_headers)
+        self.assertEqual(r_canteens.status_code, status.HTTP_200_OK)
+        names = [c["name"] for c in r_canteens.data["results"]]
+        self.assertIn("North Canteen", names)
+        self.assertNotIn("Inactive Canteen", names)
+        self.assertNotIn("Beta Canteen", names)
+
+        # Student cannot create a canteen
+        r_create_canteen = self.client.post(
+            "/api/v1/canteens/",
+            {"name": "Unauthorized Canteen"},
+            format="json",
+            **self.student_headers,
+        )
+        self.assertEqual(r_create_canteen.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Student cannot list canteens for another tenant via X-Tenant-Slug
+        r_cross_tenant_canteens = self.client.get(
+            "/api/v1/canteens/",
+            HTTP_AUTHORIZATION=self.student_headers["HTTP_AUTHORIZATION"],
+            HTTP_X_TENANT_SLUG="beta-uni",
+        )
+        self.assertEqual(r_cross_tenant_canteens.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Student can browse available menu items for a canteen in their tenant
+        r_items = self.client.get(
+            f"/api/v1/canteens/{self.canteen_id}/items/",
+            **self.student_headers,
+        )
+        self.assertEqual(r_items.status_code, status.HTTP_200_OK)
+        item_ids = [str(it["id"]) for it in r_items.data["results"]]
+        self.assertEqual(item_ids, [str(available_item.id)])
+
+        # Student cannot create menu items
+        r_create_item = self.client.post(
+            f"/api/v1/canteens/{self.canteen_id}/items/",
+            {"name": "Illegal Item", "price": "50.00", "category": "LUNCH"},
+            format="json",
+            **self.student_headers,
+        )
+        self.assertEqual(r_create_item.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Student cannot read menu items from a canteen in another tenant
+        r_cross_items = self.client.get(
+            f"/api/v1/canteens/{other_tenant_canteen_id}/items/",
+            **self.student_headers,
+        )
+        self.assertEqual(r_cross_items.status_code, status.HTTP_403_FORBIDDEN)

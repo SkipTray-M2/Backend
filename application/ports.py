@@ -225,7 +225,7 @@ class AuditLogRepository(Protocol):
     def list_strike_logs(
         self,
         *,
-        tenant_id: UUID,
+        tenant_id: UUID | None,
         student_id: UUID | None,
         page: int,
         page_size: int,

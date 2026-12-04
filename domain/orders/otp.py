@@ -66,9 +66,10 @@ def ensure_otp_request_allowed(
     max_attempts: int,
     resend_available_at: datetime | None,
     now_utc: datetime,
+    status: str | None = None,
 ) -> None:
-    """Enforce lockout (5 attempts) and 60-second resend cooldown."""
-    if attempts >= max_attempts:
+    """Enforce lockout (LOCKED status or 5 attempts) and 60-second resend cooldown."""
+    if status == "LOCKED" or attempts >= max_attempts:
         raise OtpLockedException()
     if resend_available_at is not None and resend_available_at > now_utc:
         raise OtpCooldownException(resend_available_at=resend_available_at)

@@ -61,3 +61,29 @@ class ListSecurityAuditLogsUseCase:
             page=max(1, page),
             page_size=max(1, min(page_size, 100)),
         )
+
+
+class ListStrikeAuditLogsUseCase:
+    def __init__(self, audit_repo: AuditLogRepository) -> None:
+        self._audit_repo = audit_repo
+
+    def execute(
+        self,
+        *,
+        actor_role: str,
+        tenant_id: UUID | None = None,
+        student_id: UUID | None = None,
+        page: int = 1,
+        page_size: int = 25,
+        actor_must_change_password: bool = False,
+    ) -> dict[str, Any]:
+        verify_super_admin_access(
+            actor_role,
+            must_change_password=actor_must_change_password,
+        )
+        return self._audit_repo.list_strike_logs(
+            tenant_id=tenant_id,
+            student_id=student_id,
+            page=max(1, page),
+            page_size=max(1, min(page_size, 100)),
+        )

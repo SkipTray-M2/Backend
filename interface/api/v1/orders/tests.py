@@ -42,6 +42,7 @@ from infrastructure.persistence.models import (
     PublicTenantSettings,
 )
 from interface.v1.tests import TEST_JWT_SECRET, _build_ddl_statements
+from interface.v1.tests_dev4 import _build_dev4_ddl
 
 
 def _make_jwt(user_id: uuid.UUID, email: str = "student@alpha.edu") -> str:
@@ -293,7 +294,7 @@ class RequestOtpAPITests(APITestCase):
         super().setUpClass()
         is_postgres = connection.vendor == "postgresql"
         with connection.cursor() as cursor:
-            for stmt in _build_ddl_statements(is_postgres):
+            for stmt in _build_ddl_statements(is_postgres) + _build_dev4_ddl(is_postgres):
                 cursor.execute(stmt)
 
     def setUp(self) -> None:
@@ -508,3 +509,58 @@ class RequestOtpAPITests(APITestCase):
         )
         self.assertEqual(r_not_found.status_code, status.HTTP_404_NOT_FOUND)
         self.assertEqual(r_not_found.data["code"], "ORDER_NOT_FOUND")
+
+    def test_verify_pickup_5_failures_blocks_request_otp_until_admin_reset(self) -> None:
+        r_init = self.client.post(
+            f"/api/v1/orders/{self.ready_order.id}/request-otp",
+            {},
+            format="json",
+            **self.student_headers,
+        )
+        self.assertEqual(r_init.status_code, status.HTTP_200_OK)
+
+        # Fail verify-pickup 5 times -> 4 x 422 INVALID_OTP, 5th x 423 OTP_LOCKED
+        for idx in range(5):
+            r_verify = self.client.post(
+                "/api/v1/orders/verify-pickup",
+                {"order_id": str(self.ready_order.id), "otp_code": "000000"},
+                format="json",
+                **self.admin_headers,
+            )
+            if idx < 4:
+                self.assertEqual(r_verify.status_code, status.HTTP_422_UNPROCESSABLE_ENTITY)
+            else:
+                self.assertEqual(r_verify.status_code, status.HTTP_423_LOCKED)
+                self.assertEqual(r_verify.data["code"], "OTP_LOCKED")
+
+        # Even if cooldown has passed, locked challenge must block request-otp with 423 OTP_LOCKED
+        PublicOrderOtpChallenge.objects.filter(order_id=self.ready_order.id).update(
+            resend_available_at=datetime.now(dt_timezone.utc) - timedelta(seconds=10),
+        )
+        r_blocked = self.client.post(
+            f"/api/v1/orders/{self.ready_order.id}/request-otp",
+            {},
+            format="json",
+            **self.student_headers,
+        )
+        self.assertEqual(r_blocked.status_code, status.HTTP_423_LOCKED)
+        self.assertEqual(r_blocked.data["code"], "OTP_LOCKED")
+
+        # Admin reset restores ACTIVE state and allows new OTP generation
+        r_reset = self.client.post(
+            f"/api/v1/orders/{self.ready_order.id}/reset-otp",
+            {},
+            format="json",
+            **self.admin_headers,
+        )
+        self.assertEqual(r_reset.status_code, status.HTTP_200_OK)
+        self.assertEqual(r_reset.data["status"], "ACTIVE")
+
+        r_after = self.client.post(
+            f"/api/v1/orders/{self.ready_order.id}/request-otp",
+            {},
+            format="json",
+            **self.student_headers,
+        )
+        self.assertEqual(r_after.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(r_after.data["otp_code"]), 6)
