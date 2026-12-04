@@ -44,6 +44,8 @@ from application.canteens.consumer_use_cases import (
     GetCanteenQueueStatusUseCase,
     GetCanteenSlotsUseCase,
 )
+from application.canteens.tag_special import TagItemAsSpecial
+from application.canteens.toggle_sold_out import ToggleItemSoldOut
 from application.favorites.manage_favorites import (
     CreateFavoriteUseCase,
     ListFavoritesUseCase,
@@ -66,12 +68,15 @@ from application.orders.consumer_use_cases import (
     PlaceOrderUseCase,
 )
 from application.orders.get_kitchen_queue import GetKitchenQueueUseCase
+from application.orders.override_collection import ManualCollectionOverride
 from application.orders.reorder import (
     OneTapReorderPreviewUseCase,
     OneTapReorderUseCase,
 )
 from application.orders.request_otp import RequestCollectionOTPUseCase
+from application.orders.reset_otp import ResetOTPAttempts
 from application.orders.transition_status import TransitionOrderStatusUseCase
+from application.orders.verify_pickup import VerifyPickup
 from application.reviews.submit_review import SubmitItemReviewsUseCase
 from application.reviews.use_cases import (
     ListCanteenReviewsUseCase,
@@ -89,6 +94,10 @@ from application.tenants.use_cases import (
     UpdateTenantUseCase,
 )
 from infrastructure.notifications.expo_push_adapter import ExpoPushAdapter
+from infrastructure.persistence.handover_repositories import (
+    DjangoMenuItemQuickMenuRepository,
+    DjangoOrderHandoverRepository,
+)
 from infrastructure.persistence.repositories import (
     DjangoAccountRepository,
     DjangoAuditLogRepository,
@@ -246,5 +255,25 @@ def build_use_cases(auth_gateway=None, push_gateway=None):
             DjangoUnitOfWork,
             order_repo,
             dispatch_notification,
+        ),
+    }
+
+
+def build_dev4_use_cases(otp_secret_key: str | bytes | None = None):
+    menu_repo = DjangoMenuItemQuickMenuRepository()
+    handover_repo = DjangoOrderHandoverRepository()
+    secret_key = (
+        otp_secret_key
+        if otp_secret_key is not None
+        else (getattr(settings, "OTP_HMAC_SECRET", "") or settings.SECRET_KEY)
+    )
+
+    return {
+        "tag_special": TagItemAsSpecial(DjangoUnitOfWork, menu_repo),
+        "toggle_sold_out": ToggleItemSoldOut(DjangoUnitOfWork, menu_repo),
+        "verify_pickup": VerifyPickup(DjangoUnitOfWork, handover_repo, secret_key),
+        "reset_otp": ResetOTPAttempts(DjangoUnitOfWork, handover_repo),
+        "override_collection": ManualCollectionOverride(
+            DjangoUnitOfWork, handover_repo
         ),
     }

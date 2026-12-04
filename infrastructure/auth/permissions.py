@@ -139,3 +139,29 @@ class IsStudentOrTeacher(BasePermission):
             and getattr(user, "is_authenticated", False)
             and getattr(user, "role", None) in CONSUMER_ROLES
         )
+
+
+def _has_canteen_role(request, allowed_roles: set[str]) -> bool:
+    user = getattr(request, "user", None)
+    if not user or not getattr(user, "is_authenticated", False):
+        return False
+    if getattr(user, "must_change_password", False):
+        return False
+    if getattr(user, "role", None) not in allowed_roles:
+        return False
+    if (
+        getattr(user, "tenant_id", None) is None
+        or getattr(user, "canteen_id", None) is None
+    ):
+        return False
+    tenant = getattr(request, "tenant", None)
+    return not (tenant is not None and str(user.tenant_id) != str(tenant.id))
+
+
+class IsCanteenStaffOrAdmin(BasePermission):
+    """Allows active STAFF or CANTEEN_ADMIN users who completed password setup."""
+
+    message = "Canteen access restricted to STAFF or CANTEEN_ADMIN."
+
+    def has_permission(self, request, view) -> bool:
+        return _has_canteen_role(request, {"STAFF", "CANTEEN_ADMIN"})

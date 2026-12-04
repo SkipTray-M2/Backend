@@ -1,10 +1,23 @@
-"""URL routing for PRD 5B, PRD 4B, PRD 3B, and PRD 1B (/api/v1/) with optional trailing slash support."""
+"""URL routing for PRD 5B, PRD 4B, PRD 3B, PRD 2B, and PRD 1B (/api/v1/) with optional trailing slash support."""
 
 from __future__ import annotations
 
 from django.urls import re_path
 from django.views.decorators.csrf import csrf_exempt
 
+from interface.api.v1.accounts.device_views import RegisterDeviceView
+from interface.api.v1.favorites.views import (
+    FavoriteDetailView,
+    FavoritesListCreateView,
+)
+from interface.api.v1.orders.kitchen_views import (
+    BatchPrepareOrdersView,
+    BroadcastPrepDelayView,
+    KitchenQueueView,
+    OrderStatusTransitionView,
+)
+from interface.api.v1.orders.reorder_otp_views import RequestCollectionOTPView
+from interface.api.v1.reviews.consumer_views import ConsumerReviewsView
 from interface.api.v1.uni_admin.account_views import (
     AccountMeView,
     CompletePasswordSetupView,
@@ -21,20 +34,16 @@ from interface.api.v1.uni_admin.canteen_views import (
     CanteenDeleteView,
     CanteenListCreateView,
 )
-from interface.api.v1.accounts.device_views import RegisterDeviceView
-from interface.api.v1.favorites.views import (
-    FavoriteDetailView,
-    FavoritesListCreateView,
-)
-from interface.api.v1.orders.kitchen_views import (
-    BatchPrepareOrdersView,
-    BroadcastPrepDelayView,
-    KitchenQueueView,
-    OrderStatusTransitionView,
-)
-from interface.api.v1.orders.reorder_otp_views import RequestCollectionOTPView
-from interface.api.v1.reviews.consumer_views import ConsumerReviewsView
 from interface.api.v1.uni_admin.tenant_settings_views import CurrentTenantSettingsView
+from interface.v1.canteens.quick_menu_views import (
+    ItemSoldOutToggleView,
+    ItemSpecialUpdateView,
+)
+from interface.v1.orders.handover_views import (
+    OverrideCollectionView,
+    ResetOTPView,
+    VerifyPickupView,
+)
 from interface.v1.views import (
     ActiveOrdersView,
     CancelOrderView,
@@ -86,6 +95,7 @@ def _reviews_endpoint(request, *args, **kwargs):
         return ConsumerReviewsView.as_view()(request, *args, **kwargs)
     return ReviewsView.as_view()(request, *args, **kwargs)
 
+
 urlpatterns = [
     # PRD 5B Super Admin Control Plane
     re_path(r"^platform/metrics/?$", PlatformMetricsView.as_view(), name="platform-metrics"),
@@ -113,11 +123,17 @@ urlpatterns = [
     re_path(r"^accounts/provision-staff/?$", ProvisionCanteenStaffView.as_view(), name="canteen-provision-staff"),
     re_path(r"^reviews/?$", _reviews_endpoint, name="reviews"),
     re_path(rf"^reviews/{_REVIEW_UUID}/reply/?$", ReviewReplyView.as_view(), name="canteen-review-reply"),
-    re_path(rf"^orders/{_ORDER_UUID}/no-show/?$", MarkOrderNoShowView.as_view(), name="canteen-order-no-show"),
+    # PRD 2B: Live Kitchen Menu Controls & Kitchen Queue / Handover
+    re_path(rf"^canteens/items/{_ITEM_UUID}/special/?$", ItemSpecialUpdateView.as_view(), name="canteens-item-special"),
+    re_path(rf"^canteens/items/{_ITEM_UUID}/sold-out/?$", ItemSoldOutToggleView.as_view(), name="canteens-item-sold-out"),
     re_path(r"^orders/kitchen-queue/?$", KitchenQueueView.as_view(), name="orders-kitchen-queue"),
     re_path(r"^orders/batch-prepare/?$", BatchPrepareOrdersView.as_view(), name="orders-batch-prepare"),
     re_path(r"^orders/broadcast-delay/?$", BroadcastPrepDelayView.as_view(), name="orders-broadcast-delay"),
+    re_path(r"^orders/verify-pickup/?$", VerifyPickupView.as_view(), name="orders-verify-pickup"),
     re_path(rf"^orders/{_ORDER_UUID}/status/?$", OrderStatusTransitionView.as_view(), name="canteen-order-status"),
+    re_path(rf"^orders/{_ORDER_UUID}/reset-otp/?$", ResetOTPView.as_view(), name="orders-reset-otp"),
+    re_path(rf"^orders/{_ORDER_UUID}/override-collection/?$", OverrideCollectionView.as_view(), name="orders-override-collection"),
+    re_path(rf"^orders/{_ORDER_UUID}/no-show/?$", MarkOrderNoShowView.as_view(), name="canteen-order-no-show"),
     # Shared / PRD 4B University Governance (Unified audit views preserve 5B SUPER_ADMIN + 4B UNI_ADMIN)
     re_path(r"^accounts/me/?$", AccountMeView.as_view(), name="accounts-me"),
     re_path(r"^accounts/complete-password-setup/?$", CompletePasswordSetupView.as_view(), name="complete-password-setup"),
