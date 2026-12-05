@@ -1,4 +1,6 @@
+.venv/
 venv/
+staticfiles/
 .ruff_cache/
 __pycache__/
 *.pyc
