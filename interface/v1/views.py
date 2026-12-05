@@ -545,6 +545,13 @@ class ActiveOrdersView(BaseConsumerAPIView):
         return Response({"results": data}, status=status.HTTP_200_OK)
 
 
+class OrderHistoryView(BaseConsumerAPIView):
+    def get(self, request):
+        uc = build_use_cases()["list_order_history"]
+        data = uc.execute(tenant_id=request.tenant.id, user_id=request.user.id)
+        return Response({"results": data}, status=status.HTTP_200_OK)
+
+
 class CancelOrderView(BaseConsumerAPIView):
     def post(self, request, order_id: str):
         serializer = CancelOrderSerializer(data=request.data)

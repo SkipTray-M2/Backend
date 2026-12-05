@@ -533,6 +533,14 @@ class ListActiveOrdersUseCase:
         return self._order_repo.list_active_orders_for_user(tenant_id=tenant_id, user_id=user_id)
 
 
+class ListOrderHistoryUseCase:
+    def __init__(self, order_repo: OrderRepository) -> None:
+        self._order_repo = order_repo
+
+    def execute(self, *, tenant_id: UUID, user_id: UUID) -> list[dict[str, Any]]:
+        return self._order_repo.list_order_history_for_user(tenant_id=tenant_id, user_id=user_id)
+
+
 class CancelOrderUseCase:
     def __init__(
         self,

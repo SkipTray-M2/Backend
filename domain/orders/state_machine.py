@@ -29,6 +29,8 @@ ADMIN_TRANSITION_TARGETS: frozenset[str] = frozenset(
     {"ACCEPTED", "REJECTED", "PREPARING", "READY"}
 )
 
+HISTORY_ORDER_STATUSES: tuple[str, ...] = ("COLLECTED", "CANCELLED", "NO_SHOW")
+
 
 def validate_order_transition(current_status: str, target_status: str) -> None:
     """Validate an order status transition against the SkipTray v2 state machine."""
