@@ -33,6 +33,9 @@ CORS_ALLOWED_ORIGINS = [
 ]
 if DEBUG and "http://localhost:5173" not in CORS_ALLOWED_ORIGINS:
     CORS_ALLOWED_ORIGINS.append("http://localhost:5173")
+CORS_ALLOWED_ORIGIN_REGEXES = [
+    r"^https://[a-z0-9-]+\.skiptray\.com$",
+]
 CORS_ALLOW_ALL_ORIGINS = False
 CORS_PREFLIGHT_MAX_AGE = 86400
 

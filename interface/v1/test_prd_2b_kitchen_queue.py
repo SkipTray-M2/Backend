@@ -605,7 +605,6 @@ class Dev3KitchenQueueAndLifecycleAPITests(APITestCase):
             "HTTP_AUTHORIZATION": f"Bearer {_make_jwt(staff_id, 'staff@uni.edu')}",
             "HTTP_X_TENANT_SLUG": "alpha-uni",
         }
-
         base_time = datetime(2026, 12, 3, 12, 30, tzinfo=dt_timezone.utc)
         own_placed = self._create_order(
             status_val="PLACED",
