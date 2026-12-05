@@ -125,7 +125,7 @@ def _build_database_config() -> dict:
         "PASSWORD": unquote(parsed.password or ""),
         "HOST": parsed.hostname or "",
         "PORT": str(parsed.port or 5432),
-        "CONN_MAX_AGE": int(os.getenv("DB_CONN_MAX_AGE", "0")),
+        "CONN_MAX_AGE": int(os.getenv("DB_CONN_MAX_AGE") or "0"),
         "DISABLE_SERVER_SIDE_CURSORS": True,
         "OPTIONS": options,
     }
@@ -172,7 +172,7 @@ REST_FRAMEWORK = {
         "payment": "10/minute",
         "pickup_verify": "10/minute",
     },
-    "NUM_PROXIES": int(os.getenv("NUM_PROXIES", "0")),
+    "NUM_PROXIES": int(os.getenv("NUM_PROXIES") or "0"),
     "EXCEPTION_HANDLER": "config.security.global_exception_handler",
 }
 
