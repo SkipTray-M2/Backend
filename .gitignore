@@ -1,4 +1,6 @@
+.venv/
 venv/
+staticfiles/
 .ruff_cache/
 __pycache__/
 *.pyc
@@ -14,3 +16,4 @@ SKIPTRAY_V2_BACKEND_AUDIT_CHECKLIST.md
 AGENT_TEST_RUNBOOK.md
 .agents/skills/testing-audit/SKILL.md
 BACKEND_COMPLETION_STATUS.md
+docs/STAGING_DEPLOYMENT_RENDER.md

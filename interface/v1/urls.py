@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from django.http import JsonResponse
 from django.urls import re_path
 from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.http import require_http_methods
 
 from interface.api.v1.accounts.device_views import RegisterDeviceView
 from interface.api.v1.favorites.views import (
@@ -100,7 +102,14 @@ def _reviews_endpoint(request, *args, **kwargs):
     return ReviewsView.as_view()(request, *args, **kwargs)
 
 
+@require_http_methods(["GET", "HEAD"])
+def health_check_view(_request):
+    """Lightweight unauthenticated health check for Render and cold-start wakeups."""
+    return JsonResponse({"status": "ok"})
+
+
 urlpatterns = [
+    re_path(r"^health/?$", health_check_view, name="health-check"),
     # PRD 5B Super Admin Control Plane
     re_path(r"^platform/metrics/?$", PlatformMetricsView.as_view(), name="platform-metrics"),
     re_path(r"^platform/audit/provisioning/?$", ProvisioningAuditLogView.as_view(), name="platform-audit-provisioning"),
