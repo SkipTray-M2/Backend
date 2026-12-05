@@ -3,6 +3,7 @@ from datetime import timedelta
 import os
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
+from corsheaders.defaults import default_headers
 from django.core.exceptions import ImproperlyConfigured
 from django.core.management.utils import get_random_secret_key
 from dotenv import load_dotenv
@@ -37,6 +38,10 @@ CORS_ALLOWED_ORIGIN_REGEXES = [
     r"^https://[a-z0-9-]+\.skiptray\.com$",
 ]
 CORS_ALLOW_ALL_ORIGINS = False
+CORS_ALLOW_HEADERS = [
+    *default_headers,
+    "x-tenant-slug",
+]
 CORS_PREFLIGHT_MAX_AGE = 86400
 
 INSTALLED_APPS = [
