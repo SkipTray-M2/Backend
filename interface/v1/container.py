@@ -66,6 +66,7 @@ from application.orders.broadcast_delay import BroadcastPrepDelayAlert
 from application.orders.consumer_use_cases import (
     CancelOrderUseCase,
     ListActiveOrdersUseCase,
+    ListOrderHistoryUseCase,
     PlaceOrderUseCase,
 )
 from application.orders.get_kitchen_queue import GetKitchenQueueUseCase
@@ -211,6 +212,7 @@ def build_use_cases(auth_gateway=None, push_gateway=None):
         "reorder_preview": OneTapReorderPreviewUseCase(order_repo, favorite_repo, menu_repo, canteen_repo),
         "reorder_execute": OneTapReorderUseCase(order_repo, favorite_repo, menu_repo, canteen_repo, place_order_uc),
         "list_active_orders": ListActiveOrdersUseCase(order_repo),
+        "list_order_history": ListOrderHistoryUseCase(order_repo),
         "cancel_order": CancelOrderUseCase(DjangoUnitOfWork, order_repo, menu_repo, inventory_repo),
         "request_collection_otp": RequestCollectionOTPUseCase(DjangoUnitOfWork, order_repo, audit_repo, otp_secret),
         "submit_reviews": SubmitItemReviewsUseCase(DjangoUnitOfWork, order_repo, review_repo),

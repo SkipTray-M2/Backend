@@ -852,3 +852,160 @@ class ConsumerAndCanteenAdminAPITests(APITestCase):
             **self.student_headers,
         )
         self.assertEqual(r_cross_items.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_consumer_order_history_filtering_and_isolation(self) -> None:
+        other_student_id = uuid.uuid4()
+        teacher_id = uuid.uuid4()
+        other_tenant_canteen_id = uuid.uuid4()
+        PublicTenant.objects.create(
+            id=self.other_tenant_id,
+            name="Beta University",
+            slug="beta-uni",
+            is_active=True,
+        )
+        PublicCanteen.objects.create(
+            id=other_tenant_canteen_id,
+            tenant_id=self.other_tenant_id,
+            name="Beta Canteen",
+            is_active=True,
+        )
+        PublicProfile.objects.create(
+            id=other_student_id,
+            name="Other Student",
+            role="STUDENT",
+            tenant_id=self.tenant_id,
+            must_change_password=False,
+        )
+        PublicProfile.objects.create(
+            id=teacher_id,
+            name="Teacher One",
+            role="TEACHER",
+            tenant_id=self.tenant_id,
+            must_change_password=False,
+        )
+
+        menu_item = PublicMenuItem.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant_id,
+            canteen_id=self.canteen_id,
+            name="Masala Dosa",
+            price=Decimal("60.00"),
+            veg_non_veg="VEG",
+            category="Breakfast",
+            prep_time_minutes=10,
+        )
+
+        now = datetime.now(dt_timezone.utc)
+        # Past orders for self.student_id in self.tenant_id (oldest -> newest)
+        collected_order = PublicOrder.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant_id,
+            canteen_id=self.canteen_id,
+            user_id=self.student_id,
+            order_number=101,
+            status="COLLECTED",
+            pickup_time="12:00",
+            created_at=now - timedelta(hours=3),
+        )
+        PublicOrderItem.objects.create(
+            id=uuid.uuid4(),
+            order_id=collected_order.id,
+            menu_item_id=menu_item.id,
+            quantity=2,
+            unit_price=Decimal("60.00"),
+        )
+        cancelled_order = PublicOrder.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant_id,
+            canteen_id=self.canteen_id,
+            user_id=self.student_id,
+            order_number=102,
+            status="CANCELLED",
+            pickup_time="12:15",
+            cancellation_reason="Changed plans",
+            created_at=now - timedelta(hours=2),
+        )
+        no_show_order = PublicOrder.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant_id,
+            canteen_id=self.canteen_id,
+            user_id=self.student_id,
+            order_number=103,
+            status="NO_SHOW",
+            pickup_time="12:30",
+            created_at=now - timedelta(hours=1),
+        )
+
+        # Excluded statuses for self.student_id
+        for idx, excluded_status in enumerate(("PLACED", "ACCEPTED", "PREPARING", "READY", "REJECTED"), start=1):
+            PublicOrder.objects.create(
+                id=uuid.uuid4(),
+                tenant_id=self.tenant_id,
+                canteen_id=self.canteen_id,
+                user_id=self.student_id,
+                order_number=200 + idx,
+                status=excluded_status,
+                pickup_time="13:00",
+                created_at=now - timedelta(minutes=idx),
+            )
+
+        # Another user's past order in the same tenant (must be excluded)
+        PublicOrder.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant_id,
+            canteen_id=self.canteen_id,
+            user_id=other_student_id,
+            order_number=301,
+            status="COLLECTED",
+            pickup_time="12:00",
+            created_at=now,
+        )
+
+        # Same user's past order in another tenant (must be excluded)
+        PublicOrder.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.other_tenant_id,
+            canteen_id=other_tenant_canteen_id,
+            user_id=self.student_id,
+            order_number=401,
+            status="COLLECTED",
+            pickup_time="12:00",
+            created_at=now,
+        )
+
+        r_hist = self.client.get("/api/v1/orders/history/", **self.student_headers)
+        self.assertEqual(r_hist.status_code, status.HTTP_200_OK)
+        results = r_hist.data["results"]
+        self.assertEqual(
+            [o["id"] for o in results],
+            [no_show_order.id, cancelled_order.id, collected_order.id],
+        )
+        self.assertEqual([o["status"] for o in results], ["NO_SHOW", "CANCELLED", "COLLECTED"])
+
+        # Verify line-item serialization matches orders/active shape
+        collected_payload = results[2]
+        self.assertEqual(len(collected_payload["items"]), 1)
+        self.assertEqual(collected_payload["items"][0]["menu_item_id"], menu_item.id)
+        self.assertEqual(collected_payload["items"][0]["quantity"], 2)
+        self.assertEqual(collected_payload["items"][0]["unit_price"], "60.00")
+
+        # Teacher is also allowed to access their own order history
+        teacher_headers = {
+            "HTTP_AUTHORIZATION": f"Bearer {_make_jwt(teacher_id, 'teacher@alpha.edu')}",
+            "HTTP_X_TENANT_SLUG": "alpha-uni",
+        }
+        r_teacher = self.client.get("/api/v1/orders/history/", **teacher_headers)
+        self.assertEqual(r_teacher.status_code, status.HTTP_200_OK)
+        self.assertEqual(r_teacher.data["results"], [])
+
+        # Canteen admin is forbidden on consumer order history endpoint
+        r_admin = self.client.get("/api/v1/orders/history/", **self.admin_headers)
+        self.assertEqual(r_admin.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Cross-tenant header is forbidden
+        r_cross_tenant = self.client.get(
+            "/api/v1/orders/history/",
+            HTTP_AUTHORIZATION=self.student_headers["HTTP_AUTHORIZATION"],
+            HTTP_X_TENANT_SLUG="beta-uni",
+        )
+        self.assertEqual(r_cross_tenant.status_code, status.HTTP_403_FORBIDDEN)

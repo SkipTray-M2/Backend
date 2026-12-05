@@ -404,6 +404,8 @@ class OrderRepository(Protocol):
 
     def list_active_orders_for_user(self, *, tenant_id: UUID, user_id: UUID) -> list[dict[str, Any]]: ...
 
+    def list_order_history_for_user(self, *, tenant_id: UUID, user_id: UUID) -> list[dict[str, Any]]: ...
+
     def list_kitchen_queue_orders(
         self,
         *,

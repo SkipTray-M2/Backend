@@ -26,6 +26,7 @@ from domain.canteens.entities import (
 )
 from domain.canteens.scheduling import IST, LunchSlotConfigEntity
 from domain.common.exceptions import ConflictDomainException, SlugExistsException
+from domain.orders.state_machine import HISTORY_ORDER_STATUSES
 from domain.tenants.entities import (
     ACTIVE_ORDER_STATUSES,
     TenantEntity,
@@ -1478,12 +1479,18 @@ class DjangoOrderRepository:
             "created_at": obj.created_at,
         }
 
-    def list_active_orders_for_user(self, *, tenant_id: UUID, user_id: UUID) -> list[dict[str, Any]]:
+    def _list_orders_for_user_by_statuses(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: UUID,
+        statuses: tuple[str, ...],
+    ) -> list[dict[str, Any]]:
         orders = list(
             PublicOrder.objects.filter(
                 tenant_id=tenant_id,
                 user_id=user_id,
-                status__in=ACTIVE_ORDER_STATUSES,
+                status__in=statuses,
             ).order_by("-created_at")
         )
         if not orders:
@@ -1493,6 +1500,20 @@ class DjangoOrderRepository:
         for it in PublicOrderItem.objects.filter(order_id__in=order_ids):
             items_by_order.setdefault(it.order_id, []).append(it)
         return [_serialize_order(o, items_by_order.get(o.id, [])) for o in orders]
+
+    def list_active_orders_for_user(self, *, tenant_id: UUID, user_id: UUID) -> list[dict[str, Any]]:
+        return self._list_orders_for_user_by_statuses(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            statuses=ACTIVE_ORDER_STATUSES,
+        )
+
+    def list_order_history_for_user(self, *, tenant_id: UUID, user_id: UUID) -> list[dict[str, Any]]:
+        return self._list_orders_for_user_by_statuses(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            statuses=HISTORY_ORDER_STATUSES,
+        )
 
     def list_kitchen_queue_orders(
         self,
