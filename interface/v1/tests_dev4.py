@@ -104,6 +104,7 @@ def _build_dev4_ddl(is_postgres: bool) -> list[str]:
             id {uuid_type} PRIMARY KEY,
             tenant_id {uuid_type} NOT NULL,
             name TEXT NOT NULL,
+            code TEXT NULL,
             is_active BOOLEAN NOT NULL DEFAULT TRUE
         )
         """,

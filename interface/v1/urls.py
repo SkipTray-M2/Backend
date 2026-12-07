@@ -22,6 +22,7 @@ from interface.api.v1.orders.reorder_otp_views import RequestCollectionOTPView
 from interface.api.v1.reviews.consumer_views import ConsumerReviewsView
 from interface.api.v1.uni_admin.account_views import (
     AccountMeView,
+    CanteenAdminListView,
     CompletePasswordSetupView,
     ProvisionCanteenAdminView,
     ResetStudentStrikesView,
@@ -153,6 +154,7 @@ urlpatterns = [
     # Shared / PRD 4B University Governance (Unified audit views preserve 5B SUPER_ADMIN + 4B UNI_ADMIN)
     re_path(r"^accounts/me/?$", AccountMeView.as_view(), name="accounts-me"),
     re_path(r"^accounts/complete-password-setup/?$", CompletePasswordSetupView.as_view(), name="complete-password-setup"),
+    re_path(r"^accounts/canteen-admins/?$", CanteenAdminListView.as_view(), name="canteen-admins-list"),
     re_path(r"^accounts/provision-canteen-admin/?$", ProvisionCanteenAdminView.as_view(), name="provision-canteen-admin"),
     re_path(r"^accounts/strikes/?$", StudentStrikeListView.as_view(), name="accounts-strikes"),
     re_path(rf"^accounts/{_USER_UUID}/reset-strikes/?$", ResetStudentStrikesView.as_view(), name="reset-strikes"),

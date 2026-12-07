@@ -19,7 +19,9 @@ from infrastructure.persistence.models import (
     PublicCanteen,
     PublicCanteenTaxConfig,
     PublicLunchSlotConfig,
+    PublicMenuItem,
     PublicOrder,
+    PublicOrderItem,
     PublicOrderSecurityAuditLog,
     PublicProfile,
     PublicStrikeAudit,
@@ -242,6 +244,7 @@ class UniversityGovernancePRD4BTests(APITestCase):
             **self._auth(self.uni_token),
         )
         self.assertEqual(create_resp.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(create_resp.data["code"], "CM01")
         canteen_id = uuid.UUID(str(create_resp.data["id"]))
         self.assertTrue(PublicLunchSlotConfig.objects.filter(canteen_id=canteen_id).exists())
         self.assertTrue(PublicCanteenTaxConfig.objects.filter(canteen_id=canteen_id).exists())
@@ -249,6 +252,7 @@ class UniversityGovernancePRD4BTests(APITestCase):
         list_resp = self.client.get("/api/v1/canteens/", **self._auth(self.uni_token))
         self.assertEqual(list_resp.status_code, status.HTTP_200_OK)
         self.assertEqual(len(list_resp.data["results"]), 1)
+        self.assertEqual(list_resp.data["results"][0]["code"], "CM01")
 
         # Active order blocks deletion with 409 ACTIVE_ORDERS_EXIST
         order_id = uuid.uuid4()
@@ -268,14 +272,47 @@ class UniversityGovernancePRD4BTests(APITestCase):
         self.assertEqual(blocked_del.data["code"], "ACTIVE_ORDERS_EXIST")
         self.assertEqual(blocked_del.data["active_count"], 1)
 
-        # Completing order allows deletion
+        # Completing order allows deletion (even with historical order_items + menu_items)
+        menu_item = PublicMenuItem.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant.id,
+            canteen_id=canteen_id,
+            name="Idli Plate",
+            price="40.00",
+        )
+        PublicOrderItem.objects.create(
+            id=uuid.uuid4(),
+            order_id=order_id,
+            menu_item_id=menu_item.id,
+            quantity=2,
+            unit_price="40.00",
+        )
+        canteen_admin_id = uuid.uuid4()
+        PublicProfile.objects.create(
+            id=canteen_admin_id,
+            name="Canteen Mgr",
+            role="CANTEEN_ADMIN",
+            tenant_id=self.tenant.id,
+            canteen_id=canteen_id,
+        )
+        ca_token = _make_jwt(canteen_admin_id, "mgr@anna.edu")
         PublicOrder.objects.filter(id=order_id).update(status="COLLECTED")
+
+        # Deleting an ordered menu item returns 409 MENU_ITEM_IN_USE instead of 500
+        blocked_item_del = self.client.delete(
+            f"/api/v1/canteens/{canteen_id}/items/{menu_item.id}",
+            **self._auth(ca_token),
+        )
+        self.assertEqual(blocked_item_del.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(blocked_item_del.data["code"], "MENU_ITEM_IN_USE")
+
         ok_del = self.client.delete(
             f"/api/v1/canteens/{canteen_id}",
             **self._auth(self.uni_token),
         )
         self.assertEqual(ok_del.status_code, status.HTTP_204_NO_CONTENT)
         self.assertFalse(PublicCanteen.objects.filter(id=canteen_id).exists())
+        self.assertFalse(PublicMenuItem.objects.filter(id=menu_item.id).exists())
 
     def test_first_login_password_setup_and_provision_canteen_admin(self):
         # Set must_change_password=True on uni_admin
@@ -341,6 +378,20 @@ class UniversityGovernancePRD4BTests(APITestCase):
                 action="CANTEEN_ADMIN_PROVISIONED",
             ).exists()
         )
+
+        # List canteen admins (all + filtered by canteen_id)
+        list_ca_resp = self.client.get("/api/v1/accounts/canteen-admins", **self._auth(self.uni_token))
+        self.assertEqual(list_ca_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(list_ca_resp.data["count"], 1)
+        self.assertEqual(list_ca_resp.data["results"][0]["name"], "South Manager")
+        self.assertEqual(str(list_ca_resp.data["results"][0]["canteen_id"]), str(canteen.id))
+
+        filtered_ca_resp = self.client.get(
+            f"/api/v1/accounts/canteen-admins?canteen_id={canteen.id}",
+            **self._auth(self.uni_token),
+        )
+        self.assertEqual(filtered_ca_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(filtered_ca_resp.data["count"], 1)
 
     def test_strikes_list_reset_and_tenant_scoped_audit_apis(self):
         # Unsuspended student cannot access governance endpoints (403)

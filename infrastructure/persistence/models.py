@@ -60,6 +60,7 @@ class PublicCanteen(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4)
     tenant_id = models.UUIDField()
     name = models.CharField(max_length=150)
+    code = models.CharField(max_length=32, null=True, blank=True)
     is_active = models.BooleanField(default=True)
 
     class Meta:

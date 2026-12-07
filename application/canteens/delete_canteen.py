@@ -63,7 +63,7 @@ class DeleteCanteenUseCase:
                 tenant_id=cmd.resolved_tenant_id,
                 actor_id=cmd.actor_id,
                 action="CANTEEN_DELETED",
-                canteen_id=cmd.canteen_id,
+                canteen_id=None,
                 ip_address=cmd.ip_address,
-                metadata={"name": canteen["name"]},
+                metadata={"name": canteen["name"], "canteen_id": str(cmd.canteen_id)},
             )

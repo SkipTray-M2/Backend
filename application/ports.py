@@ -81,6 +81,7 @@ class CanteenRepository(Protocol):
         *,
         tenant_id: UUID,
         name: str,
+        code: str | None = None,
     ) -> dict[str, Any]: ...
 
     def count_active_orders(self, canteen_id: UUID) -> int: ...
@@ -93,6 +94,15 @@ class AccountRepository(Protocol):
         self,
         *,
         tenant_id: UUID | None,
+        page: int,
+        page_size: int,
+    ) -> dict[str, Any]: ...
+
+    def list_canteen_admins(
+        self,
+        *,
+        tenant_id: UUID,
+        canteen_id: UUID | None,
         page: int,
         page_size: int,
     ) -> dict[str, Any]: ...

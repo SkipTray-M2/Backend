@@ -364,6 +364,18 @@ class DjangoTenantRepository:
                     cursor.execute(sql, [tid])
 
 
+def _fetch_auth_emails(user_ids: list[str]) -> dict[str, str]:
+    """Resolve user email addresses from Supabase auth.users for PostgreSQL backends."""
+    if connection.vendor != "postgresql" or not user_ids:
+        return {}
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT id::text, email FROM auth.users WHERE id = ANY(%s::uuid[])",
+            [user_ids],
+        )
+        return {row[0]: row[1] for row in cursor.fetchall()}
+
+
 class DjangoAccountRepository:
     def list_uni_admins(
         self,
@@ -382,16 +394,7 @@ class DjangoAccountRepository:
             t.id: {"id": t.id, "name": t.name, "slug": t.slug, "is_active": t.is_active}
             for t in PublicTenant.objects.filter(id__in=tenant_ids)
         }
-
-        auth_emails: dict[str, str] = {}
-        if connection.vendor == "postgresql" and profiles:
-            user_ids = [str(p.id) for p in profiles]
-            with connection.cursor() as cursor:
-                cursor.execute(
-                    "SELECT id::text, email FROM auth.users WHERE id = ANY(%s::uuid[])",
-                    [user_ids],
-                )
-                auth_emails = {row[0]: row[1] for row in cursor.fetchall()}
+        auth_emails = _fetch_auth_emails([str(p.id) for p in profiles])
 
         return {
             "count": total,
@@ -405,6 +408,48 @@ class DjangoAccountRepository:
                     "role": p.role,
                     "tenant_id": p.tenant_id,
                     "tenant": tenants_map.get(p.tenant_id),
+                    "must_change_password": p.must_change_password,
+                }
+                for p in profiles
+            ],
+        }
+
+    def list_canteen_admins(
+        self,
+        *,
+        tenant_id: UUID,
+        canteen_id: UUID | None,
+        page: int,
+        page_size: int,
+    ) -> dict[str, Any]:
+        qs = PublicProfile.objects.filter(
+            tenant_id=tenant_id,
+            role=CANTEEN_ADMIN_ROLE,
+        ).order_by("name")
+        if canteen_id is not None:
+            qs = qs.filter(canteen_id=canteen_id)
+        total, profiles = _paginate_queryset(qs, page, page_size)
+
+        canteen_ids = {p.canteen_id for p in profiles if p.canteen_id is not None}
+        canteens_map = {
+            c.id: {"id": c.id, "name": c.name, "code": c.code, "is_active": c.is_active}
+            for c in PublicCanteen.objects.filter(id__in=canteen_ids)
+        }
+        auth_emails = _fetch_auth_emails([str(p.id) for p in profiles])
+
+        return {
+            "count": total,
+            "page": page,
+            "page_size": page_size,
+            "results": [
+                {
+                    "id": p.id,
+                    "name": p.name,
+                    "email": auth_emails.get(str(p.id)),
+                    "role": p.role,
+                    "tenant_id": p.tenant_id,
+                    "canteen_id": p.canteen_id,
+                    "canteen": canteens_map.get(p.canteen_id),
                     "must_change_password": p.must_change_password,
                 }
                 for p in profiles
@@ -650,30 +695,25 @@ class DjangoAccountRepository:
         }
 
 
+def _serialize_canteen(c: PublicCanteen) -> dict[str, Any]:
+    return {
+        "id": c.id,
+        "tenant_id": c.tenant_id,
+        "name": c.name,
+        "code": c.code,
+        "is_active": c.is_active,
+    }
+
+
 class DjangoCanteenRepository:
     def list_by_tenant(self, tenant_id: UUID) -> list[dict[str, Any]]:
         canteens = PublicCanteen.objects.filter(tenant_id=tenant_id).order_by("name")
-        return [
-            {
-                "id": c.id,
-                "tenant_id": c.tenant_id,
-                "name": c.name,
-                "is_active": c.is_active,
-            }
-            for c in canteens
-        ]
+        return [_serialize_canteen(c) for c in canteens]
 
     def get_by_id(self, canteen_id: UUID, *, for_update: bool = False) -> dict[str, Any] | None:
         qs = PublicCanteen.objects.select_for_update() if for_update else PublicCanteen.objects
         c = qs.filter(id=canteen_id).first()
-        if c is None:
-            return None
-        return {
-            "id": c.id,
-            "tenant_id": c.tenant_id,
-            "name": c.name,
-            "is_active": c.is_active,
-        }
+        return _serialize_canteen(c) if c is not None else None
 
     def name_exists(self, *, tenant_id: UUID, name: str) -> bool:
         return PublicCanteen.objects.filter(tenant_id=tenant_id, name__iexact=name).exists()
@@ -683,11 +723,13 @@ class DjangoCanteenRepository:
         *,
         tenant_id: UUID,
         name: str,
+        code: str | None = None,
     ) -> dict[str, Any]:
         canteen = PublicCanteen.objects.create(
             id=uuid.uuid4(),
             tenant_id=tenant_id,
             name=name,
+            code=code,
             is_active=True,
         )
         PublicLunchSlotConfig.objects.create(
@@ -704,12 +746,7 @@ class DjangoCanteenRepository:
             gstin="",
             is_tax_inclusive=True,
         )
-        return {
-            "id": canteen.id,
-            "tenant_id": canteen.tenant_id,
-            "name": canteen.name,
-            "is_active": canteen.is_active,
-        }
+        return _serialize_canteen(canteen)
 
     def count_active_orders(self, canteen_id: UUID) -> int:
         return PublicOrder.objects.filter(
@@ -718,23 +755,65 @@ class DjangoCanteenRepository:
         ).count()
 
     def delete_canteen(self, canteen_id: UUID) -> None:
-        PublicLunchSlotConfig.objects.filter(canteen_id=canteen_id).delete()
-        PublicCanteenTaxConfig.objects.filter(canteen_id=canteen_id).delete()
-        PublicCanteen.objects.filter(id=canteen_id).delete()
+        """FK-safe teardown across canteen-scoped tables after active-order guard."""
+        existing_tables = set(connection.introspection.table_names())
+        cid = canteen_id.hex if connection.vendor == "sqlite" else str(canteen_id)
+        teardown_steps: tuple[tuple[str, str], ...] = (
+            ("order_security_audit_log", "DELETE FROM order_security_audit_log WHERE canteen_id = %s"),
+            ("order_delay_logs", "DELETE FROM order_delay_logs WHERE canteen_id = %s"),
+            (
+                "order_collection_overrides",
+                "DELETE FROM order_collection_overrides WHERE order_id IN (SELECT id FROM orders WHERE canteen_id = %s)",
+            ),
+            ("order_otp_challenges", "DELETE FROM order_otp_challenges WHERE canteen_id = %s"),
+            (
+                "item_reviews",
+                "DELETE FROM item_reviews WHERE order_id IN (SELECT id FROM orders WHERE canteen_id = %s)",
+            ),
+            (
+                "user_notifications",
+                "DELETE FROM user_notifications WHERE order_id IN (SELECT id FROM orders WHERE canteen_id = %s)",
+            ),
+            (
+                "order_items",
+                "DELETE FROM order_items WHERE order_id IN (SELECT id FROM orders WHERE canteen_id = %s)",
+            ),
+            (
+                "order_ledger",
+                "DELETE FROM order_ledger WHERE order_id IN (SELECT id FROM orders WHERE canteen_id = %s)",
+            ),
+            ("orders", "DELETE FROM orders WHERE canteen_id = %s"),
+            ("user_favorites", "DELETE FROM user_favorites WHERE canteen_id = %s"),
+            ("menu_items", "DELETE FROM menu_items WHERE canteen_id = %s"),
+            ("inv_transactions", "DELETE FROM inv_transactions WHERE canteen_id = %s"),
+            (
+                "inv_sale_items",
+                "DELETE FROM inv_sale_items WHERE sale_id IN (SELECT id FROM inv_sales WHERE canteen_id = %s)",
+            ),
+            ("inv_sales", "DELETE FROM inv_sales WHERE canteen_id = %s"),
+            ("inv_daily_food", "DELETE FROM inv_daily_food WHERE canteen_id = %s"),
+            ("inv_products", "DELETE FROM inv_products WHERE canteen_id = %s"),
+            ("canteen_daily_sequences", "DELETE FROM canteen_daily_sequences WHERE canteen_id = %s"),
+            ("lunch_slot_configs", "DELETE FROM lunch_slot_configs WHERE canteen_id = %s"),
+            ("canteen_tax_configs", "DELETE FROM canteen_tax_configs WHERE canteen_id = %s"),
+            (
+                "admin_provisioning_audit_log",
+                "UPDATE admin_provisioning_audit_log SET canteen_id = NULL WHERE canteen_id = %s",
+            ),
+            ("profiles", "UPDATE profiles SET canteen_id = NULL WHERE canteen_id = %s"),
+            ("canteens", "DELETE FROM canteens WHERE id = %s"),
+        )
+        with connection.cursor() as cursor:
+            for table_name, sql in teardown_steps:
+                if table_name in existing_tables:
+                    cursor.execute(sql, [cid])
 
     def get_canteen(self, canteen_id: UUID, *, tenant_id: UUID | None = None) -> dict[str, Any] | None:
         qs = PublicCanteen.objects.filter(id=canteen_id)
         if tenant_id is not None:
             qs = qs.filter(tenant_id=tenant_id)
         c = qs.first()
-        if c is None:
-            return None
-        return {
-            "id": c.id,
-            "tenant_id": c.tenant_id,
-            "name": c.name,
-            "is_active": c.is_active,
-        }
+        return _serialize_canteen(c) if c is not None else None
 
     def get_lunch_slot_config(self, canteen_id: UUID, *, for_update: bool = False) -> dict[str, Any] | None:
         qs = _lock_qs(PublicLunchSlotConfig.objects.filter(canteen_id=canteen_id), for_update)
@@ -1188,7 +1267,18 @@ class DjangoMenuRepository:
         return _serialize_menu_item(PublicMenuItem.objects.get(id=item_id))
 
     def delete_menu_item(self, *, canteen_id: UUID, item_id: UUID) -> bool:
-        deleted, _ = PublicMenuItem.objects.filter(id=item_id, canteen_id=canteen_id).delete()
+        if PublicOrderItem.objects.filter(menu_item_id=item_id).exists():
+            raise ConflictDomainException(
+                "Cannot delete a menu item that appears in existing orders. Mark it sold out instead.",
+                code="MENU_ITEM_IN_USE",
+            )
+        try:
+            deleted, _ = PublicMenuItem.objects.filter(id=item_id, canteen_id=canteen_id).delete()
+        except IntegrityError as exc:
+            raise ConflictDomainException(
+                "Cannot delete a menu item referenced by existing records.",
+                code="MENU_ITEM_IN_USE",
+            ) from exc
         return deleted > 0
 
     def sync_sold_out_for_product(self, *, product_id: UUID, is_sold_out: bool) -> None:

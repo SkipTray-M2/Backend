@@ -92,9 +92,11 @@ class CreateCanteenUseCase:
                     code="CANTEEN_EXISTS",
                 )
 
+            cleaned_code = (cmd.code or "").strip() or None
             canteen = self._canteen_repo.create_canteen_with_defaults(
                 tenant_id=cmd.resolved_tenant_id,
                 name=cleaned_name,
+                code=cleaned_code,
             )
             self._audit_repo.record_provisioning_event(
                 tenant_id=cmd.resolved_tenant_id,
@@ -102,6 +104,6 @@ class CreateCanteenUseCase:
                 action="CANTEEN_CREATED",
                 canteen_id=canteen["id"],
                 ip_address=cmd.ip_address,
-                metadata={"name": cleaned_name, "code": cmd.code} if cmd.code else {"name": cleaned_name},
+                metadata={"name": cleaned_name, "code": cleaned_code} if cleaned_code else {"name": cleaned_name},
             )
             return canteen
