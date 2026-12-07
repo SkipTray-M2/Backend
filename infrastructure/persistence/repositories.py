@@ -801,12 +801,46 @@ class DjangoCanteenRepository:
         ]
 
     def get_by_id(self, canteen_id: UUID, *, for_update: bool = False) -> dict[str, Any] | None:
-        qs = PublicCanteen.objects.select_for_update() if for_update else PublicCanteen.objects
+        qs = _lock_qs(PublicCanteen.objects, for_update)
         c = qs.filter(id=canteen_id).first()
         return _serialize_canteen(c) if c is not None else None
 
-    def name_exists(self, *, tenant_id: UUID, name: str) -> bool:
-        return PublicCanteen.objects.filter(tenant_id=tenant_id, name__iexact=name).exists()
+    def name_exists(
+        self,
+        *,
+        tenant_id: UUID,
+        name: str,
+        exclude_canteen_id: UUID | None = None,
+    ) -> bool:
+        qs = PublicCanteen.objects.filter(tenant_id=tenant_id, name__iexact=name)
+        if exclude_canteen_id is not None:
+            qs = qs.exclude(id=exclude_canteen_id)
+        return qs.exists()
+
+    def update_canteen(
+        self,
+        *,
+        canteen_id: UUID,
+        name: str | None = None,
+        code: str | None = None,
+        is_active: bool | None = None,
+    ) -> dict[str, Any]:
+        updates: dict[str, Any] = {}
+        if name is not None:
+            updates["name"] = name
+        if code is not None:
+            updates["code"] = code or None
+        if is_active is not None:
+            updates["is_active"] = is_active
+        if updates:
+            PublicCanteen.objects.filter(id=canteen_id).update(**updates)
+        canteen = PublicCanteen.objects.get(id=canteen_id)
+        enriched = [
+            item
+            for item in self.list_by_tenant(canteen.tenant_id)
+            if str(item["id"]) == str(canteen_id)
+        ]
+        return enriched[0] if enriched else _serialize_canteen(canteen)
 
     def create_canteen_with_defaults(
         self,

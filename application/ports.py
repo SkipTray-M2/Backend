@@ -74,7 +74,13 @@ class CanteenRepository(Protocol):
 
     def get_by_id(self, canteen_id: UUID, *, for_update: bool = False) -> dict[str, Any] | None: ...
 
-    def name_exists(self, *, tenant_id: UUID, name: str) -> bool: ...
+    def name_exists(
+        self,
+        *,
+        tenant_id: UUID,
+        name: str,
+        exclude_canteen_id: UUID | None = None,
+    ) -> bool: ...
 
     def create_canteen_with_defaults(
         self,
@@ -82,6 +88,15 @@ class CanteenRepository(Protocol):
         tenant_id: UUID,
         name: str,
         code: str | None = None,
+    ) -> dict[str, Any]: ...
+
+    def update_canteen(
+        self,
+        *,
+        canteen_id: UUID,
+        name: str | None = None,
+        code: str | None = None,
+        is_active: bool | None = None,
     ) -> dict[str, Any]: ...
 
     def count_active_orders(self, canteen_id: UUID) -> int: ...

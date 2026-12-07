@@ -33,6 +33,7 @@ from application.canteens.create_canteen import (
     ListCanteensUseCase,
 )
 from application.canteens.delete_canteen import DeleteCanteenUseCase
+from application.canteens.update_canteen import UpdateCanteenUseCase
 from application.tenants.resolve_tenant import ResolveTenantUseCase
 from application.tenants.update_settings import UpdateTenantSettingsUseCase as UniUpdateTenantSettingsUseCase
 from application.canteens.admin_use_cases import (
@@ -184,6 +185,7 @@ def build_use_cases(auth_gateway=None, push_gateway=None):
         ),
         "uni_list_canteens": ListCanteensUseCase(canteen_repo),
         "uni_create_canteen": CreateCanteenUseCase(DjangoUnitOfWork, canteen_repo, audit_repo),
+        "uni_update_canteen": UpdateCanteenUseCase(DjangoUnitOfWork, canteen_repo, audit_repo),
         "uni_delete_canteen": DeleteCanteenUseCase(DjangoUnitOfWork, canteen_repo, audit_repo),
         "uni_complete_password_setup": CompleteFirstLoginPasswordSetupUseCase(
             DjangoUnitOfWork,
