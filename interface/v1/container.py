@@ -7,7 +7,10 @@ from django.conf import settings
 from application.accounts.complete_password_setup import (
     CompleteFirstLoginPasswordSetupUseCase,
 )
-from application.accounts.provision_canteen_admin import ProvisionCanteenAdminUseCase
+from application.accounts.provision_canteen_admin import (
+    ListCanteenAdminsUseCase,
+    ProvisionCanteenAdminUseCase,
+)
 from application.accounts.reset_strikes import (
     ListStudentStrikesUseCase,
     ResetStudentStrikesUseCase,
@@ -188,6 +191,7 @@ def build_use_cases(auth_gateway=None, push_gateway=None):
             audit_repo,
             gateway,
         ),
+        "uni_list_canteen_admins": ListCanteenAdminsUseCase(account_repo),
         "uni_provision_canteen_admin": ProvisionCanteenAdminUseCase(
             DjangoUnitOfWork,
             canteen_repo,

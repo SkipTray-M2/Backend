@@ -99,3 +99,32 @@ class ProvisionCanteenAdminUseCase:
         except Exception:
             self._auth_gateway.delete_user(auth_user_id)
             raise
+
+
+class ListCanteenAdminsUseCase:
+    """List tenant-scoped CANTEEN_ADMIN accounts for UNI_ADMIN governance."""
+
+    def __init__(self, account_repo: AccountRepository) -> None:
+        self._account_repo = account_repo
+
+    def execute(
+        self,
+        *,
+        actor_role: str | None,
+        actor_tenant_id: UUID | None,
+        resolved_tenant_id: UUID,
+        canteen_id: UUID | None = None,
+        page: int = 1,
+        page_size: int = 25,
+    ) -> dict[str, Any]:
+        verify_uni_admin_access(actor_role)
+        verify_tenant_access(
+            actor_tenant_id=actor_tenant_id,
+            resolved_tenant_id=resolved_tenant_id,
+        )
+        return self._account_repo.list_canteen_admins(
+            tenant_id=resolved_tenant_id,
+            canteen_id=canteen_id,
+            page=max(1, page),
+            page_size=max(1, min(page_size, 100)),
+        )

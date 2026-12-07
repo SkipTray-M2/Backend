@@ -25,7 +25,13 @@ from interface.api.v1.uni_admin.serializers import (
     ResetStudentStrikesSerializer,
 )
 from interface.v1.container import build_use_cases
-from interface.v1.views import _client_ip, _parse_int, _parse_optional_bool, _parse_uuid
+from interface.v1.views import (
+    _client_ip,
+    _parse_int,
+    _parse_optional_bool,
+    _parse_optional_uuid,
+    _parse_uuid,
+)
 
 
 class AccountMeView(BaseAuthenticatedV1APIView):
@@ -73,6 +79,21 @@ class CompletePasswordSetupView(BaseAuthenticatedV1APIView):
             ip_address=_client_ip(request),
         )
         data = build_use_cases()["uni_complete_password_setup"].execute(cmd)
+        return Response(data, status=status.HTTP_200_OK)
+
+
+class CanteenAdminListView(BaseUniAdminAPIView):
+    def get(self, request):
+        tenant = resolve_request_tenant(request)
+        canteen_id = _parse_optional_uuid(request.GET.get("canteen_id"), "canteen_id")
+        data = build_use_cases()["uni_list_canteen_admins"].execute(
+            actor_role=request.user.role,
+            actor_tenant_id=request.user.tenant_id,
+            resolved_tenant_id=tenant["id"],
+            canteen_id=canteen_id,
+            page=_parse_int(request.GET.get("page"), 1, "page"),
+            page_size=_parse_int(request.GET.get("page_size"), 25, "page_size"),
+        )
         return Response(data, status=status.HTTP_200_OK)
 
 
