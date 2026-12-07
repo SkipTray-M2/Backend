@@ -67,7 +67,7 @@ class SuperAdminCreateTenantSerializer(serializers.Serializer):
 
 class _PartialTenantSettingsSerializer(serializers.Serializer):
     display_name = serializers.CharField(max_length=150, required=False)
-    logo_url = serializers.CharField(required=False, allow_blank=True)
+    logo_url = serializers.CharField(required=False, allow_blank=True, allow_null=True)
     primary_color = serializers.CharField(required=False)
     timezone = serializers.CharField(required=False)
 
@@ -78,7 +78,7 @@ class SuperAdminUpdateTenantSerializer(serializers.Serializer):
     code = serializers.CharField(max_length=40, required=False)
     is_active = serializers.BooleanField(required=False)
     display_name = serializers.CharField(max_length=150, required=False)
-    logo_url = serializers.CharField(required=False, allow_blank=True)
+    logo_url = serializers.CharField(required=False, allow_blank=True, allow_null=True)
     primary_color = serializers.CharField(required=False)
     timezone = serializers.CharField(required=False)
     settings = _PartialTenantSettingsSerializer(required=False)
@@ -92,6 +92,8 @@ class SuperAdminUpdateTenantSerializer(serializers.Serializer):
             for key in ("display_name", "logo_url", "primary_color", "timezone"):
                 if key in nested_settings and key not in attrs:
                     attrs[key] = nested_settings[key]
+        if "logo_url" in attrs and attrs["logo_url"] is None:
+            attrs["logo_url"] = ""
         return attrs
 
 

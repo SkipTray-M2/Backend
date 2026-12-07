@@ -567,6 +567,8 @@ class CancelOrderView(BaseConsumerAPIView):
 
 
 class RequestCollectionOTPView(BaseConsumerAPIView):
+    throttle_scope = "pickup_verify"
+
     def post(self, request, order_id: str):
         uc = build_use_cases()["request_collection_otp"]
         data = uc.execute(

@@ -472,9 +472,13 @@ class SuperAdminControlPlaneV1Tests(APITestCase):
         self.assertEqual(resp.status_code, status.HTTP_401_UNAUTHORIZED)
         self.assertEqual(resp.data["code"], "UNAUTHORIZED")
 
-        # UNI_ADMIN -> 403
+        # UNI_ADMIN -> /accounts/me resolves tenant_slug from user.tenant_id; platform metrics -> 403
         self._auth(self.uni_token)
-        resp = self.client.get("/api/v1/accounts/me")
+        me_uni = self.client.get("/api/v1/accounts/me")
+        self.assertEqual(me_uni.status_code, status.HTTP_200_OK)
+        self.assertEqual(me_uni.data["tenant_slug"], "anna-univ")
+
+        resp = self.client.get("/api/v1/platform/metrics")
         self.assertEqual(resp.status_code, status.HTTP_403_FORBIDDEN)
         self.assertEqual(resp.data["code"], "FORBIDDEN")
 

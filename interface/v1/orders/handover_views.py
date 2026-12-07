@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 from uuid import UUID
 
 from django.conf import settings
+from django.db import connection
 from rest_framework import serializers, status
 from rest_framework.request import Request
 from rest_framework.response import Response
@@ -25,8 +27,101 @@ from interface.v1.exceptions import v1_exception_handler
 
 
 class VerifyPickupRequestSerializer(serializers.Serializer):
-    order_id = serializers.UUIDField(required=True)
-    otp_code = serializers.CharField(required=True, min_length=6, max_length=6)
+    order_id = serializers.UUIDField(required=False, allow_null=True, default=None)
+    otp_code = serializers.CharField(required=False, allow_blank=True, default="")
+    qr_token = serializers.CharField(required=False, allow_blank=True, default="")
+
+    def validate(self, attrs: dict) -> dict:
+        order_id = attrs.get("order_id")
+        otp_code = (attrs.get("otp_code") or "").strip()
+        qr_token = (attrs.get("qr_token") or "").strip()
+
+        if qr_token and (not order_id or not otp_code):
+            parsed_order_id = None
+            parsed_otp = ""
+            if qr_token.startswith("{"):
+                try:
+                    payload = json.loads(qr_token)
+                    if isinstance(payload, dict):
+                        parsed_order_id = payload.get("order_id") or payload.get("orderId")
+                        parsed_otp = str(payload.get("otp_code") or payload.get("otp") or "").strip()
+                except ValueError:
+                    pass
+            elif ":" in qr_token:
+                left, right = qr_token.split(":", 1)
+                parsed_order_id = left.strip()
+                parsed_otp = right.strip()
+            else:
+                parsed_order_id = qr_token
+
+            if not order_id and parsed_order_id:
+                try:
+                    order_id = UUID(str(parsed_order_id).strip())
+                except (TypeError, ValueError) as exc:
+                    raise serializers.ValidationError({"qr_token": "Invalid QR order reference."}) from exc
+            if not otp_code and parsed_otp:
+                otp_code = parsed_otp
+
+        if not order_id:
+            raise serializers.ValidationError({"order_id": "This field is required."})
+        if len(otp_code) != 6:
+            raise serializers.ValidationError({"otp_code": "Ensure this field has 6 characters."})
+
+        attrs["order_id"] = order_id
+        attrs["otp_code"] = otp_code
+        return attrs
+
+
+def _get_order_handover_details(order_id: UUID) -> tuple[int, bool, list[dict[str, object]]]:
+    """Safely fetch order_number, is_takeaway, and line items for handover confirmation UI."""
+    order_number = 0
+    is_takeaway = False
+    items: list[dict[str, object]] = []
+    existing_tables = set(connection.introspection.table_names())
+    oid = order_id.hex if connection.vendor == "sqlite" else str(order_id)
+
+    if "orders" in existing_tables:
+        with connection.cursor() as cursor:
+            cols = {
+                col.name
+                for col in connection.introspection.get_table_description(cursor, "orders")
+            }
+            select_cols = [c for c in ("order_number", "is_takeaway") if c in cols]
+            if select_cols:
+                cursor.execute(
+                    f"SELECT {', '.join(select_cols)} FROM orders WHERE id = %s",
+                    [oid],
+                )
+                row = cursor.fetchone()
+                if row:
+                    mapping = dict(zip(select_cols, row))
+                    order_number = int(mapping.get("order_number") or 0)
+                    is_takeaway = bool(mapping.get("is_takeaway") or False)
+
+    if "order_items" in existing_tables and "menu_items" in existing_tables:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT oi.id, oi.menu_item_id, mi.name, oi.quantity
+                FROM order_items oi
+                LEFT JOIN menu_items mi ON mi.id = oi.menu_item_id
+                WHERE oi.order_id = %s
+                """,
+                [oid],
+            )
+            for row_id, menu_item_id, item_name, qty in cursor.fetchall():
+                resolved_name = item_name or "Menu Item"
+                items.append(
+                    {
+                        "id": str(row_id),
+                        "menu_item_id": str(menu_item_id),
+                        "item_name": resolved_name,
+                        "name": resolved_name,
+                        "quantity": int(qty or 1),
+                    }
+                )
+
+    return order_number, is_takeaway, items
 
 
 class OverrideCollectionRequestSerializer(serializers.Serializer):
@@ -93,6 +188,8 @@ class BaseHandoverAPIView(APIView):
 class VerifyPickupView(BaseHandoverAPIView):
     """POST /api/v1/orders/verify-pickup"""
 
+    throttle_scope = "pickup_verify"
+
     def post(self, request: Request) -> Response:
         serializer = VerifyPickupRequestSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -104,10 +201,14 @@ class VerifyPickupView(BaseHandoverAPIView):
             actor=_extract_actor(request),
         )
         result = build_dev4_use_cases()["verify_pickup"].execute(cmd)
+        order_number, is_takeaway, items = _get_order_handover_details(result.order_id)
 
         return Response(
             {
                 "order_id": str(result.order_id),
+                "order_number": order_number,
+                "is_takeaway": is_takeaway,
+                "items": items,
                 "status": result.status,
                 "collected_at": result.collected_at.isoformat(),
                 "otp_used_at": result.otp_used_at.isoformat(),
@@ -152,10 +253,14 @@ class OverrideCollectionView(BaseHandoverAPIView):
             actor=_extract_actor(request),
         )
         result = build_dev4_use_cases()["override_collection"].execute(cmd)
+        order_number, is_takeaway, items = _get_order_handover_details(result.order_id)
 
         return Response(
             {
                 "order_id": str(result.order_id),
+                "order_number": order_number,
+                "is_takeaway": is_takeaway,
+                "items": items,
                 "status": result.status,
                 "collected_at": result.collected_at.isoformat(),
                 "reason": result.reason,

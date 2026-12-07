@@ -64,7 +64,14 @@ def _lock_qs(queryset, for_update: bool):
     return queryset
 
 
-def _serialize_tenant_row(tenant: PublicTenant, settings: PublicTenantSettings | None, *, canteens_count: int = 0, profiles_count: int = 0) -> dict[str, Any]:
+def _serialize_tenant_row(
+    tenant: PublicTenant,
+    settings: PublicTenantSettings | None,
+    *,
+    canteens_count: int = 0,
+    active_canteens_count: int = 0,
+    profiles_count: int = 0,
+) -> dict[str, Any]:
     return {
         "id": tenant.id,
         "name": tenant.name,
@@ -73,6 +80,8 @@ def _serialize_tenant_row(tenant: PublicTenant, settings: PublicTenantSettings |
         "created_at": tenant.created_at,
         "updated_at": tenant.updated_at,
         "canteens_count": canteens_count,
+        "canteen_count": canteens_count,
+        "active_canteen_count": active_canteens_count,
         "profiles_count": profiles_count,
         "settings": {
             "display_name": settings.display_name if settings else tenant.name,
@@ -152,6 +161,12 @@ class DjangoTenantRepository:
             .values("tenant_id")
             .annotate(total=Count("id"))
         }
+        active_canteen_counts = {
+            row["tenant_id"]: row["total"]
+            for row in PublicCanteen.objects.filter(tenant_id__in=tenant_ids, is_active=True)
+            .values("tenant_id")
+            .annotate(total=Count("id"))
+        }
         profile_counts = {
             row["tenant_id"]: row["total"]
             for row in PublicProfile.objects.filter(tenant_id__in=tenant_ids)
@@ -170,6 +185,7 @@ class DjangoTenantRepository:
                     tenant,
                     settings_obj,
                     canteens_count=canteen_counts.get(tenant.id, 0),
+                    active_canteens_count=active_canteen_counts.get(tenant.id, 0),
                     profiles_count=profile_counts.get(tenant.id, 0),
                 )
             )
@@ -632,6 +648,20 @@ class DjangoAccountRepository:
             qs = qs.filter(suspended_until__gt=timezone.now())
 
         total, profiles = _paginate_queryset(qs, page, page_size)
+        profile_ids = [p.id for p in profiles]
+        auth_emails = _fetch_auth_emails([str(pid) for pid in profile_ids])
+        last_strike_by_student: dict[UUID, datetime] = {}
+        if profile_ids and "strike_audit" in set(connection.introspection.table_names()):
+            for audit in (
+                PublicStrikeAudit.objects.filter(
+                    tenant_id=tenant_id,
+                    student_id__in=profile_ids,
+                )
+                .order_by("-created_at")
+            ):
+                if audit.student_id not in last_strike_by_student:
+                    last_strike_by_student[audit.student_id] = audit.created_at
+
         return {
             "count": total,
             "page": page,
@@ -639,11 +669,15 @@ class DjangoAccountRepository:
             "results": [
                 {
                     "id": p.id,
+                    "user_id": p.id,
                     "name": p.name,
                     "id_number": p.id_number,
+                    "email": auth_emails.get(str(p.id), ""),
                     "role": p.role,
                     "strike_count": p.strike_count,
                     "suspended_until": p.suspended_until,
+                    "last_strike_at": last_strike_by_student.get(p.id),
+                    "last_strike_reason": None,
                 }
                 for p in profiles
             ],
@@ -707,8 +741,64 @@ def _serialize_canteen(c: PublicCanteen) -> dict[str, Any]:
 
 class DjangoCanteenRepository:
     def list_by_tenant(self, tenant_id: UUID) -> list[dict[str, Any]]:
-        canteens = PublicCanteen.objects.filter(tenant_id=tenant_id).order_by("name")
-        return [_serialize_canteen(c) for c in canteens]
+        canteens = list(PublicCanteen.objects.filter(tenant_id=tenant_id).order_by("name"))
+        if not canteens:
+            return []
+
+        canteen_ids = [c.id for c in canteens]
+        existing_tables = set(connection.introspection.table_names())
+
+        active_orders_by_canteen: dict[UUID, int] = {}
+        if "orders" in existing_tables:
+            for row in (
+                PublicOrder.objects.filter(
+                    canteen_id__in=canteen_ids,
+                    status__in=ACTIVE_ORDER_STATUSES,
+                )
+                .values("canteen_id")
+                .annotate(total=Count("id"))
+            ):
+                active_orders_by_canteen[row["canteen_id"]] = row["total"]
+
+        admins_by_canteen: dict[UUID, dict[str, Any]] = {}
+        admin_profiles = list(
+            PublicProfile.objects.filter(
+                tenant_id=tenant_id,
+                role=CANTEEN_ADMIN_ROLE,
+                canteen_id__in=canteen_ids,
+            ).order_by("name")
+        )
+        admin_emails = _fetch_auth_emails([str(p.id) for p in admin_profiles])
+        for p in admin_profiles:
+            if p.canteen_id and p.canteen_id not in admins_by_canteen:
+                admins_by_canteen[p.canteen_id] = {
+                    "id": p.id,
+                    "name": p.name,
+                    "email": admin_emails.get(str(p.id), ""),
+                }
+
+        created_at_by_canteen: dict[str, Any] = {}
+        with connection.cursor() as cursor:
+            canteen_cols = {
+                col.name
+                for col in connection.introspection.get_table_description(cursor, "canteens")
+            }
+            if "created_at" in canteen_cols:
+                tid = tenant_id.hex if connection.vendor == "sqlite" else str(tenant_id)
+                cursor.execute("SELECT id, created_at FROM canteens WHERE tenant_id = %s", [tid])
+                for cid, created_val in cursor.fetchall():
+                    created_at_by_canteen[str(cid)] = created_val
+
+        return [
+            {
+                **_serialize_canteen(c),
+                "assigned_canteen_admin": admins_by_canteen.get(c.id),
+                "active_orders_count": active_orders_by_canteen.get(c.id, 0),
+                "created_at": created_at_by_canteen.get(str(c.id))
+                or created_at_by_canteen.get(c.id.hex),
+            }
+            for c in canteens
+        ]
 
     def get_by_id(self, canteen_id: UUID, *, for_update: bool = False) -> dict[str, Any] | None:
         qs = PublicCanteen.objects.select_for_update() if for_update else PublicCanteen.objects
@@ -1058,32 +1148,76 @@ class DjangoAuditLogRepository:
         student_id: UUID | None,
         page: int,
         page_size: int,
+        query: str | None = None,
+        action: str | None = None,
     ) -> dict[str, Any]:
         qs = PublicStrikeAudit.objects.order_by("-created_at")
         if tenant_id is not None:
             qs = qs.filter(tenant_id=tenant_id)
         if student_id is not None:
             qs = qs.filter(student_id=student_id)
+        if action:
+            cleaned_action = action.strip()
+            if cleaned_action == "STRIKE_ADDED":
+                qs = qs.filter(action__in=("NO_SHOW_STRIKE", "STRIKE_ADDED"))
+            else:
+                qs = qs.filter(action=cleaned_action)
+        if query:
+            q_val = query.strip()
+            matching_student_ids = list(
+                PublicProfile.objects.filter(
+                    Q(name__icontains=q_val) | Q(id_number__icontains=q_val)
+                ).values_list("id", flat=True)
+            )
+            qs = qs.filter(student_id__in=matching_student_ids)
+
         total, items = _paginate_queryset(qs, page, page_size)
+        profile_ids = {item.student_id for item in items} | {
+            item.actor_id for item in items if item.actor_id is not None
+        }
+        profiles_map = {
+            p.id: p for p in PublicProfile.objects.filter(id__in=profile_ids)
+        }
+
+        results = []
+        for item in items:
+            student = profiles_map.get(item.student_id)
+            actor = profiles_map.get(item.actor_id)
+            before = item.strikes_before or 0
+            after = item.strikes_after or 0
+            delta = after - before
+            reason = (
+                "No-show strike applied"
+                if item.action in ("NO_SHOW_STRIKE", "STRIKE_ADDED")
+                else "Strikes reset by admin"
+            )
+            results.append(
+                {
+                    "id": item.id,
+                    "tenant_id": item.tenant_id,
+                    "user_id": item.student_id,
+                    "student_id": item.student_id,
+                    "user_name": student.name if student else str(item.student_id),
+                    "id_number": (student.id_number or "") if student else "",
+                    "actor_id": item.actor_id,
+                    "actor_name": actor.name if actor else None,
+                    "order_id": item.order_id,
+                    "action": item.action,
+                    "delta": delta,
+                    "previous_strikes": item.strikes_before,
+                    "new_strikes": item.strikes_after,
+                    "strikes_after": item.strikes_after,
+                    "reason": reason,
+                    "suspended_until_after": item.suspended_until_after,
+                    "created_at": item.created_at,
+                }
+            )
+
         return {
             "count": total,
             "page": page,
             "page_size": page_size,
-            "results": [
-                {
-                    "id": item.id,
-                    "tenant_id": item.tenant_id,
-                    "student_id": item.student_id,
-                    "actor_id": item.actor_id,
-                    "order_id": item.order_id,
-                    "action": item.action,
-                    "previous_strikes": item.strikes_before,
-                    "new_strikes": item.strikes_after,
-                    "suspended_until_after": item.suspended_until_after,
-                    "created_at": item.created_at,
-                }
-                for item in items
-            ],
+            "results": results,
         }
 
     def record_security_event(

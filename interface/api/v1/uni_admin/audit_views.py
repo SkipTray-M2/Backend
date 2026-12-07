@@ -75,11 +75,15 @@ class UniStrikeAuditView(BaseUniAdminAPIView):
         page = _parse_int(request.GET.get("page"), 1, "page")
         page_size = _parse_int(request.GET.get("page_size"), 20, "page_size")
         student_id = _parse_optional_uuid(request.GET.get("student_id"), "student_id")
+        query = request.GET.get("q")
+        action = request.GET.get("action")
         data = build_use_cases()["uni_query_audit"].list_strikes(
             actor_role=request.user.role,
             actor_tenant_id=request.user.tenant_id,
             resolved_tenant_id=tenant["id"],
             student_id=student_id,
+            query=query,
+            action=action,
             page=page,
             page_size=page_size,
         )

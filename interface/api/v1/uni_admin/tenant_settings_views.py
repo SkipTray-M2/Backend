@@ -13,6 +13,10 @@ from interface.v1.views import _client_ip
 
 
 class CurrentTenantSettingsView(BaseUniAdminAPIView):
+    def get(self, request):
+        tenant = resolve_request_tenant(request)
+        return Response(tenant["settings"], status=status.HTTP_200_OK)
+
     def put(self, request):
         tenant = resolve_request_tenant(request)
         serializer = UpdateUniTenantSettingsSerializer(data=request.data)
@@ -24,7 +28,7 @@ class CurrentTenantSettingsView(BaseUniAdminAPIView):
             actor_tenant_id=request.user.tenant_id,
             resolved_tenant_id=tenant["id"],
             display_name=serializer.validated_data["display_name"],
-            logo_url=serializer.validated_data.get("logo_url", ""),
+            logo_url=serializer.validated_data.get("logo_url") or "",
             primary_color=serializer.validated_data.get("primary_color", "#1B365D"),
             timezone=serializer.validated_data.get("timezone", "Asia/Kolkata"),
             ip_address=_client_ip(request),

@@ -41,24 +41,13 @@ class AccountMeView(BaseAuthenticatedV1APIView):
 
     def get(self, request):
         user = request.user
-        if user.role != SUPER_ADMIN_ROLE:
-            has_header = bool((request.headers.get("X-Tenant-Slug") or "").strip())
-            has_query = bool((request.GET.get("tenant") or "").strip())
-            host = (request.get_host() or "").split(":")[0].strip().lower()
-            parts = host.split(".")
-            has_subdomain = (
-                host not in {"localhost", "127.0.0.1"}
-                and len(parts) >= 2
-                and parts[0] not in IGNORED_SUBDOMAINS
-            )
-            if not (has_header or has_query or has_subdomain):
-                raise ForbiddenDomainException("Platform access restricted to SUPER_ADMIN.")
-            tenant = resolve_request_tenant(request)
-            verify_tenant_access(actor_tenant_id=user.tenant_id, resolved_tenant_id=tenant["id"])
-
         tenant_data = None
-        if user.role != SUPER_ADMIN_ROLE and user.tenant_id is not None:
+        if user.role != SUPER_ADMIN_ROLE:
+            if user.tenant_id is None:
+                raise ForbiddenDomainException("Platform access restricted to SUPER_ADMIN.")
             tenant_data = DjangoTenantRepository().get_by_id(user.tenant_id)
+            if tenant_data is None:
+                raise ForbiddenDomainException("Tenant not found.")
         payload = MeSerializer({"user": user, "tenant_data": tenant_data}).data
         return Response(payload, status=status.HTTP_200_OK)
 
@@ -67,15 +56,18 @@ class CompletePasswordSetupView(BaseAuthenticatedV1APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
-        tenant = resolve_request_tenant(request)
+        resolved_tenant_id = None
+        if request.user.role != SUPER_ADMIN_ROLE:
+            resolved_tenant_id = resolve_request_tenant(request)["id"]
         serializer = CompletePasswordSetupSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
         cmd = CompletePasswordSetupCommand(
             actor_id=request.user.id,
             actor_tenant_id=request.user.tenant_id,
-            resolved_tenant_id=tenant["id"],
+            resolved_tenant_id=resolved_tenant_id,
             new_password=serializer.validated_data["new_password"],
+            actor_role=request.user.role,
             ip_address=_client_ip(request),
         )
         data = build_use_cases()["uni_complete_password_setup"].execute(cmd)
@@ -110,7 +102,7 @@ class ProvisionCanteenAdminView(BaseUniAdminAPIView):
             resolved_tenant_id=tenant["id"],
             name=serializer.validated_data["name"],
             email=serializer.validated_data["email"],
-            password=serializer.validated_data["password"],
+            password=serializer.validated_data.get("password"),
             canteen_id=serializer.validated_data["canteen_id"],
             ip_address=_client_ip(request),
         )

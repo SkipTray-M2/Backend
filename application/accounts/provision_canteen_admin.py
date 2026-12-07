@@ -16,6 +16,7 @@ from application.ports import (
 from application.tenants.resolve_tenant import verify_tenant_access
 from domain.accounts.policies import (
     CANTEEN_ADMIN_ROLE,
+    generate_temporary_password,
     validate_uni_admin_inputs,
     verify_uni_admin_access,
 )
@@ -30,8 +31,8 @@ class ProvisionCanteenAdminCommand:
     resolved_tenant_id: UUID
     name: str
     email: str
-    password: str
     canteen_id: UUID
+    password: str | None = None
     ip_address: str | None = None
 
 
@@ -59,10 +60,16 @@ class ProvisionCanteenAdminUseCase:
             resolved_tenant_id=cmd.resolved_tenant_id,
         )
 
+        generated_password: str | None = None
+        raw_password = (cmd.password or "").strip() if cmd.password else ""
+        if not raw_password:
+            generated_password = generate_temporary_password()
+            raw_password = generated_password
+
         normalized_email, cleaned_name = validate_uni_admin_inputs(
             email=cmd.email,
             name=cmd.name,
-            password=cmd.password,
+            password=raw_password,
         )
 
         canteen = self._canteen_repo.get_by_id(cmd.canteen_id)
@@ -73,7 +80,7 @@ class ProvisionCanteenAdminUseCase:
 
         auth_user_id = self._auth_gateway.create_user(
             email=normalized_email,
-            password=cmd.password,
+            password=raw_password,
             name=cleaned_name,
         )
 
@@ -95,7 +102,10 @@ class ProvisionCanteenAdminUseCase:
                     ip_address=cmd.ip_address,
                     metadata={"email": normalized_email},
                 )
-                return {**profile, "email": normalized_email}
+                result: dict[str, Any] = {**profile, "email": normalized_email}
+                if generated_password is not None:
+                    result["temporary_password"] = generated_password
+                return result
         except Exception:
             self._auth_gateway.delete_user(auth_user_id)
             raise

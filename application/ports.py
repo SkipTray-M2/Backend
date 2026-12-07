@@ -239,6 +239,8 @@ class AuditLogRepository(Protocol):
         student_id: UUID | None,
         page: int,
         page_size: int,
+        query: str | None = None,
+        action: str | None = None,
     ) -> dict[str, Any]: ...
 
     def list_security_logs(
