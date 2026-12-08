@@ -269,6 +269,20 @@ class _InMemoryHandoverRepo:
         matches = [c for c in self.challenges.values() if c.order_id == order_id]
         return matches[-1] if matches else None
 
+    def list_ready_challenges_for_canteen(self, *, canteen_id, tenant_id):
+        ready_ids = {
+            oid
+            for oid, order in self.orders.items()
+            if order.canteen_id == canteen_id
+            and order.tenant_id == tenant_id
+            and order.status == "READY"
+        }
+        latest_by_order = {}
+        for ch in self.challenges.values():
+            if ch.order_id in ready_ids and ch.status == "ACTIVE":
+                latest_by_order[ch.order_id] = ch
+        return list(latest_by_order.values())
+
     def mark_order_collected(self, order_id, *, collected_at, otp_used_at):
         cur = self.orders[order_id]
         updated = OrderSnapshot(
@@ -553,6 +567,47 @@ class HandoverUseCaseTests(unittest.TestCase):
             self.repo.audit_logs[-1]["action_type"], "VERIFICATION_SUCCESS"
         )
 
+    def test_otp_only_two_step_preview_then_confirm(self) -> None:
+        verify_uc = VerifyPickup(
+            lambda: self.uow, self.repo, TEST_OTP_SECRET, clock=lambda: self.now
+        )
+        preview = verify_uc.execute(
+            VerifyPickupCommand(
+                order_id=None,
+                otp_code=self.otp_code,
+                actor=self.staff,
+                preview_only=True,
+            )
+        )
+        self.assertEqual(preview.order_id, self.order_id)
+        self.assertEqual(preview.status, "READY")
+        self.assertIsNone(preview.collected_at)
+        self.assertEqual(self.repo.orders[self.order_id].status, "READY")
+        self.assertEqual(self.repo.challenges[self.challenge_id].status, "ACTIVE")
+
+        with self.assertRaises(HandoverError) as bad_ctx:
+            verify_uc.execute(
+                VerifyPickupCommand(
+                    order_id=None,
+                    otp_code="999999",
+                    actor=self.staff,
+                    preview_only=True,
+                )
+            )
+        self.assertEqual(bad_ctx.exception.http_status, 422)
+
+        confirmed = verify_uc.execute(
+            VerifyPickupCommand(
+                order_id=preview.order_id,
+                otp_code=self.otp_code,
+                actor=self.staff,
+                preview_only=False,
+            )
+        )
+        self.assertEqual(confirmed.status, "COLLECTED")
+        self.assertEqual(self.repo.orders[self.order_id].status, "COLLECTED")
+        self.assertEqual(self.repo.challenges[self.challenge_id].status, "VERIFIED")
+
     def test_manual_override_validation_and_audit(self) -> None:
         uc = ManualCollectionOverride(
             lambda: self.uow, self.repo, clock=lambda: self.now
@@ -757,6 +812,53 @@ class Dev4QuickMenuAndHandoverAPITests(APITestCase):
                 order_id=self.order.id, action_type="VERIFICATION_SUCCESS"
             ).exists()
         )
+
+    def test_verify_pickup_otp_only_preview_then_confirm_collection(self) -> None:
+        preview = self.client.post(
+            "/api/v1/orders/verify-pickup",
+            {"otp_code": self.otp_code, "preview_only": True},
+            format="json",
+            **self._auth_header(self.staff_profile.id),
+        )
+        self.assertEqual(preview.status_code, status.HTTP_200_OK)
+        body = preview.json()
+        self.assertEqual(body["order_id"], str(self.order.id))
+        self.assertEqual(body["status"], "READY")
+        self.assertIsNone(body["collected_at"])
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.status, "READY")
+
+        # Cross-canteen isolation: OTP from canteen A does not resolve for canteen B staff
+        other_staff = PublicProfile.objects.create(
+            id=uuid4(),
+            name="Other Canteen Staff",
+            role="STAFF",
+            tenant_id=self.tenant.id,
+            canteen_id=self.other_canteen.id,
+            must_change_password=False,
+        )
+        foreign_try = self.client.post(
+            "/api/v1/orders/verify-pickup",
+            {"otp_code": self.otp_code, "preview_only": True},
+            format="json",
+            **self._auth_header(other_staff.id),
+        )
+        self.assertEqual(foreign_try.status_code, 422)
+
+        confirm = self.client.post(
+            "/api/v1/orders/verify-pickup",
+            {
+                "order_id": body["order_id"],
+                "otp_code": self.otp_code,
+                "preview_only": False,
+            },
+            format="json",
+            **self._auth_header(self.staff_profile.id),
+        )
+        self.assertEqual(confirm.status_code, status.HTTP_200_OK)
+        self.assertEqual(confirm.json()["status"], "COLLECTED")
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.status, "COLLECTED")
 
     def test_manual_collection_override_endpoint(self) -> None:
         bad = self.client.post(

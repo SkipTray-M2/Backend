@@ -30,6 +30,7 @@ class VerifyPickupRequestSerializer(serializers.Serializer):
     order_id = serializers.UUIDField(required=False, allow_null=True, default=None)
     otp_code = serializers.CharField(required=False, allow_blank=True, default="")
     qr_token = serializers.CharField(required=False, allow_blank=True, default="")
+    preview_only = serializers.BooleanField(required=False, default=False)
 
     def validate(self, attrs: dict) -> dict:
         order_id = attrs.get("order_id")
@@ -62,20 +63,24 @@ class VerifyPickupRequestSerializer(serializers.Serializer):
             if not otp_code and parsed_otp:
                 otp_code = parsed_otp
 
-        if not order_id:
-            raise serializers.ValidationError({"order_id": "This field is required."})
-        if len(otp_code) != 6:
-            raise serializers.ValidationError({"otp_code": "Ensure this field has 6 characters."})
+        if len(otp_code) != 6 or not otp_code.isdigit():
+            raise serializers.ValidationError({"otp_code": "Ensure this field has 6 digits."})
 
         attrs["order_id"] = order_id
         attrs["otp_code"] = otp_code
+        attrs["preview_only"] = bool(attrs.get("preview_only", False))
         return attrs
 
 
-def _get_order_handover_details(order_id: UUID) -> tuple[int, bool, list[dict[str, object]]]:
-    """Safely fetch order_number, is_takeaway, and line items for handover confirmation UI."""
+def _get_order_handover_details(
+    order_id: UUID,
+) -> tuple[int, bool, str | None, str | None, list[dict[str, object]]]:
+    """Safely fetch order_number, is_takeaway, pickup_time, customer_name, and line items."""
     order_number = 0
     is_takeaway = False
+    pickup_time: str | None = None
+    customer_name: str | None = None
+    user_id_raw = None
     items: list[dict[str, object]] = []
     existing_tables = set(connection.introspection.table_names())
     oid = order_id.hex if connection.vendor == "sqlite" else str(order_id)
@@ -86,7 +91,11 @@ def _get_order_handover_details(order_id: UUID) -> tuple[int, bool, list[dict[st
                 col.name
                 for col in connection.introspection.get_table_description(cursor, "orders")
             }
-            select_cols = [c for c in ("order_number", "is_takeaway") if c in cols]
+            select_cols = [
+                c
+                for c in ("order_number", "is_takeaway", "pickup_time", "user_id")
+                if c in cols
+            ]
             if select_cols:
                 cursor.execute(
                     f"SELECT {', '.join(select_cols)} FROM orders WHERE id = %s",
@@ -97,6 +106,16 @@ def _get_order_handover_details(order_id: UUID) -> tuple[int, bool, list[dict[st
                     mapping = dict(zip(select_cols, row))
                     order_number = int(mapping.get("order_number") or 0)
                     is_takeaway = bool(mapping.get("is_takeaway") or False)
+                    raw_pickup = mapping.get("pickup_time")
+                    pickup_time = str(raw_pickup) if raw_pickup else None
+                    user_id_raw = mapping.get("user_id")
+
+    if user_id_raw and "profiles" in existing_tables:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT name FROM profiles WHERE id = %s", [user_id_raw])
+            prow = cursor.fetchone()
+            if prow and prow[0]:
+                customer_name = str(prow[0])
 
     if "order_items" in existing_tables and "menu_items" in existing_tables:
         with connection.cursor() as cursor:
@@ -121,7 +140,7 @@ def _get_order_handover_details(order_id: UUID) -> tuple[int, bool, list[dict[st
                     }
                 )
 
-    return order_number, is_takeaway, items
+    return order_number, is_takeaway, pickup_time, customer_name, items
 
 
 class OverrideCollectionRequestSerializer(serializers.Serializer):
@@ -199,19 +218,28 @@ class VerifyPickupView(BaseHandoverAPIView):
             order_id=data["order_id"],
             otp_code=data["otp_code"],
             actor=_extract_actor(request),
+            preview_only=bool(data.get("preview_only", False)),
         )
         result = build_dev4_use_cases()["verify_pickup"].execute(cmd)
-        order_number, is_takeaway, items = _get_order_handover_details(result.order_id)
+        order_number, is_takeaway, pickup_time, customer_name, items = (
+            _get_order_handover_details(result.order_id)
+        )
 
         return Response(
             {
                 "order_id": str(result.order_id),
                 "order_number": order_number,
                 "is_takeaway": is_takeaway,
+                "pickup_time": pickup_time,
+                "customer_name": customer_name,
                 "items": items,
                 "status": result.status,
-                "collected_at": result.collected_at.isoformat(),
-                "otp_used_at": result.otp_used_at.isoformat(),
+                "collected_at": result.collected_at.isoformat()
+                if result.collected_at
+                else None,
+                "otp_used_at": result.otp_used_at.isoformat()
+                if result.otp_used_at
+                else None,
             },
             status=status.HTTP_200_OK,
         )
@@ -253,13 +281,17 @@ class OverrideCollectionView(BaseHandoverAPIView):
             actor=_extract_actor(request),
         )
         result = build_dev4_use_cases()["override_collection"].execute(cmd)
-        order_number, is_takeaway, items = _get_order_handover_details(result.order_id)
+        order_number, is_takeaway, pickup_time, customer_name, items = (
+            _get_order_handover_details(result.order_id)
+        )
 
         return Response(
             {
                 "order_id": str(result.order_id),
                 "order_number": order_number,
                 "is_takeaway": is_takeaway,
+                "pickup_time": pickup_time,
+                "customer_name": customer_name,
                 "items": items,
                 "status": result.status,
                 "collected_at": result.collected_at.isoformat(),
