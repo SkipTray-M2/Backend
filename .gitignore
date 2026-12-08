@@ -10,10 +10,6 @@ __pycache__/
 db.sqlite3
 .vscode/
 security-reports/
-plan.md
-SKIPTRAY_V2_BACKEND_AUDIT_CHECKLIST.md
-.agents/workflows/testing-audit.md
+docs/
+.agents/
 AGENT_TEST_RUNBOOK.md
-.agents/skills/testing-audit/SKILL.md
-BACKEND_COMPLETION_STATUS.md
-docs/STAGING_DEPLOYMENT_RENDER.md
