@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 
 from django.db import models
+from django.utils import timezone
 
 
 class PaymentIntentModel(models.Model):
@@ -28,10 +29,11 @@ class PaymentIntentModel(models.Model):
     status = models.CharField(max_length=32, default="INITIATED")
     order_id = models.UUIDField(null=True, blank=True)
     expires_at = models.DateTimeField()
-    created_at = models.DateTimeField(auto_now_add=True)
+    created_at = models.DateTimeField(default=timezone.now)
 
     class Meta:
         managed = False
+        app_label = "infrastructure"
         db_table = "payment_intents"
         unique_together = (("user_id", "idempotency_key"),)
 

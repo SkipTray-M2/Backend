@@ -8,9 +8,8 @@ from typing import Any
 from uuid import UUID
 import uuid
 
-from django.db import models, transaction
+from django.db import transaction
 from django.db.models import Count, F
-from django.utils import timezone
 
 from domain.canteens.scheduling import IST
 from domain.tenants.entities import ACTIVE_ORDER_STATUSES
@@ -23,41 +22,7 @@ from infrastructure.persistence.models import (
     PublicOrder,
     PublicProfile,
 )
-
-
-class PaymentIntentModel(models.Model):
-    """Unmanaged ORM model mapped to public.payment_intents (PRD 6B - BE 1)."""
-
-    id = models.UUIDField(primary_key=True, default=uuid.uuid4)
-    tenant_id = models.UUIDField()
-    canteen_id = models.UUIDField()
-    user_id = models.UUIDField()
-    idempotency_key = models.UUIDField()
-    request_hash = models.CharField(max_length=64)
-    cart_snapshot = models.JSONField(default=dict)
-    pickup_slot = models.DateTimeField()
-    amount_paise = models.IntegerField()
-    currency = models.CharField(max_length=8, default="INR")
-    provider = models.CharField(max_length=24)
-    provider_order_id = models.CharField(max_length=128, unique=True)
-    payment_session_id = models.CharField(max_length=255)
-    upi_uri = models.TextField(blank=True, default="")
-    payment_url = models.TextField(blank=True, default="")
-    status = models.CharField(max_length=32, default="INITIATED")
-    order_id = models.UUIDField(null=True, blank=True)
-    expires_at = models.DateTimeField()
-    created_at = models.DateTimeField(default=timezone.now)
-
-    class Meta:
-        managed = False
-        app_label = "infrastructure"
-        db_table = "payment_intents"
-        constraints = [
-            models.UniqueConstraint(
-                fields=["user_id", "idempotency_key"],
-                name="uq_payment_intents_user_idempotency",
-            )
-        ]
+from infrastructure.persistence.payment_models import PaymentIntentModel
 
 
 def _lock_qs(queryset, for_update: bool):
@@ -152,7 +117,7 @@ class DjangoPaymentIntentRepository:
         qs = _lock_qs(
             PaymentIntentModel.objects.filter(
                 user_id=user_id,
-                idempotency_key=UUID(str(idempotency_key)),
+                idempotency_key=str(UUID(str(idempotency_key))),
             ),
             for_update,
         )
@@ -349,7 +314,7 @@ class DjangoPaymentIntentRepository:
             tenant_id=tenant_id,
             canteen_id=canteen_id,
             user_id=user_id,
-            idempotency_key=UUID(str(idempotency_key)),
+            idempotency_key=str(UUID(str(idempotency_key))),
             request_hash=request_hash,
             cart_snapshot=cart_snapshot,
             pickup_slot=pickup_slot,
