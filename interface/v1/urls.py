@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from django.http import JsonResponse
-from django.urls import re_path
+from django.urls import include, re_path
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 
@@ -177,4 +177,6 @@ urlpatterns = [
     re_path(rf"^orders/{_ORDER_UUID}/cancel/?$", CancelOrderView.as_view(), name="order-cancel"),
     re_path(rf"^orders/{_ORDER_UUID}/request-otp/?$", RequestCollectionOTPView.as_view(), name="order-request-otp"),
     re_path(r"^orders/?$", OrderPlaceView.as_view(), name="orders-place"),
+    # PRD 6B - BE 1: Payment Intents & Status APIs
+    re_path(r"^payments/", include("interface.v1.payments.urls")),
 ]

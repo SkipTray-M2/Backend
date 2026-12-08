@@ -1,0 +1,158 @@
+"""Thin DRF APIViews for idempotent payment intent creation and status reconciliation."""
+
+from __future__ import annotations
+
+from typing import Any
+from uuid import UUID
+
+from rest_framework import status
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from application.payments.ports import PaymentGatewayPort
+from application.payments.use_cases import (
+    CreatePaymentIntentCommand,
+    CreatePaymentIntentUseCase,
+    GetPaymentIntentStatusUseCase,
+    PaymentIntentItemInput,
+    validate_idempotency_key,
+)
+from domain.common.exceptions import ValidationDomainException
+from infrastructure.auth.authentication import SupabaseJWTAuthentication
+from infrastructure.auth.permissions import (
+    HasCompletedPasswordSetup,
+    IsStudentOrTeacher,
+    ResolveTenantPermission,
+)
+from infrastructure.payments.gateways import (
+    CashfreeGatewayAdapter,
+    ZohoPaymentsAdapter,
+)
+from infrastructure.payments.repositories import DjangoPaymentIntentRepository
+from infrastructure.persistence.uow import DjangoUnitOfWork
+from interface.v1.exceptions import v1_exception_handler
+from interface.v1.payments.serializers import CreatePaymentIntentSerializer
+
+
+def build_payment_use_cases(
+    *,
+    gateway: PaymentGatewayPort | dict[str, PaymentGatewayPort] | None = None,
+    uow_factory=DjangoUnitOfWork,
+) -> dict[str, Any]:
+    """Wire payment intent repository, gateway adapters, and use cases."""
+    intent_repo = DjangoPaymentIntentRepository()
+    resolved_gateway: PaymentGatewayPort | dict[str, PaymentGatewayPort] = (
+        gateway
+        if gateway is not None
+        else {
+            "CASHFREE": CashfreeGatewayAdapter(),
+            "ZOHO_PAY": ZohoPaymentsAdapter(),
+        }
+    )
+    return {
+        "create_payment_intent": CreatePaymentIntentUseCase(
+            uow_factory,
+            intent_repo,
+            resolved_gateway,
+        ),
+        "get_payment_intent_status": GetPaymentIntentStatusUseCase(
+            uow_factory,
+            intent_repo,
+            resolved_gateway,
+        ),
+    }
+
+
+def _parse_intent_uuid(raw_id: str) -> UUID:
+    try:
+        return UUID(str(raw_id).strip())
+    except ValueError as exc:
+        raise ValidationDomainException(
+            "Invalid UUID for 'intent_id'.",
+            code="INVALID_UUID",
+        ) from exc
+
+
+class _BasePaymentConsumerAPIView(APIView):
+    """Shared consumer auth, permissions, and { error, code } error handling."""
+
+    authentication_classes = [SupabaseJWTAuthentication]
+    permission_classes = [
+        IsAuthenticated,
+        ResolveTenantPermission,
+        HasCompletedPasswordSetup,
+        IsStudentOrTeacher,
+    ]
+
+    def get_exception_handler(self):
+        return v1_exception_handler
+
+    def dispatch(self, request, *args, **kwargs):
+        try:
+            return super().dispatch(request, *args, **kwargs)
+        except Exception as exc:
+            return v1_exception_handler(exc, {"view": self, "request": request})
+
+
+class PaymentIntentCreateView(_BasePaymentConsumerAPIView):
+    """POST /api/v1/payments/intents: idempotent stock/slot hold & gateway session."""
+
+    def post(self, request):
+        idempotency_key = validate_idempotency_key(request.headers.get("Idempotency-Key"))
+        serializer = CreatePaymentIntentSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        validated = serializer.validated_data
+
+        use_case = build_payment_use_cases()["create_payment_intent"]
+        result = use_case.execute(
+            CreatePaymentIntentCommand(
+                tenant_id=request.tenant.id,
+                user_id=request.user.id,
+                canteen_id=validated["canteen_id"],
+                pickup_slot=validated["pickup_slot"],
+                idempotency_key=idempotency_key,
+                provider=validated["provider"],
+                customer_phone=validated["customer_phone"],
+                items=[
+                    PaymentIntentItemInput(
+                        menu_item_id=item["menu_item_id"],
+                        quantity=item["quantity"],
+                    )
+                    for item in validated["items"]
+                ],
+            )
+        )
+        http_status = (
+            status.HTTP_200_OK if result.get("is_replay") else status.HTTP_201_CREATED
+        )
+        return Response(
+            {
+                "intent_id": result["intent_id"],
+                "upi_uri": result["upi_uri"],
+                "payment_url": result["payment_url"],
+                "expires_at": result["expires_at"],
+                "amount_paise": result["amount_paise"],
+            },
+            status=http_status,
+        )
+
+
+class PaymentIntentStatusView(_BasePaymentConsumerAPIView):
+    """GET /api/v1/payments/intents/<uuid:intent_id>/status: expire or reconcile."""
+
+    def get(self, request, intent_id: str):
+        parsed_intent_id = _parse_intent_uuid(intent_id)
+        use_case = build_payment_use_cases()["get_payment_intent_status"]
+        result = use_case.execute(
+            tenant_id=request.tenant.id,
+            actor_user_id=request.user.id,
+            intent_id=parsed_intent_id,
+        )
+        return Response(
+            {
+                "status": result["status"],
+                "order_id": result["order_id"],
+            },
+            status=status.HTTP_200_OK,
+        )
