@@ -98,9 +98,14 @@ class PaidCanteenGuardAndLedgerApiTests(APITestCase):
         with connection.cursor() as cursor:
             for ddl in _build_ddl_statements(connection.vendor == "postgresql"):
                 cursor.execute(ddl)
-            cursor.execute(
-                "ALTER TABLE canteens ADD COLUMN is_paid_canteen BOOLEAN NOT NULL DEFAULT FALSE"
-            )
+            canteen_cols = {
+                col.name
+                for col in connection.introspection.get_table_description(cursor, "canteens")
+            }
+            if "is_paid_canteen" not in canteen_cols:
+                cursor.execute(
+                    "ALTER TABLE canteens ADD COLUMN is_paid_canteen BOOLEAN NOT NULL DEFAULT FALSE"
+                )
             cursor.execute(
                 """
                 CREATE TABLE IF NOT EXISTS payment_intents (
@@ -184,9 +189,14 @@ class PaidCanteenGuardAndLedgerApiTests(APITestCase):
             is_active=True,
         )
         with connection.cursor() as cursor:
+            canteen_id_param = (
+                str(self.paid_canteen.id)
+                if connection.vendor == "postgresql"
+                else self.paid_canteen.id.hex
+            )
             cursor.execute(
                 "UPDATE canteens SET is_paid_canteen = TRUE WHERE id = %s",
-                [str(self.paid_canteen.id)],
+                [canteen_id_param],
             )
 
         self.student_id = uuid.uuid4()

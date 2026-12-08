@@ -5,9 +5,12 @@ import base64
 import hashlib
 import hmac
 from pathlib import Path
+import time
 import unittest
+from unittest.mock import patch
 
 from domain.payments.webhook_security import (
+    DEFAULT_TIMESTAMP_TOLERANCE_SECONDS,
     verify_cashfree_signature,
     verify_zoho_signature,
 )
@@ -90,10 +93,13 @@ class CashfreeWebhookHMACTests(unittest.TestCase):
 class ZohoWebhookHMACTests(unittest.TestCase):
     def setUp(self):
         self.raw_body = b'{"event_type":"payment_succeeded","payment_id":"zp_999","amount":25000}'
-        self.timestamp = "1733550123"
+        self.now = int(time.time())
+        self.timestamp = str(self.now)
         self.secret = "zoho_test_secret_key_002"
         self.valid_header = _zoho_header(self.raw_body, self.timestamp, self.secret)
 
+    def test_default_tolerance_is_300_seconds(self):
+        self.assertEqual(DEFAULT_TIMESTAMP_TOLERANCE_SECONDS, 300)
     def test_valid_signature_returns_true(self):
         self.assertTrue(verify_zoho_signature(self.raw_body, self.valid_header, self.secret))
 
@@ -138,6 +144,57 @@ class ZohoWebhookHMACTests(unittest.TestCase):
         upper_header = _zoho_header(self.raw_body, self.timestamp, self.secret, uppercase=True)
         self.assertTrue(verify_zoho_signature(self.raw_body, upper_header, self.secret))
 
+    def test_timestamp_within_plus_minus_300s_accepted(self):
+        fixed_now = 1733550123.0
+        with patch("domain.payments.webhook_security.time.time", return_value=fixed_now):
+            for offset in (-300, -150, 0, 150, 300):
+                ts = str(int(fixed_now) + offset)
+                header = _zoho_header(self.raw_body, ts, self.secret)
+                self.assertTrue(
+                    verify_zoho_signature(self.raw_body, header, self.secret),
+                    f"Expected offset {offset}s to be accepted",
+                )
+
+    def test_timestamp_outside_plus_minus_300s_rejected_even_with_valid_hmac(self):
+        fixed_now = 1733550123.0
+        with patch("domain.payments.webhook_security.time.time", return_value=fixed_now):
+            for offset in (-301, -3600, 301, 3600):
+                ts = str(int(fixed_now) + offset)
+                header = _zoho_header(self.raw_body, ts, self.secret)
+                self.assertFalse(
+                    verify_zoho_signature(self.raw_body, header, self.secret),
+                    f"Expected offset {offset}s to be rejected",
+                )
+
+    def test_non_integer_or_malformed_timestamps_rejected_even_with_valid_hmac(self):
+        fixed_now = 1733550123.0
+        malformed_timestamps = [
+            "not-a-number",
+            "-1733550123",
+            "+1733550123",
+            "1733550123.5",
+            "1733_550_123",
+            "nan",
+            "inf",
+        ]
+        with patch("domain.payments.webhook_security.time.time", return_value=fixed_now):
+            for bad_ts in malformed_timestamps:
+                header = _zoho_header(self.raw_body, bad_ts, self.secret)
+                self.assertFalse(
+                    verify_zoho_signature(self.raw_body, header, self.secret),
+                    f"Expected malformed timestamp {bad_ts!r} to be rejected",
+                )
+
+    def test_negative_tolerance_rejected(self):
+        self.assertFalse(
+            verify_zoho_signature(
+                self.raw_body,
+                self.valid_header,
+                self.secret,
+                tolerance_seconds=-1,
+                now=self.now,
+            )
+        )
     def test_invalid_input_types_fail_safely(self):
         invalid_cases = [
             (None, self.valid_header, self.secret),
@@ -162,7 +219,7 @@ class WebhookSecurityArchitectureTests(unittest.TestCase):
         cls.tree = ast.parse(cls.source)
 
     def test_only_permitted_stdlib_imports_used(self):
-        allowed = {"hmac", "hashlib", "base64"}
+        allowed = {"hmac", "hashlib", "base64", "time"}
         imported: set[str] = set()
         for node in ast.walk(self.tree):
             if isinstance(node, ast.Import):

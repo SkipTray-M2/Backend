@@ -38,9 +38,15 @@ def is_paid_canteen(tenant_id: UUID, canteen_id: UUID) -> bool:
             }
             if "is_paid_canteen" not in columns:
                 return False
+            db_canteen_id = (
+                canteen_id.hex if connection.vendor == "sqlite" else str(canteen_id)
+            )
+            db_tenant_id = (
+                tenant_id.hex if connection.vendor == "sqlite" else str(tenant_id)
+            )
             cursor.execute(
                 "SELECT is_paid_canteen FROM canteens WHERE id = %s AND tenant_id = %s",
-                [str(canteen_id), str(tenant_id)],
+                [db_canteen_id, db_tenant_id],
             )
             row = cursor.fetchone()
     except DatabaseError:

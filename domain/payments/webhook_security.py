@@ -3,8 +3,10 @@
 import base64
 import hashlib
 import hmac
+import time
 
 _HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+DEFAULT_TIMESTAMP_TOLERANCE_SECONDS = 300
 
 
 def verify_cashfree_signature(
@@ -39,13 +41,21 @@ def verify_cashfree_signature(
     return hmac.compare_digest(expected, signature.strip())
 
 
-def verify_zoho_signature(raw_body: bytes, header_sig: str, secret: str) -> bool:
+def verify_zoho_signature(
+    raw_body: bytes,
+    header_sig: str,
+    secret: str,
+    *,
+    tolerance_seconds: int = DEFAULT_TIMESTAMP_TOLERANCE_SECONDS,
+    now: float | None = None,
+) -> bool:
     """
-    Verify Zoho Payments webhook HMAC-SHA256 signature.
+    Verify Zoho Payments webhook HMAC-SHA256 signature and timestamp freshness.
 
     Header format:
         t=<timestamp>,v=<hex_sig>
     Algorithm:
+        Validate integer Unix timestamp is within +/- tolerance_seconds (default 300s).
         signed_payload = f"{timestamp}.".encode("utf-8") + raw_body
         expected = Hex(HMAC-SHA256(secret.encode("utf-8"), signed_payload))
         compare_digest(expected, received_sig.lower())
@@ -57,6 +67,7 @@ def verify_zoho_signature(raw_body: bytes, header_sig: str, secret: str) -> bool
         or not header_sig.strip()
         or not isinstance(secret, str)
         or not secret
+        or tolerance_seconds < 0
     ):
         return False
 
@@ -76,9 +87,15 @@ def verify_zoho_signature(raw_body: bytes, header_sig: str, secret: str) -> bool
     received_sig = parsed.get("v", "")
     if not timestamp or not received_sig:
         return False
+    if not (timestamp.isascii() and timestamp.isdigit()):
+        return False
     if len(received_sig) != 64 or not all(ch in _HEX_CHARS for ch in received_sig):
         return False
 
+    ts_seconds = int(timestamp)
+    current_time = time.time() if now is None else now
+    if abs(current_time - ts_seconds) > tolerance_seconds:
+        return False
     signed_payload = f"{timestamp}.".encode("utf-8") + raw_body
     expected = hmac.new(secret.encode("utf-8"), signed_payload, hashlib.sha256).hexdigest()
     return hmac.compare_digest(expected, received_sig.lower())
