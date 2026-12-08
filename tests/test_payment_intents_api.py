@@ -797,7 +797,7 @@ class PaymentIntentsAPITests(APITestCase):
                 gateway=fake_gateway, **kw
             )
 
-            # Create two intents: one will reconcile to FAILED, one to PAID (order_id=None)
+            # Create two intents for different users: one will reconcile to FAILED, one to PAID (order_id=None)
             r1 = self.client.post(
                 "/api/v1/payments/intents",
                 {
@@ -820,7 +820,7 @@ class PaymentIntentsAPITests(APITestCase):
                 },
                 format="json",
                 HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()),
-                **self.student_headers,
+                **self.other_student_headers,
             )
             self.assertEqual(r1.status_code, status.HTTP_201_CREATED)
             self.assertEqual(r2.status_code, status.HTTP_201_CREATED)
@@ -861,7 +861,7 @@ class PaymentIntentsAPITests(APITestCase):
             )
             s2_paid = self.client.get(
                 f"/api/v1/payments/intents/{intent2.id}/status",
-                **self.student_headers,
+                **self.other_student_headers,
             )
             self.assertEqual(s2_paid.status_code, status.HTTP_200_OK)
             self.assertEqual(s2_paid.data, {"status": "PAID", "order_id": None})
@@ -1397,7 +1397,7 @@ class PaymentIntentsAPITests(APITestCase):
                 gateway=fake_gateway, **kw
             )
 
-            # Create intent A (paid cleanly) and intent B (currency mismatch)
+            # Create intent A (student 1, paid cleanly) and intent B (student 2, currency mismatch)
             r_a = self.client.post(
                 "/api/v1/payments/intents",
                 self._checkout_payload(qty=1, slot="12:00"),
@@ -1410,7 +1410,7 @@ class PaymentIntentsAPITests(APITestCase):
                 self._checkout_payload(qty=1, slot="12:15"),
                 format="json",
                 HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()),
-                **self.student_headers,
+                **self.other_student_headers,
             )
             intent_a = PaymentIntentModel.objects.get(id=r_a.data["intent_id"])
             intent_b = PaymentIntentModel.objects.get(id=r_b.data["intent_id"])
@@ -1577,6 +1577,551 @@ class PaymentIntentsAPITests(APITestCase):
             self.assertEqual(res_cm.data["status"], "REFUND_REQUIRED")
             self.assertEqual(PaymentWebhookEventModel.objects.count(), 4)
 
+    def _seed_intent_row(
+        self,
+        *,
+        user_id: uuid.UUID,
+        canteen_id: uuid.UUID,
+        status_value: str,
+        expires_at: datetime,
+        cart_items: list[dict] | None = None,
+        created_at: datetime | None = None,
+    ) -> PaymentIntentModel:
+        now = created_at or self.fixed_utc
+        intent_id = uuid.uuid4()
+        return PaymentIntentModel.objects.create(
+            id=intent_id,
+            tenant_id=self.tenant_id,
+            canteen_id=canteen_id,
+            user_id=user_id,
+            idempotency_key=str(uuid.uuid4()),
+            request_hash=hashlib.sha256(str(intent_id).encode()).hexdigest(),
+            cart_snapshot={"items": cart_items or []},
+            pickup_slot=now + timedelta(minutes=30),
+            subtotal_paise=7500,
+            gst_rate_percent=Decimal("5.00"),
+            gst_amount_paise=357,
+            amount_paise=7500,
+            is_tax_inclusive=True,
+            currency="INR",
+            provider="ZOHO_PAY",
+            provider_order_id=f"pi_{intent_id.hex}",
+            payment_session_id=f"sess_{intent_id.hex}",
+            upi_uri="upi://pay?pa=skiptray@upi",
+            payment_url="https://pay.example.test/checkout",
+            status=status_value,
+            order_id=None,
+            expires_at=expires_at,
+            created_at=now,
+        )
+
+    def test_single_active_intent_replacement_restoration_and_isolation_tc01_to_tc08(
+        self,
+    ) -> None:
+        # Stock setup mirroring PRD example + sold-out item recovery:
+        # Masala Dosa stock=10, Filter Coffee stock=3 (linked to second_item so Coffee sells out on Intent A).
+        PublicInvProduct.objects.filter(id=self.product.id).update(current_stock=10)
+        coffee_product = PublicInvProduct.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant_id,
+            canteen_id=self.canteen_id,
+            product_name="Filter Coffee Stock",
+            product_type="BEVERAGE",
+            selling_price=Decimal("25.00"),
+            current_stock=3,
+        )
+        PublicMenuItem.objects.filter(id=self.second_item.id).update(inv_product_id=coffee_product.id)
+
+        # Restrict 12:00 slot capacity to 1 to confirm expiring Intent A frees slot capacity for B.
+        PublicLunchSlotConfig.objects.filter(canteen_id=self.canteen_id).update(
+            slot_capacities={"12:00": 1}
+        )
+
+        # Second canteen owned by same tenant for cross-canteen isolation (TC-08)
+        canteen_2_id = uuid.uuid4()
+        PublicCanteen.objects.create(
+            id=canteen_2_id,
+            tenant_id=self.tenant_id,
+            name="Annex Canteen",
+            code="ANNEX",
+            is_active=True,
+        )
+        PublicLunchSlotConfig.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant_id,
+            canteen_id=canteen_2_id,
+            service_start_time="11:30",
+            service_end_time="14:00",
+            slot_capacities={"12:00": 3},
+        )
+        PublicCanteenTaxConfig.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant_id,
+            canteen_id=canteen_2_id,
+            gst_rate_percent=Decimal("5.00"),
+            is_tax_inclusive=True,
+            gstin="",
+        )
+        c2_product = PublicInvProduct.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant_id,
+            canteen_id=canteen_2_id,
+            product_name="Annex Idli Stock",
+            product_type="PREPARED",
+            selling_price=Decimal("40.00"),
+            current_stock=4,
+        )
+        c2_item = PublicMenuItem.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant_id,
+            canteen_id=canteen_2_id,
+            name="Idli",
+            veg_non_veg="VEG",
+            is_sold_out=False,
+            price=Decimal("40.00"),
+            prep_time_minutes=5,
+            category="South Indian",
+            inv_product_id=c2_product.id,
+        )
+
+        fake_gateway = _FakePaymentGateway()
+        key_a = str(uuid.uuid4())
+        key_b = str(uuid.uuid4())
+        payload_a = {
+            "canteen_id": str(self.canteen_id),
+            "pickup_slot": "12:00",
+            "items": [
+                {"menu_item_id": str(self.menu_item.id), "quantity": 2},
+                {"menu_item_id": str(self.second_item.id), "quantity": 3},
+            ],
+        }
+        payload_b = {
+            "canteen_id": str(self.canteen_id),
+            "pickup_slot": "12:00",
+            "items": [{"menu_item_id": str(self.menu_item.id), "quantity": 1}],
+        }
+
+        with (
+            patch("application.payments.use_cases.datetime") as mock_dt,
+            patch("interface.v1.payments.views.build_payment_use_cases") as mock_build,
+        ):
+            mock_dt.now.return_value = self.fixed_utc
+            mock_dt.fromisoformat = datetime.fromisoformat
+            mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+            mock_build.side_effect = lambda **kw: real_build_payment_use_cases(
+                gateway=fake_gateway, **kw
+            )
+
+            # TC-01: First checkout reserves Dosa (10->8) and Coffee (3->0, Coffee sold out)
+            resp_a = self.client.post(
+                "/api/v1/payments/intents",
+                payload_a,
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=key_a,
+                **self.student_headers,
+            )
+            self.assertEqual(resp_a.status_code, status.HTTP_201_CREATED)
+            self.assertEqual(resp_a.data["status"], "PENDING")
+            self.assertEqual(PublicInvProduct.objects.get(id=self.product.id).current_stock, 8)
+            self.assertEqual(PublicInvProduct.objects.get(id=coffee_product.id).current_stock, 0)
+            self.assertTrue(PublicMenuItem.objects.get(id=self.second_item.id).is_sold_out)
+
+            # TC-05: Exact replay with key_a returns Intent A without replacing or expiring it
+            replay_a = self.client.post(
+                "/api/v1/payments/intents",
+                payload_a,
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=key_a,
+                **self.student_headers,
+            )
+            self.assertEqual(replay_a.status_code, status.HTTP_200_OK)
+            self.assertEqual(replay_a.data["intent_id"], resp_a.data["intent_id"])
+            self.assertEqual(len(fake_gateway.create_calls), 1)
+
+            # TC-06: Key reuse with different payload fails 409 and keeps Intent A PENDING
+            mismatch_a = self.client.post(
+                "/api/v1/payments/intents",
+                payload_b,
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=key_a,
+                **self.student_headers,
+            )
+            self.assertEqual(mismatch_a.status_code, status.HTTP_409_CONFLICT)
+            self.assertEqual(mismatch_a.data["code"], "IDEMPOTENCY_KEY_REUSED")
+            self.assertEqual(
+                PaymentIntentModel.objects.get(id=resp_a.data["intent_id"]).status,
+                "PENDING",
+            )
+
+            # TC-02, TC-03, TC-04: New key at same canteen expires A, restores Dosa & Coffee (clearing sold_out),
+            # frees 12:00 slot capacity, and reserves replacement cart (1 Dosa) only.
+            mock_dt.now.return_value = self.fixed_utc + timedelta(minutes=1)
+            resp_b = self.client.post(
+                "/api/v1/payments/intents",
+                payload_b,
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=key_b,
+                **self.student_headers,
+            )
+            self.assertEqual(resp_b.status_code, status.HTTP_201_CREATED)
+            self.assertEqual(resp_b.data["status"], "PENDING")
+            self.assertNotEqual(resp_b.data["intent_id"], resp_a.data["intent_id"])
+            self.assertEqual(len(fake_gateway.create_calls), 2)
+
+            intent_a = PaymentIntentModel.objects.get(id=resp_a.data["intent_id"])
+            intent_b = PaymentIntentModel.objects.get(id=resp_b.data["intent_id"])
+            self.assertEqual(intent_a.status, "EXPIRED")
+            self.assertEqual(intent_b.status, "PENDING")
+            self.assertEqual(PublicInvProduct.objects.get(id=self.product.id).current_stock, 9)
+            self.assertEqual(PublicInvProduct.objects.get(id=coffee_product.id).current_stock, 3)
+            self.assertFalse(PublicMenuItem.objects.get(id=self.second_item.id).is_sold_out)
+
+            # Re-verify TC-05 on replacement intent B
+            replay_b = self.client.post(
+                "/api/v1/payments/intents",
+                payload_b,
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=key_b,
+                **self.student_headers,
+            )
+            self.assertEqual(replay_b.status_code, status.HTTP_200_OK)
+            self.assertEqual(replay_b.data["intent_id"], str(intent_b.id))
+            self.assertEqual(PublicInvProduct.objects.get(id=self.product.id).current_stock, 9)
+
+            # TC-07: Different user checking out at same canteen (slot 12:15) keeps student's Intent B PENDING
+            other_resp = self.client.post(
+                "/api/v1/payments/intents",
+                self._checkout_payload(qty=1, slot="12:15"),
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()),
+                **self.other_student_headers,
+            )
+            self.assertEqual(other_resp.status_code, status.HTTP_201_CREATED)
+            intent_b.refresh_from_db()
+            self.assertEqual(intent_b.status, "PENDING")
+            self.assertEqual(PublicInvProduct.objects.get(id=self.product.id).current_stock, 8)
+
+            # TC-08: Same student checking out at canteen_2 keeps Intent B at canteen_1 PENDING
+            c2_resp = self.client.post(
+                "/api/v1/payments/intents",
+                {
+                    "canteen_id": str(canteen_2_id),
+                    "pickup_slot": "12:00",
+                    "items": [{"menu_item_id": str(c2_item.id), "quantity": 1}],
+                },
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()),
+                **self.student_headers,
+            )
+            self.assertEqual(c2_resp.status_code, status.HTTP_201_CREATED)
+            intent_b.refresh_from_db()
+            self.assertEqual(intent_b.status, "PENDING")
+            self.assertEqual(
+                PaymentIntentModel.objects.get(id=c2_resp.data["intent_id"]).status,
+                "PENDING",
+            )
+            self.assertEqual(PublicInvProduct.objects.get(id=self.product.id).current_stock, 8)
+            self.assertEqual(PublicInvProduct.objects.get(id=c2_product.id).current_stock, 3)
+
+    def test_single_active_intent_expired_terminal_rollback_and_multiple_tc09_to_tc14(
+        self,
+    ) -> None:
+        fake_gateway = _FakePaymentGateway()
+        repo = DjangoPaymentIntentRepository()
+
+        # TC-09: Already expired (expires_at < now) and boundary (expires_at == now) must not expire again
+        expired_past = self._seed_intent_row(
+            user_id=self.student_id,
+            canteen_id=self.canteen_id,
+            status_value="PENDING",
+            expires_at=self.fixed_utc - timedelta(seconds=1),
+            cart_items=[{"menu_item_id": str(self.menu_item.id), "inv_product_id": str(self.product.id), "quantity": 2}],
+        )
+        expired_boundary = self._seed_intent_row(
+            user_id=self.student_id,
+            canteen_id=self.canteen_id,
+            status_value="PENDING",
+            expires_at=self.fixed_utc,
+            cart_items=[{"menu_item_id": str(self.menu_item.id), "inv_product_id": str(self.product.id), "quantity": 2}],
+        )
+
+        # TC-10: Paid and terminal intents with future expiry must remain untouched
+        terminal_rows = [
+            self._seed_intent_row(
+                user_id=self.student_id,
+                canteen_id=self.canteen_id,
+                status_value=st,
+                expires_at=self.fixed_utc + timedelta(minutes=4),
+                cart_items=[{"menu_item_id": str(self.menu_item.id), "inv_product_id": str(self.product.id), "quantity": 1}],
+            )
+            for st in ("PAID", "FAILED", "EXPIRED", "REFUND_REQUIRED", "REFUNDED")
+        ]
+
+        # TR-02 + TC-09 + TC-10: Active-intent query ignores expired, boundary, and terminal rows
+        self.assertEqual(
+            repo.get_active_intents_for_user_canteen(
+                user_id=self.student_id,
+                canteen_id=self.canteen_id,
+                now_utc=self.fixed_utc,
+            ),
+            [],
+        )
+
+        with (
+            patch("application.payments.use_cases.datetime") as mock_dt,
+            patch("interface.v1.payments.views.build_payment_use_cases") as mock_build,
+        ):
+            mock_dt.now.return_value = self.fixed_utc
+            mock_dt.fromisoformat = datetime.fromisoformat
+            mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+            mock_build.side_effect = lambda **kw: real_build_payment_use_cases(
+                gateway=fake_gateway, **kw
+            )
+
+            # New checkout only reserves 1 unit (5 -> 4); none of expired/terminal holds are restored
+            r_fresh = self.client.post(
+                "/api/v1/payments/intents",
+                self._checkout_payload(qty=1, slot="12:15"),
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()),
+                **self.student_headers,
+            )
+            self.assertEqual(r_fresh.status_code, status.HTTP_201_CREATED)
+            self.assertEqual(PublicInvProduct.objects.get(id=self.product.id).current_stock, 4)
+            expired_past.refresh_from_db()
+            expired_boundary.refresh_from_db()
+            self.assertEqual(expired_past.status, "PENDING")
+            self.assertEqual(expired_boundary.status, "PENDING")
+            for row, expected_st in zip(
+                terminal_rows,
+                ("PAID", "FAILED", "EXPIRED", "REFUND_REQUIRED", "REFUNDED"),
+                strict=True,
+            ):
+                row.refresh_from_db()
+                self.assertEqual(row.status, expected_st)
+
+            # TC-14: Seed a second concurrent active intent for same (user, canteen) -> both active intents expire
+            # Note: r_fresh holds 1 Dosa; seed an additional active intent holding 2 Dosas while stock=4.
+            seeded_extra = self._seed_intent_row(
+                user_id=self.student_id,
+                canteen_id=self.canteen_id,
+                status_value="PENDING",
+                expires_at=self.fixed_utc + timedelta(minutes=4),
+                cart_items=[
+                    {
+                        "menu_item_id": str(self.menu_item.id),
+                        "inv_product_id": str(self.product.id),
+                        "quantity": 2,
+                    }
+                ],
+            )
+            r_multi = self.client.post(
+                "/api/v1/payments/intents",
+                self._checkout_payload(qty=1, slot="12:30"),
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()),
+                **self.student_headers,
+            )
+            self.assertEqual(r_multi.status_code, status.HTTP_201_CREATED)
+            seeded_extra.refresh_from_db()
+            fresh_obj = PaymentIntentModel.objects.get(id=r_fresh.data["intent_id"])
+            multi_obj = PaymentIntentModel.objects.get(id=r_multi.data["intent_id"])
+            self.assertEqual(seeded_extra.status, "EXPIRED")
+            self.assertEqual(fresh_obj.status, "EXPIRED")
+            self.assertEqual(multi_obj.status, "PENDING")
+            # Stock: 4 + (1 from r_fresh) + (2 from seeded_extra) - (1 from r_multi) = 6
+            self.assertEqual(PublicInvProduct.objects.get(id=self.product.id).current_stock, 6)
+
+            # Re-expiring an already-EXPIRED intent is idempotent (no double stock restoration)
+            repo.expire_intent_and_release_stock(
+                intent_id=seeded_extra.id,
+                now_utc=self.fixed_utc,
+            )
+            self.assertEqual(PublicInvProduct.objects.get(id=self.product.id).current_stock, 6)
+
+            # Prepare exact sold-out state for rollback tests (TC-11 & TC-12):
+            # Set stock=2, create active intent for qty=2 -> current_stock becomes 0, is_sold_out becomes True.
+            PaymentIntentModel.objects.filter(
+                user_id=self.student_id, canteen_id=self.canteen_id, status="PENDING"
+            ).update(status="EXPIRED")
+            PublicInvProduct.objects.filter(id=self.product.id).update(current_stock=2)
+            PublicMenuItem.objects.filter(id=self.menu_item.id).update(is_sold_out=False)
+
+            r_hold = self.client.post(
+                "/api/v1/payments/intents",
+                self._checkout_payload(qty=2, slot="12:00"),
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()),
+                **self.student_headers,
+            )
+            self.assertEqual(r_hold.status_code, status.HTTP_201_CREATED)
+            self.assertEqual(PublicInvProduct.objects.get(id=self.product.id).current_stock, 0)
+            self.assertTrue(PublicMenuItem.objects.get(id=self.menu_item.id).is_sold_out)
+            gateway_calls_before_failures = len(fake_gateway.create_calls)
+
+            # TC-11: Replacement fails due to insufficient stock (qty=3 > restored 2) -> full rollback
+            r_fail_stock = self.client.post(
+                "/api/v1/payments/intents",
+                self._checkout_payload(qty=3, slot="12:00"),
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()),
+                **self.student_headers,
+            )
+            self.assertEqual(r_fail_stock.status_code, status.HTTP_409_CONFLICT)
+            self.assertEqual(r_fail_stock.data["code"], "INSUFFICIENT_STOCK")
+            hold_obj = PaymentIntentModel.objects.get(id=r_hold.data["intent_id"])
+            self.assertEqual(hold_obj.status, "PENDING")
+            self.assertEqual(PublicInvProduct.objects.get(id=self.product.id).current_stock, 0)
+            self.assertTrue(PublicMenuItem.objects.get(id=self.menu_item.id).is_sold_out)
+            self.assertEqual(len(fake_gateway.create_calls), gateway_calls_before_failures)
+
+            # TC-12: Replacement fails during gateway session creation -> full rollback, old intent stays PENDING
+            fake_gateway.fail_create = GatewayAdapterError(
+                "Zoho Payments timeout",
+                status_code=504,
+                provider="ZOHO_PAY",
+            )
+            r_fail_gw = self.client.post(
+                "/api/v1/payments/intents",
+                self._checkout_payload(qty=1, slot="12:00"),
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()),
+                **self.student_headers,
+            )
+            fake_gateway.fail_create = None
+            self.assertEqual(r_fail_gw.status_code, status.HTTP_502_BAD_GATEWAY)
+            self.assertEqual(r_fail_gw.data["code"], "PAYMENT_GATEWAY_ERROR")
+            hold_obj.refresh_from_db()
+            self.assertEqual(hold_obj.status, "PENDING")
+            self.assertEqual(PublicInvProduct.objects.get(id=self.product.id).current_stock, 0)
+            self.assertTrue(PublicMenuItem.objects.get(id=self.menu_item.id).is_sold_out)
+
+    def test_repository_locking_and_use_case_call_order_tc13(self) -> None:
+        # Verify TR-02 select_for_update usage and Section 13.1 / 13.3 ordering inside UoW:
+        # get_profile_for_checkout(for_update=True) -> get_by_idempotency_key(for_update=True)
+        # -> get_active_intents_for_user_canteen(for_update=True) -> expire_intent_and_release_stock(...)
+        fake_gateway = _FakePaymentGateway()
+        call_trace: list[str] = []
+
+        orig_profile = DjangoPaymentIntentRepository.get_profile_for_checkout
+        orig_idem = DjangoPaymentIntentRepository.get_by_idempotency_key
+        orig_active = DjangoPaymentIntentRepository.get_active_intents_for_user_canteen
+        orig_expire = DjangoPaymentIntentRepository.expire_intent_and_release_stock
+        orig_sfu = QuerySet.select_for_update
+        sfu_calls = 0
+
+        def tracked_profile(repo_self, user_id, *, for_update=False):
+            call_trace.append(f"profile:{for_update}")
+            return orig_profile(repo_self, user_id, for_update=for_update)
+
+        def tracked_idem(repo_self, *, user_id, idempotency_key, for_update=False):
+            call_trace.append(f"idem:{for_update}")
+            return orig_idem(
+                repo_self,
+                user_id=user_id,
+                idempotency_key=idempotency_key,
+                for_update=for_update,
+            )
+
+        def tracked_active(repo_self, user_id, canteen_id, now_utc, *, for_update=False):
+            call_trace.append(f"active:{for_update}")
+            return orig_active(
+                repo_self,
+                user_id=user_id,
+                canteen_id=canteen_id,
+                now_utc=now_utc,
+                for_update=for_update,
+            )
+
+        def tracked_expire(repo_self, *, intent_id, now_utc, target_status="EXPIRED"):
+            call_trace.append(f"expire:{target_status}")
+            return orig_expire(
+                repo_self,
+                intent_id=intent_id,
+                now_utc=now_utc,
+                target_status=target_status,
+            )
+
+        def tracked_sfu(qs_self, *args, **kwargs):
+            nonlocal sfu_calls
+            sfu_calls += 1
+            return orig_sfu(qs_self, *args, **kwargs)
+
+        key_1 = str(uuid.uuid4())
+        key_2 = str(uuid.uuid4())
+
+        with (
+            patch.object(DjangoPaymentIntentRepository, "get_profile_for_checkout", tracked_profile),
+            patch.object(DjangoPaymentIntentRepository, "get_by_idempotency_key", tracked_idem),
+            patch.object(
+                DjangoPaymentIntentRepository,
+                "get_active_intents_for_user_canteen",
+                tracked_active,
+            ),
+            patch.object(
+                DjangoPaymentIntentRepository,
+                "expire_intent_and_release_stock",
+                tracked_expire,
+            ),
+            patch("application.payments.use_cases.datetime") as mock_dt,
+            patch("interface.v1.payments.views.build_payment_use_cases") as mock_build,
+        ):
+            mock_dt.now.return_value = self.fixed_utc
+            mock_dt.fromisoformat = datetime.fromisoformat
+            mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+            mock_build.side_effect = lambda **kw: real_build_payment_use_cases(
+                gateway=fake_gateway, **kw
+            )
+
+            # First checkout
+            r1 = self.client.post(
+                "/api/v1/payments/intents",
+                self._checkout_payload(qty=1, slot="12:00"),
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=key_1,
+                **self.student_headers,
+            )
+            self.assertEqual(r1.status_code, status.HTTP_201_CREATED)
+            self.assertEqual(call_trace, ["profile:True", "idem:True", "active:True"])
+
+            # Exact replay must return before querying or expiring active intents (Section 13.1)
+            call_trace.clear()
+            r1_replay = self.client.post(
+                "/api/v1/payments/intents",
+                self._checkout_payload(qty=1, slot="12:00"),
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=key_1,
+                **self.student_headers,
+            )
+            self.assertEqual(r1_replay.status_code, status.HTTP_200_OK)
+            self.assertEqual(call_trace, ["profile:True", "idem:True"])
+
+            # Replacement checkout acquires profile lock -> idempotency -> active(for_update=True) -> expire(EXPIRED)
+            call_trace.clear()
+            r2 = self.client.post(
+                "/api/v1/payments/intents",
+                self._checkout_payload(qty=2, slot="12:00"),
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=key_2,
+                **self.student_headers,
+            )
+            self.assertEqual(r2.status_code, status.HTTP_201_CREATED)
+            self.assertEqual(
+                call_trace,
+                ["profile:True", "idem:True", "active:True", "expire:EXPIRED"],
+            )
+
+        with patch.object(QuerySet, "select_for_update", tracked_sfu):
+            rows = DjangoPaymentIntentRepository().get_active_intents_for_user_canteen(
+                user_id=self.student_id,
+                canteen_id=self.canteen_id,
+                now_utc=self.fixed_utc,
+                for_update=True,
+            )
+        self.assertEqual(sfu_calls, 1)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(str(rows[0]["id"]), r2.data["intent_id"])
+
 
 @unittest.skipUnless(
     connection.vendor == "postgresql",
@@ -1698,4 +2243,107 @@ class PostgresRealConcurrencyTests(TransactionTestCase):
         self.assertEqual(codes, [201, 409])
         self.assertEqual(PublicInvProduct.objects.get(id=prod.id).current_stock, 0)
         self.assertEqual(PaymentIntentModel.objects.count(), 1)
+        self.assertEqual(PublicOrder.objects.count(), 0)
+
+    def test_postgres_concurrent_replacement_checkouts_same_user_canteen(self) -> None:
+        now = datetime.now(UTC)
+        tenant_id = uuid.uuid4()
+        canteen_id = uuid.uuid4()
+        u1 = uuid.uuid4()
+        PublicTenant.objects.create(
+            id=tenant_id, name="PG Uni 2", slug="pguni2", is_active=True, created_at=now, updated_at=now
+        )
+        PublicTenantSettings.objects.create(id=uuid.uuid4(), tenant_id=tenant_id, display_name="PG Uni 2")
+        PublicCanteen.objects.create(id=canteen_id, tenant_id=tenant_id, name="PG Canteen 2", is_active=True)
+        PublicProfile.objects.create(id=u1, name="U1", role="STUDENT", tenant_id=tenant_id)
+        PublicLunchSlotConfig.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=tenant_id,
+            canteen_id=canteen_id,
+            service_start_time="11:30",
+            service_end_time="14:00",
+            slot_capacities={"12:00": 5, "12:15": 5},
+        )
+        PublicCanteenTaxConfig.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=tenant_id,
+            canteen_id=canteen_id,
+            gst_rate_percent=Decimal("5.00"),
+            is_tax_inclusive=True,
+            gstin="",
+        )
+        prod = PublicInvProduct.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=tenant_id,
+            canteen_id=canteen_id,
+            product_name="PG Concurrent Item",
+            product_type="PREPARED",
+            selling_price=Decimal("50.00"),
+            current_stock=5,
+        )
+        item = PublicMenuItem.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=tenant_id,
+            canteen_id=canteen_id,
+            name="PG Idli",
+            veg_non_veg="VEG",
+            price=Decimal("50.00"),
+            inv_product_id=prod.id,
+        )
+        fake_gateway = _FakePaymentGateway()
+        barrier = threading.Barrier(2)
+
+        def call_checkout(slot: str, idem_key: str):
+            close_old_connections()
+            client = APIClient()
+            headers = {
+                "HTTP_AUTHORIZATION": f"Bearer {_make_jwt(u1)}",
+                "HTTP_X_TENANT_SLUG": "pguni2",
+                "HTTP_IDEMPOTENCY_KEY": idem_key,
+            }
+            barrier.wait(timeout=5)
+            try:
+                return client.post(
+                    "/api/v1/payments/intents",
+                    {
+                        "canteen_id": str(canteen_id),
+                        "pickup_slot": slot,
+                        "items": [{"menu_item_id": str(item.id), "quantity": 1}],
+                    },
+                    format="json",
+                    **headers,
+                )
+            finally:
+                close_old_connections()
+
+        fixed_utc = datetime(2026, 12, 3, 10, 30, tzinfo=IST).astimezone(UTC)
+        with (
+            patch("application.payments.use_cases.datetime") as mock_dt,
+            patch("interface.v1.payments.views.build_payment_use_cases") as mock_build,
+        ):
+            mock_dt.now.return_value = fixed_utc
+            mock_dt.fromisoformat = datetime.fromisoformat
+            mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+            mock_build.side_effect = lambda **kw: real_build_payment_use_cases(
+                gateway=fake_gateway, **kw
+            )
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f1 = pool.submit(call_checkout, "12:00", str(uuid.uuid4()))
+                f2 = pool.submit(call_checkout, "12:15", str(uuid.uuid4()))
+                codes = sorted([f1.result().status_code, f2.result().status_code])
+
+        self.assertEqual(codes, [201, 201])
+        self.assertEqual(
+            PaymentIntentModel.objects.filter(
+                user_id=u1, canteen_id=canteen_id, status="PENDING"
+            ).count(),
+            1,
+        )
+        self.assertEqual(
+            PaymentIntentModel.objects.filter(
+                user_id=u1, canteen_id=canteen_id, status="EXPIRED"
+            ).count(),
+            1,
+        )
+        self.assertEqual(PublicInvProduct.objects.get(id=prod.id).current_stock, 4)
         self.assertEqual(PublicOrder.objects.count(), 0)

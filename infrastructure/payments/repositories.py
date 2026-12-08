@@ -140,6 +140,27 @@ class DjangoPaymentIntentRepository:
         obj = qs.first()
         return _serialize_intent(obj) if obj is not None else None
 
+    def get_active_intents_for_user_canteen(
+        self,
+        user_id: UUID,
+        canteen_id: UUID,
+        now_utc: datetime,
+        *,
+        for_update: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Return unexpired active payment holds for (user_id, canteen_id) in deterministic ID order."""
+        # Post-status-alignment, committed pre-payment holds have status PENDING (PRD: INITIATED).
+        qs = _lock_qs(
+            PaymentIntentModel.objects.filter(
+                user_id=user_id,
+                canteen_id=canteen_id,
+                status=PaymentStatus.PENDING.value,
+                expires_at__gt=now_utc,
+            ).order_by("id"),
+            for_update,
+        )
+        return [_serialize_intent(obj) for obj in qs]
+
     def get_by_id(
         self,
         intent_id: UUID,

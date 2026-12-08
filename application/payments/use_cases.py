@@ -267,6 +267,15 @@ class PaymentIntentRepository(Protocol):
         payment_url: str,
     ) -> dict[str, Any]: ...
 
+    def get_active_intents_for_user_canteen(
+        self,
+        user_id: UUID,
+        canteen_id: UUID,
+        now_utc: datetime,
+        *,
+        for_update: bool = False,
+    ) -> list[dict[str, Any]]: ...
+
     def expire_intent_and_release_stock(
         self,
         *,
@@ -523,6 +532,21 @@ class CreatePaymentIntentUseCase:
             if existing is not None:
                 verify_request_hash(existing["request_hash"], request_hash)
                 return _session_response(existing, is_replay=True)
+
+            # Expire any prior unexpired active hold for this (user, canteen) before
+            # checking slot capacity or reserving replacement stock, within the same UoW.
+            active_intents = self._intent_repo.get_active_intents_for_user_canteen(
+                user_id=cmd.user_id,
+                canteen_id=cmd.canteen_id,
+                now_utc=now_utc,
+                for_update=True,
+            )
+            for active_intent in active_intents:
+                self._intent_repo.expire_intent_and_release_stock(
+                    intent_id=active_intent["id"],
+                    now_utc=now_utc,
+                    target_status=INTENT_STATUS_EXPIRED,
+                )
 
             StrikePolicy.ensure_not_suspended(
                 strike_count=int(profile.get("strike_count", 0)),
