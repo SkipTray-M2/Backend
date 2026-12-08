@@ -313,7 +313,7 @@ def _build_ddl_statements(is_postgres: bool) -> list[str]:
         CREATE TABLE IF NOT EXISTS admin_provisioning_audit_log (
             id {uuid_type} PRIMARY KEY,
             tenant_id {uuid_type} NOT NULL,
-            actor_id {uuid_type} NOT NULL,
+            actor_id {uuid_type} NULL,
             target_user_id {uuid_type} NULL,
             canteen_id {uuid_type} NULL,
             action TEXT NOT NULL,

@@ -315,7 +315,7 @@ class PublicUserDevice(models.Model):
 class PublicAdminProvisioningAuditLog(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4)
     tenant_id = models.UUIDField()
-    actor_id = models.UUIDField()
+    actor_id = models.UUIDField(null=True, blank=True)
     target_user_id = models.UUIDField(null=True, blank=True)
     canteen_id = models.UUIDField(null=True, blank=True)
     action = models.CharField(max_length=64)

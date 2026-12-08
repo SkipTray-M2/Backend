@@ -186,7 +186,7 @@ def build_use_cases(auth_gateway=None, push_gateway=None):
         "uni_list_canteens": ListCanteensUseCase(canteen_repo),
         "uni_create_canteen": CreateCanteenUseCase(DjangoUnitOfWork, canteen_repo, audit_repo),
         "uni_update_canteen": UpdateCanteenUseCase(DjangoUnitOfWork, canteen_repo, audit_repo),
-        "uni_delete_canteen": DeleteCanteenUseCase(DjangoUnitOfWork, canteen_repo, audit_repo),
+        "uni_delete_canteen": DeleteCanteenUseCase(DjangoUnitOfWork, canteen_repo, audit_repo, gateway),
         "uni_complete_password_setup": CompleteFirstLoginPasswordSetupUseCase(
             DjangoUnitOfWork,
             account_repo,

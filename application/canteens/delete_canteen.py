@@ -7,7 +7,7 @@ from typing import Callable
 from uuid import UUID
 
 from application.common.uow import UnitOfWork
-from application.ports import AuditLogRepository, CanteenRepository
+from application.ports import AuditLogRepository, CanteenRepository, SupabaseAuthGateway
 from application.tenants.resolve_tenant import verify_tenant_access
 from domain.accounts.policies import verify_uni_admin_access
 from domain.common.exceptions import (
@@ -28,17 +28,19 @@ class DeleteCanteenCommand:
 
 
 class DeleteCanteenUseCase:
-    """Delete a canteen only when zero active orders remain."""
+    """Delete a canteen and its assigned staff/admin accounts when zero active orders remain."""
 
     def __init__(
         self,
         uow_factory: Callable[[], UnitOfWork],
         canteen_repo: CanteenRepository,
         audit_repo: AuditLogRepository,
+        auth_gateway: SupabaseAuthGateway | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._canteen_repo = canteen_repo
         self._audit_repo = audit_repo
+        self._auth_gateway = auth_gateway
 
     def execute(self, cmd: DeleteCanteenCommand) -> None:
         verify_uni_admin_access(cmd.actor_role)
@@ -47,6 +49,7 @@ class DeleteCanteenUseCase:
             resolved_tenant_id=cmd.resolved_tenant_id,
         )
 
+        deleted_user_ids: list[UUID] = []
         with self._uow_factory():
             canteen = self._canteen_repo.get_by_id(cmd.canteen_id, for_update=True)
             if canteen is None:
@@ -58,6 +61,7 @@ class DeleteCanteenUseCase:
             if active_count > 0:
                 raise ActiveOrdersExistException(active_count, resource="canteen")
 
+            deleted_user_ids = self._canteen_repo.list_canteen_user_ids(cmd.canteen_id)
             self._canteen_repo.delete_canteen(cmd.canteen_id)
             self._audit_repo.record_provisioning_event(
                 tenant_id=cmd.resolved_tenant_id,
@@ -65,5 +69,18 @@ class DeleteCanteenUseCase:
                 action="CANTEEN_DELETED",
                 canteen_id=None,
                 ip_address=cmd.ip_address,
-                metadata={"name": canteen["name"], "canteen_id": str(cmd.canteen_id)},
+                metadata={
+                    "name": canteen["name"],
+                    "canteen_id": str(cmd.canteen_id),
+                    "cascade_deleted_users_count": len(deleted_user_ids),
+                },
             )
+
+        # Best-effort Supabase Auth cleanup after DB transaction commits.
+        if self._auth_gateway is not None:
+            for user_id in deleted_user_ids:
+                try:
+                    self._auth_gateway.delete_user(user_id)
+                except Exception:
+                    # Non-fatal after DB teardown; logged in gateway.
+                    continue

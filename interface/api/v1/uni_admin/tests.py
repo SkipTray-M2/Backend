@@ -295,6 +295,34 @@ class UniversityGovernancePRD4BTests(APITestCase):
             tenant_id=self.tenant.id,
             canteen_id=canteen_id,
         )
+        staff_id = uuid.uuid4()
+        PublicProfile.objects.create(
+            id=staff_id,
+            name="Counter Staff",
+            role="STAFF",
+            tenant_id=self.tenant.id,
+            canteen_id=canteen_id,
+        )
+        unrelated_staff_id = uuid.uuid4()
+        PublicProfile.objects.create(
+            id=unrelated_staff_id,
+            name="Other Canteen Staff",
+            role="STAFF",
+            tenant_id=self.tenant.id,
+            canteen_id=uuid.uuid4(),
+        )
+        staff_prov_log_id = uuid.uuid4()
+        PublicAdminProvisioningAuditLog.objects.create(
+            id=staff_prov_log_id,
+            tenant_id=self.tenant.id,
+            actor_id=canteen_admin_id,
+            target_user_id=staff_id,
+            canteen_id=canteen_id,
+            action="STAFF_PROVISIONED",
+            target_role="STAFF",
+            metadata={"staff_name": "Counter Staff"},
+            created_at=datetime.now(dt_timezone.utc),
+        )
         ca_token = _make_jwt(canteen_admin_id, "mgr@anna.edu")
         PublicOrder.objects.filter(id=order_id).update(status="COLLECTED")
 
@@ -306,13 +334,26 @@ class UniversityGovernancePRD4BTests(APITestCase):
         self.assertEqual(blocked_item_del.status_code, status.HTTP_409_CONFLICT)
         self.assertEqual(blocked_item_del.data["code"], "MENU_ITEM_IN_USE")
 
-        ok_del = self.client.delete(
-            f"/api/v1/canteens/{canteen_id}",
-            **self._auth(self.uni_token),
-        )
+        with patch("infrastructure.supabase.client.SupabaseAdminClient.delete_user") as mock_del_user:
+            ok_del = self.client.delete(
+                f"/api/v1/canteens/{canteen_id}",
+                **self._auth(self.uni_token),
+            )
         self.assertEqual(ok_del.status_code, status.HTTP_204_NO_CONTENT)
         self.assertFalse(PublicCanteen.objects.filter(id=canteen_id).exists())
         self.assertFalse(PublicMenuItem.objects.filter(id=menu_item.id).exists())
+        self.assertFalse(PublicProfile.objects.filter(id=canteen_admin_id).exists())
+        self.assertFalse(PublicProfile.objects.filter(id=staff_id).exists())
+        self.assertTrue(PublicProfile.objects.filter(id=unrelated_staff_id).exists())
+        self.assertTrue(PublicProfile.objects.filter(id=self.student_id).exists())
+        self.assertEqual(
+            {call.args[0] for call in mock_del_user.call_args_list},
+            {canteen_admin_id, staff_id},
+        )
+        preserved_log = PublicAdminProvisioningAuditLog.objects.get(id=staff_prov_log_id)
+        self.assertIsNone(preserved_log.actor_id)
+        self.assertIsNone(preserved_log.target_user_id)
+        self.assertIsNone(preserved_log.canteen_id)
 
     def test_first_login_password_setup_and_provision_canteen_admin(self):
         # Set must_change_password=True on uni_admin

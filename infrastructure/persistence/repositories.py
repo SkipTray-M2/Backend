@@ -878,8 +878,16 @@ class DjangoCanteenRepository:
             status__in=ACTIVE_ORDER_STATUSES,
         ).count()
 
+    def list_canteen_user_ids(self, canteen_id: UUID) -> list[UUID]:
+        return list(
+            PublicProfile.objects.filter(
+                canteen_id=canteen_id,
+                role__in=[CANTEEN_ADMIN_ROLE, STAFF_ROLE],
+            ).values_list("id", flat=True)
+        )
+
     def delete_canteen(self, canteen_id: UUID) -> None:
-        """FK-safe teardown across canteen-scoped tables after active-order guard."""
+        """FK-safe teardown across canteen-scoped tables and associated admin/staff accounts."""
         existing_tables = set(connection.introspection.table_names())
         cid = canteen_id.hex if connection.vendor == "sqlite" else str(canteen_id)
         teardown_steps: tuple[tuple[str, str], ...] = (
@@ -908,6 +916,10 @@ class DjangoCanteenRepository:
             ),
             ("orders", "DELETE FROM orders WHERE canteen_id = %s"),
             ("user_favorites", "DELETE FROM user_favorites WHERE canteen_id = %s"),
+            (
+                "user_favorites",
+                "DELETE FROM user_favorites WHERE user_id IN (SELECT id FROM profiles WHERE canteen_id = %s AND role IN ('CANTEEN_ADMIN', 'STAFF'))",
+            ),
             ("menu_items", "DELETE FROM menu_items WHERE canteen_id = %s"),
             ("inv_transactions", "DELETE FROM inv_transactions WHERE canteen_id = %s"),
             (
@@ -922,7 +934,25 @@ class DjangoCanteenRepository:
             ("canteen_tax_configs", "DELETE FROM canteen_tax_configs WHERE canteen_id = %s"),
             (
                 "admin_provisioning_audit_log",
+                "UPDATE admin_provisioning_audit_log SET actor_id = NULL "
+                "WHERE actor_id IN (SELECT id FROM profiles WHERE canteen_id = %s AND role IN ('CANTEEN_ADMIN', 'STAFF'))",
+            ),
+            (
+                "admin_provisioning_audit_log",
+                "UPDATE admin_provisioning_audit_log SET target_user_id = NULL "
+                "WHERE target_user_id IN (SELECT id FROM profiles WHERE canteen_id = %s AND role IN ('CANTEEN_ADMIN', 'STAFF'))",
+            ),
+            (
+                "admin_provisioning_audit_log",
                 "UPDATE admin_provisioning_audit_log SET canteen_id = NULL WHERE canteen_id = %s",
+            ),
+            (
+                "user_devices",
+                "DELETE FROM user_devices WHERE user_id IN (SELECT id FROM profiles WHERE canteen_id = %s AND role IN ('CANTEEN_ADMIN', 'STAFF'))",
+            ),
+            (
+                "profiles",
+                "DELETE FROM profiles WHERE canteen_id = %s AND role IN ('CANTEEN_ADMIN', 'STAFF')",
             ),
             ("profiles", "UPDATE profiles SET canteen_id = NULL WHERE canteen_id = %s"),
             ("canteens", "DELETE FROM canteens WHERE id = %s"),
