@@ -10,6 +10,7 @@ import uuid
 
 from django.db import transaction
 from django.db.models import Count, F
+from django.utils import timezone
 
 from domain.canteens.scheduling import IST
 from domain.tenants.entities import ACTIVE_ORDER_STATUSES
