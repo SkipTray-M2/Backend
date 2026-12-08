@@ -1886,3 +1886,273 @@ class OrderPromotionWebhookAndPollingTests(APITestCase):
         self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
         intent = PaymentIntentModel.objects.get(id=resp.data["intent_id"])
         self.assertEqual(intent.expires_at, self.fixed_utc + timedelta(seconds=600))
+
+    def test_is_takeaway_serializer_validation_and_defaults(self) -> None:
+        from interface.v1.payments.serializers import CreatePaymentIntentSerializer
+
+        base_payload = {
+            "canteen_id": str(self.canteen_id),
+            "pickup_slot": "12:00",
+            "items": [{"menu_item_id": str(self.menu_item.id), "quantity": 1}],
+        }
+
+        s_default = CreatePaymentIntentSerializer(data=base_payload)
+        self.assertTrue(s_default.is_valid(), s_default.errors)
+        self.assertIs(s_default.validated_data["is_takeaway"], False)
+
+        s_true = CreatePaymentIntentSerializer(data={**base_payload, "is_takeaway": True})
+        self.assertTrue(s_true.is_valid(), s_true.errors)
+        self.assertIs(s_true.validated_data["is_takeaway"], True)
+
+        s_false = CreatePaymentIntentSerializer(data={**base_payload, "is_takeaway": False})
+        self.assertTrue(s_false.is_valid(), s_false.errors)
+        self.assertIs(s_false.validated_data["is_takeaway"], False)
+
+        for invalid_val in ("not-a-bool", 12345, None, ["true"]):
+            s_bad = CreatePaymentIntentSerializer(
+                data={**base_payload, "is_takeaway": invalid_val}
+            )
+            self.assertFalse(s_bad.is_valid())
+            self.assertIn("is_takeaway", s_bad.errors)
+
+    def test_is_takeaway_canonical_request_hash_and_idempotency(self) -> None:
+        from application.payments.use_cases import compute_request_hash
+
+        sorted_items = [(self.menu_item.id, 1)]
+        h_default = compute_request_hash(
+            canteen_id=self.canteen_id,
+            pickup_slot="12:00",
+            sorted_items=sorted_items,
+        )
+        h_false = compute_request_hash(
+            canteen_id=self.canteen_id,
+            pickup_slot="12:00",
+            sorted_items=sorted_items,
+            is_takeaway=False,
+        )
+        h_true = compute_request_hash(
+            canteen_id=self.canteen_id,
+            pickup_slot="12:00",
+            sorted_items=sorted_items,
+            is_takeaway=True,
+        )
+        self.assertEqual(h_default, h_false)
+        self.assertNotEqual(h_false, h_true)
+
+        fake_gateway = _FakePaymentGateway()
+        idem_key = str(uuid.uuid4())
+        with (
+            patch("application.payments.use_cases.datetime") as mock_dt,
+            patch("interface.v1.payments.views.build_payment_use_cases") as mock_build,
+        ):
+            mock_dt.now.return_value = self.fixed_utc
+            mock_dt.fromisoformat = datetime.fromisoformat
+            mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+            mock_build.side_effect = lambda **kw: real_build_payment_use_cases(
+                gateway=fake_gateway, **kw
+            )
+
+            # Create with omitted is_takeaway (normalizes to False)
+            r1 = self.client.post(
+                "/api/v1/payments/intents",
+                {
+                    "canteen_id": str(self.canteen_id),
+                    "pickup_slot": "12:00",
+                    "items": [{"menu_item_id": str(self.menu_item.id), "quantity": 1}],
+                },
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=idem_key,
+                **self.student_headers,
+            )
+            self.assertEqual(r1.status_code, status.HTTP_201_CREATED)
+
+            # Replay with explicit is_takeaway=False succeeds idempotently
+            r_replay = self.client.post(
+                "/api/v1/payments/intents",
+                {
+                    "canteen_id": str(self.canteen_id),
+                    "pickup_slot": "12:00",
+                    "is_takeaway": False,
+                    "items": [{"menu_item_id": str(self.menu_item.id), "quantity": 1}],
+                },
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=idem_key,
+                **self.student_headers,
+            )
+            self.assertEqual(r_replay.status_code, status.HTTP_200_OK)
+            self.assertEqual(r_replay.data["intent_id"], r1.data["intent_id"])
+
+            # Reusing same Idempotency-Key with is_takeaway=True triggers 409 conflict
+            r_conflict = self.client.post(
+                "/api/v1/payments/intents",
+                {
+                    "canteen_id": str(self.canteen_id),
+                    "pickup_slot": "12:00",
+                    "is_takeaway": True,
+                    "items": [{"menu_item_id": str(self.menu_item.id), "quantity": 1}],
+                },
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=idem_key,
+                **self.student_headers,
+            )
+            self.assertEqual(r_conflict.status_code, status.HTTP_409_CONFLICT)
+            self.assertEqual(r_conflict.data["code"], "IDEMPOTENCY_KEY_REUSED")
+
+    def test_is_takeaway_snapshot_promotion_and_kitchen_queue_via_webhook_and_polling(
+        self,
+    ) -> None:
+        from infrastructure.persistence.repositories import DjangoOrderRepository
+
+        fake_gateway = _FakePaymentGateway()
+        with (
+            patch("application.payments.use_cases.datetime") as mock_dt,
+            patch("interface.v1.payments.views.build_payment_use_cases") as mock_build,
+        ):
+            mock_dt.now.return_value = self.fixed_utc
+            mock_dt.fromisoformat = datetime.fromisoformat
+            mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+            mock_build.side_effect = lambda **kw: real_build_payment_use_cases(
+                gateway=fake_gateway, **kw
+            )
+
+            # 1) Takeaway intent -> promoted via webhook -> kitchen queue shows is_takeaway=True
+            r_takeaway = self.client.post(
+                "/api/v1/payments/intents",
+                {
+                    "canteen_id": str(self.canteen_id),
+                    "pickup_slot": "12:00",
+                    "is_takeaway": True,
+                    "items": [{"menu_item_id": str(self.menu_item.id), "quantity": 1}],
+                },
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()),
+                **self.student_headers,
+            )
+            self.assertEqual(r_takeaway.status_code, status.HTTP_201_CREATED)
+            intent_takeaway = PaymentIntentModel.objects.get(id=r_takeaway.data["intent_id"])
+            self.assertIs(intent_takeaway.cart_snapshot["is_takeaway"], True)
+            self.assertIn("items", intent_takeaway.cart_snapshot)
+            self.assertIn("total_amount_paise", intent_takeaway.cart_snapshot)
+
+            # 2) Dine-in intent (is_takeaway=False) -> promoted via polling
+            r_dinein = self.client.post(
+                "/api/v1/payments/intents",
+                {
+                    "canteen_id": str(self.canteen_id),
+                    "pickup_slot": "12:15",
+                    "is_takeaway": False,
+                    "items": [{"menu_item_id": str(self.menu_item.id), "quantity": 1}],
+                },
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()),
+                **self.student_headers,
+            )
+            self.assertEqual(r_dinein.status_code, status.HTTP_201_CREATED)
+            intent_dinein = PaymentIntentModel.objects.get(id=r_dinein.data["intent_id"])
+            self.assertIs(intent_dinein.cart_snapshot["is_takeaway"], False)
+
+        # Promote takeaway intent via webhook
+        wh_resp = self._post_webhook(
+            {
+                "event_id": "evt_takeaway_wh",
+                "event_type": "payment_succeeded",
+                "event_object": {
+                    "payment": {
+                        "payment_id": "zp_tx_takeaway_1",
+                        "reference_id": intent_takeaway.provider_order_id,
+                        "amount": "40.00",
+                        "status": "succeeded",
+                    }
+                },
+            }
+        )
+        self.assertEqual(wh_resp.status_code, status.HTTP_200_OK)
+        order_takeaway = PublicOrder.objects.get(id=wh_resp.data["order_id"])
+        self.assertIs(order_takeaway.is_takeaway, True)
+
+        # Promote dine-in intent via polling
+        fake_gateway.status_by_order[intent_dinein.provider_order_id] = GatewayStatusResult(
+            provider_order_id=intent_dinein.provider_order_id,
+            raw_status="PAID",
+            is_paid=True,
+            paid_amount_paise=4000,
+            currency="INR",
+            transaction_reference_number="zp_tx_dinein_1",
+        )
+        with (
+            patch("application.payments.use_cases.datetime") as mock_dt,
+            patch("interface.v1.payments.views.build_payment_use_cases") as mock_build,
+        ):
+            mock_dt.now.return_value = self.fixed_utc + timedelta(minutes=1)
+            mock_dt.fromisoformat = datetime.fromisoformat
+            mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+            mock_build.side_effect = lambda **kw: real_build_payment_use_cases(
+                gateway=fake_gateway, **kw
+            )
+            poll_resp = self.client.get(
+                f"/api/v1/payments/intents/{intent_dinein.id}/status",
+                **self.student_headers,
+            )
+        self.assertEqual(poll_resp.status_code, status.HTTP_200_OK)
+        order_dinein = PublicOrder.objects.get(id=poll_resp.data["order_id"])
+        self.assertIs(order_dinein.is_takeaway, False)
+
+        # Verify legacy snapshot without is_takeaway defaults to False on promotion
+        with (
+            patch("application.payments.use_cases.datetime") as mock_dt,
+            patch("interface.v1.payments.views.build_payment_use_cases") as mock_build,
+        ):
+            mock_dt.now.return_value = self.fixed_utc
+            mock_dt.fromisoformat = datetime.fromisoformat
+            mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+            mock_build.side_effect = lambda **kw: real_build_payment_use_cases(
+                gateway=fake_gateway, **kw
+            )
+            r_legacy = self.client.post(
+                "/api/v1/payments/intents",
+                {
+                    "canteen_id": str(self.canteen_id),
+                    "pickup_slot": "12:30",
+                    "items": [{"menu_item_id": str(self.menu_item.id), "quantity": 1}],
+                },
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()),
+                **self.student_headers,
+            )
+        self.assertEqual(r_legacy.status_code, status.HTTP_201_CREATED)
+        intent_legacy = PaymentIntentModel.objects.get(id=r_legacy.data["intent_id"])
+        legacy_snap = dict(intent_legacy.cart_snapshot)
+        legacy_snap.pop("is_takeaway", None)
+        intent_legacy.cart_snapshot = legacy_snap
+        intent_legacy.save(update_fields=["cart_snapshot"])
+
+        wh_legacy = self._post_webhook(
+            {
+                "event_id": "evt_legacy_wh",
+                "event_type": "payment_succeeded",
+                "event_object": {
+                    "payment": {
+                        "payment_id": "zp_tx_legacy_1",
+                        "reference_id": intent_legacy.provider_order_id,
+                        "amount": "40.00",
+                        "status": "succeeded",
+                    }
+                },
+            }
+        )
+        self.assertEqual(wh_legacy.status_code, status.HTTP_200_OK)
+        order_legacy = PublicOrder.objects.get(id=wh_legacy.data["order_id"])
+        self.assertIs(order_legacy.is_takeaway, False)
+
+        # Verify kitchen queue exposes is_takeaway for each promoted order
+        kitchen_cards = {
+            card["id"]: card
+            for card in DjangoOrderRepository().list_kitchen_queue_orders(
+                tenant_id=self.tenant_id,
+                canteen_id=self.canteen_id,
+                statuses=("PLACED",),
+            )
+        }
+        self.assertIs(kitchen_cards[order_takeaway.id]["is_takeaway"], True)
+        self.assertIs(kitchen_cards[order_dinein.id]["is_takeaway"], False)
+        self.assertIs(kitchen_cards[order_legacy.id]["is_takeaway"], False)

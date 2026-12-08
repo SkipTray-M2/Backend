@@ -163,6 +163,7 @@ class CreatePaymentIntentCommand:
     items: list[PaymentIntentItemInput]
     provider: str = "ZOHO_PAY"
     customer_phone: str = "9999999999"
+    is_takeaway: bool = False
     now_utc: datetime | None = None
 
 
@@ -341,11 +342,13 @@ def compute_request_hash(
     canteen_id: UUID,
     pickup_slot: str,
     sorted_items: list[tuple[UUID, int]],
+    is_takeaway: bool = False,
 ) -> str:
-    """Compute canonical SHA-256 hash of (canteen_id, pickup_slot, sorted_items)."""
+    """Compute canonical SHA-256 hash of (canteen_id, pickup_slot, is_takeaway, sorted_items)."""
     canonical_payload = {
         "canteen_id": str(canteen_id),
         "pickup_slot": pickup_slot,
+        "is_takeaway": bool(is_takeaway),
         "items": [
             {"menu_item_id": str(menu_item_id), "quantity": int(quantity)}
             for menu_item_id, quantity in sorted_items
@@ -526,6 +529,8 @@ class CreatePaymentIntentUseCase:
         now_utc = _ensure_utc(cmd.now_utc or datetime.now(timezone.utc))
         now_ist = now_utc.astimezone(IST)
 
+        is_takeaway = bool(cmd.is_takeaway)
+
         # Normalize ISO timestamps to UTC before hashing while preserving slot labels as-is.
         canonical_slot_for_hash, _, _ = _parse_pickup_slot(
             cmd.pickup_slot,
@@ -536,6 +541,7 @@ class CreatePaymentIntentUseCase:
             canteen_id=cmd.canteen_id,
             pickup_slot=canonical_slot_for_hash,
             sorted_items=sorted_items,
+            is_takeaway=is_takeaway,
         )
 
         with self._uow_factory():
@@ -755,7 +761,7 @@ class CreatePaymentIntentUseCase:
                     "total_tax_paise": _to_paise(total_tax),
                     "total_amount_paise": amount_paise,
                     "prep_time_minutes": prep_minutes,
-                    "is_takeaway": False,
+                    "is_takeaway": is_takeaway,
                 },
                 pickup_slot=target_ready_utc,
                 amount_paise=amount_paise,
