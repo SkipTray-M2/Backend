@@ -1351,6 +1351,7 @@ def _serialize_order(obj: PublicOrder, items: list[PublicOrderItem]) -> dict[str
         "tenant_id": obj.tenant_id,
         "canteen_id": obj.canteen_id,
         "user_id": obj.user_id,
+        "payment_id": obj.payment_id,
         "order_number": obj.order_number,
         "status": obj.status,
         "pickup_time": obj.pickup_time,
@@ -1511,6 +1512,7 @@ class DjangoInventoryRepository:
         quantity: int,
         notes: str,
         created_by: UUID,
+        reference_id: UUID | None = None,
     ) -> dict[str, Any]:
         obj = PublicInvTransaction.objects.create(
             id=uuid.uuid4(),
@@ -1519,6 +1521,7 @@ class DjangoInventoryRepository:
             product_id=product_id,
             transaction_type=transaction_type,
             quantity=quantity,
+            reference_id=reference_id,
             notes=notes,
             created_by=created_by,
             created_at=timezone.now(),
@@ -1528,6 +1531,7 @@ class DjangoInventoryRepository:
             "product_id": obj.product_id,
             "transaction_type": obj.transaction_type,
             "quantity": obj.quantity,
+            "reference_id": obj.reference_id,
             "notes": obj.notes,
             "created_by": obj.created_by,
             "created_at": obj.created_at,
@@ -1878,6 +1882,7 @@ class DjangoOrderRepository:
         total_tax_amount: Decimal,
         total_amount: Decimal,
         items: list[dict[str, Any]],
+        payment_id: UUID | None = None,
     ) -> dict[str, Any]:
         now = timezone.now()
         order = PublicOrder.objects.create(
@@ -1885,6 +1890,7 @@ class DjangoOrderRepository:
             tenant_id=tenant_id,
             canteen_id=canteen_id,
             user_id=user_id,
+            payment_id=payment_id,
             order_number=order_number,
             status="PLACED",
             pickup_time=pickup_time,

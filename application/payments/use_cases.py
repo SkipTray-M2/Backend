@@ -21,19 +21,28 @@ from application.payments.ports import (
     GatewayStatusResult,
     PaymentGatewayPort,
 )
+from application.ports import (
+    InventoryRepository,
+    NotificationRepository,
+    OrderRepository,
+    PushNotificationGateway,
+)
 from domain.accounts.policies import StrikePolicy
 from domain.canteens.entities import apply_stock_movement
-from domain.canteens.scheduling import IST, calculate_order_schedule
+from domain.canteens.scheduling import IST, calculate_order_schedule, compute_prep_minutes
 from domain.common.exceptions import (
     ConflictDomainException,
     DomainException,
     ForbiddenDomainException,
     ItemSoldOutException,
     NotFoundDomainException,
+    UnauthorizedDomainException,
     ValidationDomainException,
 )
+from domain.payments.webhook_security import verify_zoho_signature
 
 HOLD_TTL_MINUTES = 5
+HOLD_TTL_SECONDS = HOLD_TTL_MINUTES * 60
 VALID_PROVIDERS: frozenset[str] = frozenset({"ZOHO_PAY"})
 
 INTENT_STATUS_INITIATED = "INITIATED"
@@ -46,6 +55,48 @@ TERMINAL_GATEWAY_FAILURE_STATUSES: frozenset[str] = frozenset(
     {"FAILED", "CANCELLED", "CANCELED", "TERMINATED", "USER_DROPPED", "VOID"}
 )
 TERMINAL_GATEWAY_EXPIRED_STATUSES: frozenset[str] = frozenset({"EXPIRED"})
+
+_WEBHOOK_PAID_STATUSES: frozenset[str] = frozenset({"PAID", "SUCCEEDED", "CAPTURED", "COMPLETED"})
+_WEBHOOK_SUCCESS_EVENTS: frozenset[str] = frozenset(
+    {
+        "PAYMENT_SUCCEEDED",
+        "PAYMENT.SUCCEEDED",
+        "PAYMENT_CAPTURED",
+        "PAYMENT.CAPTURED",
+        "PAYMENT_SUCCESS",
+        "PAYMENT.SUCCESS",
+        "PAYMENTS_SESSION.PAID",
+        "PAYMENT_SESSION.PAID",
+        "PAYMENT_LINK.PAID",
+        "PAID",
+        "SUCCEEDED",
+        "CAPTURED",
+        "COMPLETED",
+    }
+)
+_WEBHOOK_FAILURE_EVENTS: frozenset[str] = frozenset(
+    {
+        "PAYMENT_FAILED",
+        "PAYMENT.FAILED",
+        "PAYMENT_CANCELLED",
+        "PAYMENT.CANCELLED",
+        "PAYMENT_CANCELED",
+        "PAYMENT.CANCELED",
+        "FAILED",
+        "CANCELLED",
+        "CANCELED",
+    }
+)
+_WEBHOOK_EXPIRED_EVENTS: frozenset[str] = frozenset(
+    {
+        "PAYMENT_EXPIRED",
+        "PAYMENT.EXPIRED",
+        "PAYMENTS_SESSION.EXPIRED",
+        "PAYMENT_SESSION.EXPIRED",
+        "PAYMENT_LINK.EXPIRED",
+        "EXPIRED",
+    }
+)
 
 
 class IdempotencyMismatchError(ConflictDomainException):
@@ -130,6 +181,20 @@ class PaymentIntentRepository(Protocol):
     def get_by_id(
         self,
         intent_id: UUID,
+        *,
+        for_update: bool = False,
+    ) -> dict[str, Any] | None: ...
+
+    def get_by_provider_order_id(
+        self,
+        provider_order_id: str,
+        *,
+        for_update: bool = False,
+    ) -> dict[str, Any] | None: ...
+
+    def get_by_payment_session_id(
+        self,
+        payment_session_id: str,
         *,
         for_update: bool = False,
     ) -> dict[str, Any] | None: ...
@@ -220,6 +285,40 @@ class PaymentIntentRepository(Protocol):
         intent_id: UUID,
         status: str,
         order_id: UUID | None = None,
+        paid_at: datetime | None = None,
+        transaction_reference_number: str | None = None,
+    ) -> dict[str, Any] | None: ...
+
+    def has_inventory_transactions_for_order(self, order_id: UUID) -> bool: ...
+
+    def record_paid_payment(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: UUID,
+        provider_order_id: str,
+        provider_payment_id: str | None,
+        amount: Decimal,
+        now_utc: datetime,
+    ) -> UUID | None: ...
+
+    def get_webhook_event(
+        self,
+        *,
+        provider: str,
+        provider_event_id: str,
+    ) -> dict[str, Any] | None: ...
+
+    def record_webhook_event(
+        self,
+        *,
+        provider: str,
+        provider_event_id: str,
+        provider_order_id: str,
+        event_type: str,
+        raw_payload: dict[str, Any],
+        signature_valid: bool,
+        processed_at: datetime | None,
     ) -> dict[str, Any] | None: ...
 
 
@@ -387,10 +486,13 @@ class CreatePaymentIntentUseCase:
         uow_factory: Callable[[], UnitOfWork],
         intent_repo: PaymentIntentRepository,
         gateway: PaymentGatewayPort | dict[str, PaymentGatewayPort],
+        *,
+        hold_ttl_seconds: int = HOLD_TTL_SECONDS,
     ) -> None:
         self._uow_factory = uow_factory
         self._intent_repo = intent_repo
         self._gateway = gateway
+        self._hold_ttl_seconds = max(1, int(hold_ttl_seconds))
 
     def execute(self, cmd: CreatePaymentIntentCommand) -> dict[str, Any]:
         if not cmd.items:
@@ -522,7 +624,7 @@ class CreatePaymentIntentUseCase:
                 now_utc=now_utc,
             )
             total_qty = sum(aggregated_qty.values())
-            target_ready_utc, _ = calculate_order_schedule(
+            target_ready_utc, prep_minutes = calculate_order_schedule(
                 config=config,
                 requested_slot_label=slot_label,
                 target_date=target_date,
@@ -608,6 +710,7 @@ class CreatePaymentIntentUseCase:
                         "quantity": qty,
                         "unit_price_paise": _to_paise(unit_price),
                         "line_amount_paise": _to_paise(line_amount),
+                        "gst_rate_percent": str(rate),
                     }
                 )
 
@@ -636,7 +739,7 @@ class CreatePaymentIntentUseCase:
                     extra={"provider": exc.provider or provider},
                 ) from exc
 
-            expires_at = now_utc + timedelta(minutes=HOLD_TTL_MINUTES)
+            expires_at = now_utc + timedelta(seconds=self._hold_ttl_seconds)
             created = self._intent_repo.create_intent(
                 intent_id=intent_id,
                 tenant_id=cmd.tenant_id,
@@ -648,6 +751,11 @@ class CreatePaymentIntentUseCase:
                     "items": snapshot_items,
                     "slot_label": slot_label,
                     "target_date": target_date.isoformat(),
+                    "subtotal_paise": _to_paise(subtotal),
+                    "total_tax_paise": _to_paise(total_tax),
+                    "total_amount_paise": amount_paise,
+                    "prep_time_minutes": prep_minutes,
+                    "is_takeaway": False,
                 },
                 pickup_slot=target_ready_utc,
                 amount_paise=amount_paise,
@@ -663,8 +771,687 @@ class CreatePaymentIntentUseCase:
             return _session_response(created, is_replay=False)
 
 
+@dataclass(frozen=True)
+class PromotePaymentIntentCommand:
+    """Input command for PromotePaymentIntentToOrderUseCase."""
+
+    intent_id: UUID
+    transaction_reference_number: str | None = None
+    paid_at: datetime | None = None
+    paid_amount_paise: int | None = None
+    now_utc: datetime | None = None
+
+
+class PromotePaymentIntentToOrderUseCase:
+    """
+    Shared atomic operation promoting a paid PaymentIntent into a PLACED order.
+
+    Acquires an exclusive row lock on the PaymentIntent inside transaction.atomic()
+    before checking state, finalizes held inventory via `inv_transactions` SALE rows,
+    creates the PAID payment and PLACED PublicOrder + PublicOrderItems, and transitions
+    the PaymentIntent with `paid_at`, `transaction_reference_number`, and `order_id`.
+    """
+
+    def __init__(
+        self,
+        *,
+        uow_factory: Callable[[], UnitOfWork],
+        intent_repo: PaymentIntentRepository,
+        order_repo: OrderRepository,
+        inventory_repo: InventoryRepository,
+        notification_repo: NotificationRepository | None = None,
+        push_gateway: PushNotificationGateway | None = None,
+    ) -> None:
+        self._uow_factory = uow_factory
+        self._intent_repo = intent_repo
+        self._order_repo = order_repo
+        self._inventory_repo = inventory_repo
+        self._notification_repo = notification_repo
+        self._push_gateway = push_gateway
+
+    def dispatch_push_notification(self, push_payload: dict[str, Any] | None) -> None:
+        """Send an order-placed push notification outside active DB transactions."""
+        if (
+            push_payload is None
+            or self._notification_repo is None
+            or self._push_gateway is None
+        ):
+            return
+        try:
+            tokens = self._notification_repo.list_user_device_tokens(
+                user_id=push_payload["user_id"]
+            )
+            if tokens:
+                self._push_gateway.send_push(
+                    tokens=tokens,
+                    title=f"Order #{push_payload['order_number']} Placed",
+                    body=f"Pickup slot: {push_payload['pickup_time']}",
+                    data={"order_id": str(push_payload["order_id"])},
+                )
+        except Exception:
+            pass
+
+    def execute(
+        self,
+        cmd: PromotePaymentIntentCommand,
+        *,
+        dispatch_push: bool = True,
+    ) -> dict[str, Any]:
+        push_payload: dict[str, Any] | None = None
+
+        with self._uow_factory():
+            now_utc = _ensure_utc(cmd.now_utc or datetime.now(timezone.utc))
+            paid_at = _ensure_utc(cmd.paid_at or now_utc)
+            now_ist = now_utc.astimezone(IST)
+            tx_ref = (cmd.transaction_reference_number or "").strip() or None
+
+            # Lock the PaymentIntent row before reading/modifying promotion state.
+            intent = self._intent_repo.get_by_id(cmd.intent_id, for_update=True)
+            if intent is None:
+                raise NotFoundDomainException(
+                    "Payment intent not found.",
+                    code="PAYMENT_INTENT_NOT_FOUND",
+                )
+
+            if intent.get("order_id") is not None:
+                return {
+                    "promoted": False,
+                    "already_promoted": True,
+                    "intent_id": str(intent["id"]),
+                    "status": intent["status"],
+                    "order_id": str(intent["order_id"]),
+                    "order_status": "PLACED",
+                    "payment_status": "PAID",
+                    "transaction_reference_number": intent.get("transaction_reference_number"),
+                    "paid_at": intent.get("paid_at"),
+                }
+
+            if intent["status"] not in (INTENT_STATUS_INITIATED, INTENT_STATUS_CONFIRMED):
+                return {
+                    "promoted": False,
+                    "already_promoted": False,
+                    "intent_id": str(intent["id"]),
+                    "status": intent["status"],
+                    "order_id": None,
+                    "order_status": None,
+                    "payment_status": None,
+                    "transaction_reference_number": intent.get("transaction_reference_number"),
+                    "paid_at": intent.get("paid_at"),
+                }
+
+            if (
+                cmd.paid_amount_paise is not None
+                and int(cmd.paid_amount_paise) != int(intent["amount_paise"])
+            ):
+                updated = (
+                    self._intent_repo.update_intent_reconciliation(
+                        intent_id=intent["id"],
+                        status=INTENT_STATUS_REFUND_REQUIRED,
+                        order_id=None,
+                    )
+                    or intent
+                )
+                return {
+                    "promoted": False,
+                    "already_promoted": False,
+                    "intent_id": str(updated["id"]),
+                    "status": updated["status"],
+                    "order_id": None,
+                    "order_status": None,
+                    "payment_status": None,
+                    "transaction_reference_number": updated.get("transaction_reference_number"),
+                    "paid_at": updated.get("paid_at"),
+                }
+
+            snapshot = intent.get("cart_snapshot")
+            snapshot_dict = snapshot if isinstance(snapshot, dict) else {}
+            raw_items = (
+                snapshot_dict.get("items", [])
+                if isinstance(snapshot, dict)
+                else (snapshot if isinstance(snapshot, list) else [])
+            )
+            if not raw_items:
+                raise ValidationDomainException(
+                    "Cannot promote payment intent without cart items.",
+                    code="EMPTY_ORDER",
+                )
+
+            qty_by_item: dict[UUID, int] = {}
+            snapshot_item_by_id: dict[UUID, dict[str, Any]] = {}
+            for entry in raw_items:
+                if not isinstance(entry, dict):
+                    continue
+                raw_mid = entry.get("menu_item_id")
+                qty = int(entry.get("quantity") or 0)
+                if not raw_mid or qty <= 0:
+                    continue
+                mid = UUID(str(raw_mid))
+                qty_by_item[mid] = qty_by_item.get(mid, 0) + qty
+                snapshot_item_by_id[mid] = entry
+
+            if not qty_by_item:
+                raise ValidationDomainException(
+                    "Cannot promote payment intent without valid cart items.",
+                    code="EMPTY_ORDER",
+                )
+
+            sorted_item_ids = sorted(qty_by_item.keys(), key=lambda x: str(x))
+            locked_menu_items = self._intent_repo.lock_menu_items(sorted_item_ids)
+            menu_by_id = {m["id"]: m for m in locked_menu_items}
+            if len(menu_by_id) != len(sorted_item_ids):
+                raise NotFoundDomainException(
+                    "One or more menu items were not found.",
+                    code="MENU_ITEM_NOT_FOUND",
+                )
+
+            inv_qty_by_product: dict[UUID, int] = {}
+            prep_times: list[int] = []
+            for mid in sorted_item_ids:
+                menu_item = menu_by_id[mid]
+                if (
+                    menu_item["canteen_id"] != intent["canteen_id"]
+                    or menu_item["tenant_id"] != intent["tenant_id"]
+                ):
+                    raise ValidationDomainException(
+                        "Payment intent items do not match the target canteen or tenant.",
+                        code="CROSS_CANTEEN_ITEM",
+                    )
+                prep_times.append(int(menu_item.get("prep_time_minutes", 10)))
+                snap_entry = snapshot_item_by_id.get(mid, {})
+                raw_pid = snap_entry.get("inv_product_id") or menu_item.get("inv_product_id")
+                if raw_pid:
+                    pid = UUID(str(raw_pid))
+                    inv_qty_by_product[pid] = inv_qty_by_product.get(pid, 0) + qty_by_item[mid]
+
+            sorted_product_ids = sorted(inv_qty_by_product.keys(), key=lambda x: str(x))
+            if sorted_product_ids:
+                locked_products = self._intent_repo.lock_inventory_products(sorted_product_ids)
+                products_by_id = {p["id"]: p for p in locked_products}
+                for pid in sorted_product_ids:
+                    prod = products_by_id.get(pid)
+                    if prod is None:
+                        raise NotFoundDomainException(
+                            "Linked inventory product not found.",
+                            code="PRODUCT_NOT_FOUND",
+                        )
+                    if int(prod["current_stock"]) < 0:
+                        raise InsufficientPaymentStockError(
+                            f"Invalid held stock state for product '{prod.get('product_name', pid)}'."
+                        )
+
+            tax_config = self._intent_repo.get_tax_config(intent["canteen_id"]) or {}
+            default_gst = Decimal(str(tax_config.get("gst_rate_percent", "0.00")))
+            is_tax_inclusive = bool(tax_config.get("is_tax_inclusive", True))
+
+            subtotal = Decimal("0.00")
+            total_tax = Decimal("0.00")
+            order_items_payload: list[dict[str, Any]] = []
+
+            for mid in sorted_item_ids:
+                menu_item = menu_by_id[mid]
+                snap_entry = snapshot_item_by_id.get(mid, {})
+                qty = qty_by_item[mid]
+                if snap_entry.get("unit_price_paise") is not None:
+                    unit_price = _quantize_2dp(
+                        Decimal(int(snap_entry["unit_price_paise"])) / Decimal("100")
+                    )
+                else:
+                    unit_price = _quantize_2dp(Decimal(str(menu_item["price"])))
+                line_amount = _quantize_2dp(unit_price * qty)
+
+                raw_rate = snap_entry.get("gst_rate_percent")
+                if raw_rate is not None:
+                    rate = Decimal(str(raw_rate))
+                elif menu_item.get("gst_rate_percent") is not None:
+                    rate = Decimal(str(menu_item["gst_rate_percent"]))
+                else:
+                    rate = default_gst
+
+                if rate > Decimal("0.00"):
+                    if is_tax_inclusive:
+                        base_amount = _quantize_2dp(
+                            line_amount / (Decimal("1") + rate / Decimal("100"))
+                        )
+                        line_tax = line_amount - base_amount
+                        subtotal += base_amount
+                    else:
+                        line_tax = _quantize_2dp(line_amount * rate / Decimal("100"))
+                        subtotal += line_amount
+                    total_tax += line_tax
+                else:
+                    subtotal += line_amount
+
+                order_items_payload.append(
+                    {
+                        "menu_item_id": mid,
+                        "item_name": str(snap_entry.get("name") or menu_item["name"]),
+                        "quantity": qty,
+                        "unit_price": unit_price,
+                    }
+                )
+
+            if snapshot_dict.get("subtotal_paise") is not None:
+                subtotal = _quantize_2dp(
+                    Decimal(int(snapshot_dict["subtotal_paise"])) / Decimal("100")
+                )
+            if snapshot_dict.get("total_tax_paise") is not None:
+                total_tax = _quantize_2dp(
+                    Decimal(int(snapshot_dict["total_tax_paise"])) / Decimal("100")
+                )
+            total_amount = _quantize_2dp(
+                Decimal(int(intent["amount_paise"])) / Decimal("100")
+            )
+
+            pickup_slot_utc = _ensure_utc(intent["pickup_slot"])
+            pickup_slot_ist = pickup_slot_utc.astimezone(IST)
+            pickup_time = str(
+                snapshot_dict.get("slot_label") or pickup_slot_ist.strftime("%H:%M")
+            )
+            total_qty = sum(qty_by_item.values())
+            prep_time_minutes = int(
+                snapshot_dict.get("prep_time_minutes")
+                or compute_prep_minutes(prep_times, total_qty)
+            )
+            is_takeaway = bool(snapshot_dict.get("is_takeaway", False))
+
+            order_number = self._order_repo.next_daily_order_number(
+                canteen_id=intent["canteen_id"],
+                order_date=now_ist.date(),
+            )
+            payment_id = self._intent_repo.record_paid_payment(
+                tenant_id=intent["tenant_id"],
+                user_id=intent["user_id"],
+                provider_order_id=intent["provider_order_id"],
+                provider_payment_id=tx_ref,
+                amount=total_amount,
+                now_utc=paid_at,
+            )
+            created_order = self._order_repo.create_order_with_items(
+                tenant_id=intent["tenant_id"],
+                canteen_id=intent["canteen_id"],
+                user_id=intent["user_id"],
+                order_number=order_number,
+                pickup_time=pickup_time,
+                requested_pickup_time=pickup_time,
+                target_ready_by_time=pickup_slot_utc,
+                prep_time_minutes=prep_time_minutes,
+                is_takeaway=is_takeaway,
+                idempotency_key=str(intent["id"]),
+                subtotal_amount=subtotal,
+                total_tax_amount=total_tax,
+                total_amount=total_amount,
+                items=order_items_payload,
+                payment_id=payment_id,
+            )
+
+            # Record SALE inventory ledger transactions once without double-deducting held stock.
+            if sorted_product_ids and not self._intent_repo.has_inventory_transactions_for_order(
+                created_order["id"]
+            ):
+                for pid in sorted_product_ids:
+                    qty_needed = inv_qty_by_product[pid]
+                    self._inventory_repo.append_transaction(
+                        tenant_id=intent["tenant_id"],
+                        canteen_id=intent["canteen_id"],
+                        product_id=pid,
+                        transaction_type="SALE",
+                        quantity=-qty_needed,
+                        notes=f"Payment confirmed ({intent['provider_order_id']})",
+                        created_by=intent["user_id"],
+                        reference_id=created_order["id"],
+                    )
+
+            updated_intent = self._intent_repo.update_intent_reconciliation(
+                intent_id=intent["id"],
+                status=INTENT_STATUS_CONFIRMED,
+                order_id=created_order["id"],
+                paid_at=paid_at,
+                transaction_reference_number=tx_ref,
+            )
+
+            if self._notification_repo is not None:
+                self._notification_repo.create_notification(
+                    user_id=intent["user_id"],
+                    order_id=created_order["id"],
+                    order_number=order_number,
+                    status="PLACED",
+                    title=f"Order #{order_number} Placed",
+                    message=(
+                        f"Payment confirmed. Your order for pickup at {pickup_time} has been placed."
+                    ),
+                )
+
+            if self._notification_repo is not None and self._push_gateway is not None:
+                push_payload = {
+                    "user_id": intent["user_id"],
+                    "order_id": created_order["id"],
+                    "order_number": order_number,
+                    "pickup_time": pickup_time,
+                }
+
+        if dispatch_push:
+            self.dispatch_push_notification(push_payload)
+
+        final_intent = updated_intent or intent
+        result = {
+            "promoted": True,
+            "already_promoted": False,
+            "intent_id": str(final_intent["id"]),
+            "status": final_intent["status"],
+            "order_id": str(created_order["id"]),
+            "order_number": order_number,
+            "order_status": created_order["status"],
+            "payment_status": "PAID",
+            "payment_id": str(payment_id) if payment_id else None,
+            "transaction_reference_number": final_intent.get("transaction_reference_number"),
+            "paid_at": final_intent.get("paid_at"),
+        }
+        if not dispatch_push and push_payload is not None:
+            result["_push_payload"] = push_payload
+        return result
+
+
+def _collect_webhook_containers(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """Collect candidate dict containers from a Zoho webhook payload in priority order."""
+    containers: list[dict[str, Any]] = []
+    for root_key in ("event_object", "data"):
+        sub = payload.get(root_key)
+        if isinstance(sub, dict):
+            for nested_key in ("payment", "payments_session", "payment_link"):
+                nested = sub.get(nested_key)
+                if isinstance(nested, dict):
+                    containers.append(nested)
+            containers.append(sub)
+    for direct_key in ("payment", "payments_session", "payment_link"):
+        direct = payload.get(direct_key)
+        if isinstance(direct, dict):
+            containers.append(direct)
+    containers.append(payload)
+    return containers
+
+
+def _first_non_empty_str(containers: list[dict[str, Any]], keys: tuple[str, ...]) -> str | None:
+    for container in containers:
+        for key in keys:
+            val = container.get(key)
+            if val is not None:
+                cleaned = str(val).strip()
+                if cleaned:
+                    return cleaned
+    return None
+
+
+def _extract_webhook_amount_paise(containers: list[dict[str, Any]]) -> int | None:
+    for container in containers:
+        for key in ("amount_paise", "paid_amount_paise"):
+            raw = container.get(key)
+            if raw is not None and not isinstance(raw, bool):
+                try:
+                    return int(raw)
+                except (TypeError, ValueError) as exc:
+                    raise ValidationDomainException(
+                        "Invalid webhook amount_paise.",
+                        code="INVALID_WEBHOOK_PAYLOAD",
+                    ) from exc
+    for container in containers:
+        for key in ("paid_amount", "amount", "payment_amount"):
+            raw = container.get(key)
+            if raw is not None and not isinstance(raw, bool):
+                try:
+                    rupees = Decimal(str(raw))
+                except Exception as exc:
+                    raise ValidationDomainException(
+                        "Invalid webhook amount.",
+                        code="INVALID_WEBHOOK_PAYLOAD",
+                    ) from exc
+                return int((rupees * Decimal("100")).to_integral_value(rounding=ROUND_HALF_UP))
+    return None
+
+
+@dataclass(frozen=True)
+class VerifyZohoWebhookCommand:
+    """Input command for VerifyZohoWebhookUseCase."""
+
+    raw_body: bytes
+    signature_header: str
+    now_utc: datetime | None = None
+
+
+class VerifyZohoWebhookUseCase:
+    """Verify Zoho webhook HMAC signature and promote paid PaymentIntents atomically."""
+
+    def __init__(
+        self,
+        *,
+        uow_factory: Callable[[], UnitOfWork],
+        intent_repo: PaymentIntentRepository,
+        order_promoter: PromotePaymentIntentToOrderUseCase,
+        webhook_secret: str,
+    ) -> None:
+        self._uow_factory = uow_factory
+        self._intent_repo = intent_repo
+        self._order_promoter = order_promoter
+        self._webhook_secret = (webhook_secret or "").strip()
+
+    def execute(self, cmd: VerifyZohoWebhookCommand) -> dict[str, Any]:
+        if not verify_zoho_signature(
+            cmd.raw_body,
+            cmd.signature_header,
+            self._webhook_secret,
+        ):
+            raise UnauthorizedDomainException("Invalid webhook signature.")
+
+        try:
+            decoded_body = cmd.raw_body.decode("utf-8")
+            payload = json.loads(decoded_body)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValidationDomainException(
+                "Invalid JSON webhook payload.",
+                code="INVALID_WEBHOOK_PAYLOAD",
+            ) from exc
+
+        if not isinstance(payload, dict):
+            raise ValidationDomainException(
+                "Webhook payload must be a JSON object.",
+                code="INVALID_WEBHOOK_PAYLOAD",
+            )
+
+        containers = _collect_webhook_containers(payload)
+        provider_order_id = _first_non_empty_str(
+            containers, ("reference_id", "provider_order_id", "order_id")
+        )
+        payment_session_id = _first_non_empty_str(
+            containers, ("payments_session_id", "payment_session_id", "payment_link_id")
+        )
+        if not provider_order_id and not payment_session_id:
+            raise ValidationDomainException(
+                "Webhook payload missing payment intent reference.",
+                code="INVALID_WEBHOOK_PAYLOAD",
+            )
+
+        event_type = (
+            _first_non_empty_str([payload], ("event_type", "event", "type"))
+            or _first_non_empty_str(containers, ("status",))
+            or "unknown"
+        )
+        event_id = (
+            _first_non_empty_str([payload], ("event_id", "id"))
+            or hashlib.sha256(cmd.raw_body).hexdigest()
+        )
+        raw_status = (_first_non_empty_str(containers, ("status",)) or "").upper()
+        tx_ref = _first_non_empty_str(
+            containers,
+            (
+                "transaction_reference_number",
+                "payment_id",
+                "transaction_id",
+                "bank_reference_number",
+                "reference_number",
+                "rrn",
+                "utr",
+            ),
+        )
+        if tx_ref and provider_order_id and tx_ref == provider_order_id:
+            tx_ref = None
+        paid_amount_paise = _extract_webhook_amount_paise(containers)
+        now_utc = _ensure_utc(cmd.now_utc or datetime.now(timezone.utc))
+
+        upper_event = event_type.strip().upper()
+        is_expired_event = (
+            upper_event in _WEBHOOK_EXPIRED_EVENTS
+            or raw_status in TERMINAL_GATEWAY_EXPIRED_STATUSES
+        )
+        is_failure_event = (
+            upper_event in _WEBHOOK_FAILURE_EVENTS
+            or raw_status in TERMINAL_GATEWAY_FAILURE_STATUSES
+        )
+        is_success_event = not is_expired_event and not is_failure_event and (
+            upper_event in _WEBHOOK_SUCCESS_EVENTS
+            or upper_event.endswith(".PAID")
+            or upper_event.endswith("_PAID")
+            or upper_event.endswith(".SUCCEEDED")
+            or upper_event.endswith("_SUCCEEDED")
+            or upper_event.endswith(".CAPTURED")
+            or upper_event.endswith("_CAPTURED")
+            or raw_status in _WEBHOOK_PAID_STATUSES
+        )
+
+        pending_push_payload: dict[str, Any] | None = None
+        with self._uow_factory():
+            intent = None
+            if provider_order_id:
+                intent = self._intent_repo.get_by_provider_order_id(
+                    provider_order_id,
+                    for_update=True,
+                )
+            if intent is None and payment_session_id:
+                intent = self._intent_repo.get_by_payment_session_id(
+                    payment_session_id,
+                    for_update=True,
+                )
+            if intent is None:
+                raise NotFoundDomainException(
+                    "Payment intent not found.",
+                    code="PAYMENT_INTENT_NOT_FOUND",
+                )
+
+            existing_event = self._intent_repo.get_webhook_event(
+                provider="ZOHO_PAY",
+                provider_event_id=event_id,
+            )
+            if (
+                existing_event is not None
+                and existing_event.get("processed_at") is not None
+                and (not is_success_event or intent.get("order_id") is not None)
+            ):
+                return {
+                    "verified": True,
+                    "duplicate_event": True,
+                    "promoted": False,
+                    "event_id": event_id,
+                    "event_type": event_type,
+                    "intent_id": str(intent["id"]),
+                    "status": intent["status"],
+                    "order_id": str(intent["order_id"]) if intent.get("order_id") else None,
+                    "transaction_reference_number": intent.get("transaction_reference_number"),
+                }
+
+            if is_success_event:
+                promotion = self._order_promoter.execute(
+                    PromotePaymentIntentCommand(
+                        intent_id=intent["id"],
+                        transaction_reference_number=tx_ref,
+                        paid_at=now_utc,
+                        paid_amount_paise=paid_amount_paise,
+                        now_utc=now_utc,
+                    ),
+                    dispatch_push=False,
+                )
+                pending_push_payload = promotion.pop("_push_payload", None)
+                result_payload = {
+                    "verified": True,
+                    "duplicate_event": False,
+                    "promoted": promotion["promoted"],
+                    "event_id": event_id,
+                    "event_type": event_type,
+                    "intent_id": promotion["intent_id"],
+                    "status": promotion["status"],
+                    "order_id": promotion["order_id"],
+                    "order_status": promotion.get("order_status"),
+                    "payment_status": promotion.get("payment_status"),
+                    "transaction_reference_number": promotion.get(
+                        "transaction_reference_number"
+                    ),
+                }
+            elif is_expired_event and intent["status"] == INTENT_STATUS_INITIATED:
+                released = (
+                    self._intent_repo.expire_intent_and_release_stock(
+                        intent_id=intent["id"],
+                        now_utc=now_utc,
+                        target_status=INTENT_STATUS_EXPIRED,
+                    )
+                    or intent
+                )
+                result_payload = {
+                    "verified": True,
+                    "duplicate_event": False,
+                    "promoted": False,
+                    "event_id": event_id,
+                    "event_type": event_type,
+                    "intent_id": str(released["id"]),
+                    "status": released["status"],
+                    "order_id": str(released["order_id"]) if released.get("order_id") else None,
+                    "transaction_reference_number": released.get("transaction_reference_number"),
+                }
+            elif is_failure_event and intent["status"] == INTENT_STATUS_INITIATED:
+                released = (
+                    self._intent_repo.expire_intent_and_release_stock(
+                        intent_id=intent["id"],
+                        now_utc=now_utc,
+                        target_status=INTENT_STATUS_FAILED,
+                    )
+                    or intent
+                )
+                result_payload = {
+                    "verified": True,
+                    "duplicate_event": False,
+                    "promoted": False,
+                    "event_id": event_id,
+                    "event_type": event_type,
+                    "intent_id": str(released["id"]),
+                    "status": released["status"],
+                    "order_id": str(released["order_id"]) if released.get("order_id") else None,
+                    "transaction_reference_number": released.get("transaction_reference_number"),
+                }
+            else:
+                result_payload = {
+                    "verified": True,
+                    "duplicate_event": False,
+                    "promoted": False,
+                    "event_id": event_id,
+                    "event_type": event_type,
+                    "intent_id": str(intent["id"]),
+                    "status": intent["status"],
+                    "order_id": str(intent["order_id"]) if intent.get("order_id") else None,
+                    "transaction_reference_number": intent.get("transaction_reference_number"),
+                }
+
+            self._intent_repo.record_webhook_event(
+                provider="ZOHO_PAY",
+                provider_event_id=event_id,
+                provider_order_id=intent["provider_order_id"],
+                event_type=event_type,
+                raw_payload=payload,
+                signature_valid=True,
+                processed_at=now_utc,
+            )
+
+        self._order_promoter.dispatch_push_notification(pending_push_payload)
+        return result_payload
+
+
 class GetPaymentIntentStatusUseCase:
-    """Return payment intent status, expiring overdue holds or reconciling active ones."""
+    """Return payment intent status, expiring overdue holds or promoting confirmed ones."""
 
     def __init__(
         self,
@@ -673,11 +1460,14 @@ class GetPaymentIntentStatusUseCase:
         gateway: PaymentGatewayPort | dict[str, PaymentGatewayPort],
         settlement_handler: Callable[[dict[str, Any], GatewayStatusResult], UUID | None]
         | None = None,
+        *,
+        order_promoter: PromotePaymentIntentToOrderUseCase | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._intent_repo = intent_repo
         self._gateway = gateway
         self._settlement_handler = settlement_handler
+        self._order_promoter = order_promoter
 
     def execute(
         self,
@@ -700,14 +1490,17 @@ class GetPaymentIntentStatusUseCase:
                 "You do not have permission to access this payment intent."
             )
 
-        if intent["status"] != INTENT_STATUS_INITIATED:
+        if (
+            intent["status"] != INTENT_STATUS_INITIATED
+            and not (intent["status"] == INTENT_STATUS_CONFIRMED and intent.get("order_id") is None)
+        ):
             return {
                 "status": intent["status"],
                 "order_id": str(intent["order_id"]) if intent.get("order_id") else None,
             }
 
         expires_at = _ensure_utc(intent["expires_at"])
-        if current_utc > expires_at:
+        if intent["status"] == INTENT_STATUS_INITIATED and current_utc > expires_at:
             with self._uow_factory():
                 expired = self._intent_repo.expire_intent_and_release_stock(
                     intent_id=intent_id,
@@ -733,6 +1526,8 @@ class GetPaymentIntentStatusUseCase:
                 extra={"provider": exc.provider or intent["provider"]},
             ) from exc
 
+        pending_push_payload: dict[str, Any] | None = None
+        promoted_result: dict[str, Any] | None = None
         with self._uow_factory():
             locked = self._intent_repo.get_by_id(intent_id, for_update=True)
             if locked is None:
@@ -740,7 +1535,10 @@ class GetPaymentIntentStatusUseCase:
                     "Payment intent not found.",
                     code="PAYMENT_INTENT_NOT_FOUND",
                 )
-            if locked["status"] != INTENT_STATUS_INITIATED:
+            if (
+                locked["status"] != INTENT_STATUS_INITIATED
+                and not (locked["status"] == INTENT_STATUS_CONFIRMED and locked.get("order_id") is None)
+            ):
                 return {
                     "status": locked["status"],
                     "order_id": str(locked["order_id"]) if locked.get("order_id") else None,
@@ -748,7 +1546,7 @@ class GetPaymentIntentStatusUseCase:
 
             post_gw_utc = _ensure_utc(now_utc or datetime.now(timezone.utc))
             locked_expires_at = _ensure_utc(locked["expires_at"])
-            if post_gw_utc > locked_expires_at:
+            if locked["status"] == INTENT_STATUS_INITIATED and post_gw_utc > locked_expires_at:
                 expired = self._intent_repo.expire_intent_and_release_stock(
                     intent_id=intent_id,
                     now_utc=post_gw_utc,
@@ -763,7 +1561,19 @@ class GetPaymentIntentStatusUseCase:
                 }
 
             if gw_status.is_paid:
-                if gw_status.paid_amount_paise == int(locked["amount_paise"]):
+                if self._order_promoter is not None:
+                    promoted_result = self._order_promoter.execute(
+                        PromotePaymentIntentCommand(
+                            intent_id=intent_id,
+                            transaction_reference_number=gw_status.transaction_reference_number,
+                            paid_at=post_gw_utc,
+                            paid_amount_paise=gw_status.paid_amount_paise,
+                            now_utc=post_gw_utc,
+                        ),
+                        dispatch_push=False,
+                    )
+                    pending_push_payload = promoted_result.pop("_push_payload", None)
+                elif gw_status.paid_amount_paise == int(locked["amount_paise"]):
                     settled_order_id: UUID | None = None
                     if self._settlement_handler is not None:
                         settled_order_id = self._settlement_handler(locked, gw_status)
@@ -771,6 +1581,8 @@ class GetPaymentIntentStatusUseCase:
                         intent_id=intent_id,
                         status=INTENT_STATUS_CONFIRMED,
                         order_id=settled_order_id,
+                        paid_at=post_gw_utc,
+                        transaction_reference_number=gw_status.transaction_reference_number,
                     )
                 else:
                     updated = self._intent_repo.update_intent_reconciliation(
@@ -794,6 +1606,13 @@ class GetPaymentIntentStatusUseCase:
                     )
                 else:
                     updated = locked
+
+        if promoted_result is not None and self._order_promoter is not None:
+            self._order_promoter.dispatch_push_notification(pending_push_payload)
+            return {
+                "status": promoted_result["status"],
+                "order_id": promoted_result["order_id"],
+            }
 
         final_intent = updated or locked
         return {

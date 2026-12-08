@@ -6,6 +6,8 @@ import ast
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone as dt_timezone
 from decimal import Decimal
+import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -32,21 +34,27 @@ from domain.canteens.scheduling import IST
 from infrastructure.payments.repositories import (
     DjangoPaymentIntentRepository,
     PaymentIntentModel,
+    PaymentWebhookEventModel,
 )
 from infrastructure.persistence.models import (
     PublicCanteen,
     PublicCanteenTaxConfig,
     PublicInvProduct,
+    PublicInvTransaction,
     PublicLunchSlotConfig,
     PublicMenuItem,
     PublicOrder,
+    PublicOrderItem,
+    PublicPayment,
     PublicProfile,
     PublicTenant,
     PublicTenantSettings,
+    PublicUserNotification,
 )
 from interface.v1.payments.views import (
     PaymentIntentCreateView,
     PaymentIntentStatusView,
+    ZohoWebhookView,
     build_payment_use_cases as real_build_payment_use_cases,
 )
 from interface.v1.tests import TEST_JWT_SECRET, _build_ddl_statements
@@ -57,7 +65,21 @@ def _build_payment_intents_ddl(is_postgres: bool) -> list[str]:
     dt_type = "TIMESTAMPTZ" if is_postgres else "TEXT"
     json_type = "JSONB" if is_postgres else "TEXT"
     json_default = "'{}'::jsonb" if is_postgres else "'{}'"
+    num_type = "NUMERIC(10,2)" if is_postgres else "REAL"
     return [
+        f"""
+        CREATE TABLE IF NOT EXISTS payments (
+            id {uuid_type} PRIMARY KEY,
+            tenant_id {uuid_type} NULL,
+            user_id {uuid_type} NOT NULL,
+            provider_order_id TEXT NOT NULL,
+            provider_payment_id TEXT NULL UNIQUE,
+            amount {num_type} NOT NULL,
+            status TEXT NOT NULL DEFAULT 'PENDING',
+            created_at {dt_type} NOT NULL,
+            updated_at {dt_type} NOT NULL
+        )
+        """,
         f"""
         CREATE TABLE IF NOT EXISTS payment_intents (
             id {uuid_type} PRIMARY KEY,
@@ -77,11 +99,26 @@ def _build_payment_intents_ddl(is_postgres: bool) -> list[str]:
             payment_url TEXT NOT NULL DEFAULT '',
             status VARCHAR(32) NOT NULL DEFAULT 'INITIATED',
             order_id {uuid_type} NULL,
+            paid_at {dt_type} NULL,
+            transaction_reference_number VARCHAR(128) NULL,
             expires_at {dt_type} NOT NULL,
             created_at {dt_type} NOT NULL,
             UNIQUE (user_id, idempotency_key)
         )
-        """
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS payment_webhook_events (
+            id {uuid_type} PRIMARY KEY,
+            provider VARCHAR(32) NOT NULL,
+            provider_event_id VARCHAR(255) NOT NULL,
+            provider_order_id VARCHAR(128) NOT NULL DEFAULT '',
+            event_type VARCHAR(128) NOT NULL,
+            raw_payload {json_type} NOT NULL DEFAULT {json_default},
+            signature_valid BOOLEAN NOT NULL DEFAULT FALSE,
+            processed_at {dt_type} NULL,
+            UNIQUE (provider, provider_event_id)
+        )
+        """,
     ]
 
 
@@ -214,9 +251,13 @@ class PaymentIntentsAPITests(APITestCase):
     def tearDownClass(cls) -> None:
         with connection.cursor() as cursor:
             if connection.vendor == "postgresql":
+                cursor.execute("DROP TABLE IF EXISTS payment_webhook_events CASCADE")
                 cursor.execute("DROP TABLE IF EXISTS payment_intents CASCADE")
+                cursor.execute("DROP TABLE IF EXISTS payments CASCADE")
             else:
+                cursor.execute("DROP TABLE IF EXISTS payment_webhook_events")
                 cursor.execute("DROP TABLE IF EXISTS payment_intents")
+                cursor.execute("DROP TABLE IF EXISTS payments")
         super().tearDownClass()
 
     def setUp(self) -> None:
@@ -733,7 +774,7 @@ class PaymentIntentsAPITests(APITestCase):
         self.assertEqual(PaymentIntentModel.objects.count(), 0)
         self.assertEqual(PublicOrder.objects.count(), 0)
 
-    def test_active_intent_reconciles_via_gateway_without_creating_orders(self) -> None:
+    def test_active_intent_reconciles_via_gateway_and_promotes_paid_order(self) -> None:
         fake_gateway = _FakePaymentGateway()
         with (
             patch("application.payments.use_cases.datetime") as mock_dt,
@@ -800,21 +841,28 @@ class PaymentIntentsAPITests(APITestCase):
             self.assertEqual(s1_failed.data, {"status": "FAILED", "order_id": None})
             self.assertEqual(PublicInvProduct.objects.get(id=self.product.id).current_stock, 4)
 
-            # intent2 PAID -> reconciles to CONFIRMED, order_id remains None, 0 orders created
+            # intent2 PAID -> reconciles to CONFIRMED and atomically promotes to PLACED order
             fake_gateway.status_by_order[intent2.provider_order_id] = GatewayStatusResult(
                 provider_order_id=intent2.provider_order_id,
                 raw_status="PAID",
                 is_paid=True,
                 paid_amount_paise=7500,
                 currency="INR",
+                transaction_reference_number="zoho_tx_reconcile_2",
             )
             s2_paid = self.client.get(
                 f"/api/v1/payments/intents/{intent2.id}/status",
                 **self.student_headers,
             )
             self.assertEqual(s2_paid.status_code, status.HTTP_200_OK)
-            self.assertEqual(s2_paid.data, {"status": "CONFIRMED", "order_id": None})
-            self.assertEqual(PublicOrder.objects.count(), 0)
+            self.assertEqual(s2_paid.data["status"], "CONFIRMED")
+            self.assertIsNotNone(s2_paid.data["order_id"])
+            self.assertEqual(PublicOrder.objects.count(), 1)
+            promoted_order = PublicOrder.objects.get(id=s2_paid.data["order_id"])
+            self.assertEqual(promoted_order.status, "PLACED")
+            intent2.refresh_from_db()
+            self.assertEqual(intent2.transaction_reference_number, "zoho_tx_reconcile_2")
+            self.assertIsNotNone(intent2.paid_at)
 
     def test_root_url_routing_and_select_for_update_calls(self) -> None:
         create_match = resolve("/api/v1/payments/intents")
@@ -1232,3 +1280,609 @@ class PostgresRealConcurrencyTests(TransactionTestCase):
         self.assertEqual(PublicInvProduct.objects.get(id=prod.id).current_stock, 0)
         self.assertEqual(PaymentIntentModel.objects.count(), 1)
         self.assertEqual(PublicOrder.objects.count(), 0)
+
+
+def _sign_zoho_webhook(raw_body: bytes, secret: str, ts: str = "1733550500") -> str:
+    payload = f"{ts}.".encode("utf-8") + raw_body
+    digest = hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+    return f"t={ts},v={digest}"
+
+
+TEST_ZOHO_WEBHOOK_SECRET = "test-zoho-webhook-secret-001"
+
+
+@override_settings(
+    SUPABASE_JWT_SECRET=TEST_JWT_SECRET,
+    SUPABASE_URL="",
+    SECURE_SSL_REDIRECT=False,
+    ZOHO_PAY_WEBHOOK_SECRET=TEST_ZOHO_WEBHOOK_SECRET,
+)
+class OrderPromotionWebhookAndPollingTests(APITestCase):
+    """End-to-end atomic order promotion tests across Zoho webhook and polling use cases."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        is_pg = connection.vendor == "postgresql"
+        with connection.cursor() as cursor:
+            for ddl in _build_ddl_statements(is_pg):
+                cursor.execute(ddl)
+            for ddl in _build_payment_intents_ddl(is_pg):
+                cursor.execute(ddl)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        with connection.cursor() as cursor:
+            if connection.vendor == "postgresql":
+                cursor.execute("DROP TABLE IF EXISTS payment_webhook_events CASCADE")
+                cursor.execute("DROP TABLE IF EXISTS payment_intents CASCADE")
+                cursor.execute("DROP TABLE IF EXISTS payments CASCADE")
+            else:
+                cursor.execute("DROP TABLE IF EXISTS payment_webhook_events")
+                cursor.execute("DROP TABLE IF EXISTS payment_intents")
+                cursor.execute("DROP TABLE IF EXISTS payments")
+        super().tearDownClass()
+
+    def setUp(self) -> None:
+        super().setUp()
+        now = datetime.now(dt_timezone.utc)
+        self.tenant_id = uuid.uuid4()
+        self.canteen_id = uuid.uuid4()
+        self.student_id = uuid.uuid4()
+        PublicTenant.objects.create(
+            id=self.tenant_id,
+            name="Uni Promo",
+            slug="promo",
+            is_active=True,
+            created_at=now,
+            updated_at=now,
+        )
+        PublicTenantSettings.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant_id,
+            display_name="Uni Promo",
+        )
+        PublicCanteen.objects.create(
+            id=self.canteen_id,
+            tenant_id=self.tenant_id,
+            name="Main Canteen",
+            code="MAIN",
+            is_active=True,
+        )
+        PublicProfile.objects.create(
+            id=self.student_id,
+            name="Promo Student",
+            role="STUDENT",
+            tenant_id=self.tenant_id,
+            must_change_password=False,
+        )
+        PublicLunchSlotConfig.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant_id,
+            canteen_id=self.canteen_id,
+            service_start_time="11:30",
+            service_end_time="14:00",
+            slot_duration_minutes=15,
+            default_slot_capacity=10,
+            slot_capacities={"12:00": 5},
+            max_concurrent_orders=20,
+        )
+        PublicCanteenTaxConfig.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant_id,
+            canteen_id=self.canteen_id,
+            gst_rate_percent=Decimal("5.00"),
+            is_tax_inclusive=True,
+        )
+        self.product = PublicInvProduct.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant_id,
+            canteen_id=self.canteen_id,
+            product_name="Idli Plate Stock",
+            product_type="PREPARED",
+            selling_price=Decimal("40.00"),
+            current_stock=5,
+        )
+        self.menu_item = PublicMenuItem.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant_id,
+            canteen_id=self.canteen_id,
+            name="Idli Plate",
+            veg_non_veg="VEG",
+            is_sold_out=False,
+            price=Decimal("40.00"),
+            prep_time_minutes=10,
+            category="Breakfast",
+            inv_product_id=self.product.id,
+        )
+        self.second_item = PublicMenuItem.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant_id,
+            canteen_id=self.canteen_id,
+            name="Tea",
+            veg_non_veg="VEG",
+            is_sold_out=False,
+            price=Decimal("20.00"),
+            prep_time_minutes=5,
+            category="Beverages",
+        )
+        self.student_headers = {
+            "HTTP_AUTHORIZATION": f"Bearer {_make_jwt(self.student_id, 'promo@uni.edu')}",
+            "HTTP_X_TENANT_SLUG": "promo",
+        }
+        self.fixed_ist = datetime(2026, 12, 3, 10, 30, tzinfo=IST)
+        self.fixed_utc = self.fixed_ist.astimezone(dt_timezone.utc)
+
+    def _create_intent(self, fake_gateway: _FakePaymentGateway, *, qty: int = 2) -> PaymentIntentModel:
+        with (
+            patch("application.payments.use_cases.datetime") as mock_dt,
+            patch("interface.v1.payments.views.build_payment_use_cases") as mock_build,
+        ):
+            mock_dt.now.return_value = self.fixed_utc
+            mock_dt.fromisoformat = datetime.fromisoformat
+            mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+            mock_build.side_effect = lambda **kw: real_build_payment_use_cases(
+                gateway=fake_gateway, **kw
+            )
+            resp = self.client.post(
+                "/api/v1/payments/intents",
+                {
+                    "canteen_id": str(self.canteen_id),
+                    "pickup_slot": "12:00",
+                    "items": [
+                        {"menu_item_id": str(self.menu_item.id), "quantity": qty},
+                        {"menu_item_id": str(self.second_item.id), "quantity": 1},
+                    ],
+                },
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()),
+                **self.student_headers,
+            )
+        self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
+        return PaymentIntentModel.objects.get(id=resp.data["intent_id"])
+
+    def _post_webhook(self, payload: dict, *, secret: str = TEST_ZOHO_WEBHOOK_SECRET, signature: str | None = None):
+        raw_body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        sig = signature if signature is not None else _sign_zoho_webhook(raw_body, secret)
+        return self.client.post(
+            "/api/v1/payments/webhooks/zoho",
+            data=raw_body,
+            content_type="application/json",
+            HTTP_X_ZOHO_WEBHOOK_SIGNATURE=sig,
+        )
+
+    def test_webhook_url_resolves_and_rejects_unverified_payload(self) -> None:
+        match = resolve("/api/v1/payments/webhooks/zoho")
+        self.assertIs(match.func.view_class, ZohoWebhookView)
+
+        fake_gateway = _FakePaymentGateway()
+        intent = self._create_intent(fake_gateway, qty=2)
+
+        bad_resp = self._post_webhook(
+            {
+                "event_id": "evt_bad_sig",
+                "event_type": "payment_succeeded",
+                "event_object": {
+                    "payment": {
+                        "reference_id": intent.provider_order_id,
+                        "payment_id": "zp_tx_bad",
+                        "amount": "100.00",
+                        "status": "succeeded",
+                    }
+                },
+            },
+            signature="t=1733550500,v=" + ("0" * 64),
+        )
+        self.assertEqual(bad_resp.status_code, status.HTTP_401_UNAUTHORIZED)
+        intent.refresh_from_db()
+        self.assertEqual(intent.status, "INITIATED")
+        self.assertIsNone(intent.order_id)
+        self.assertIsNone(intent.paid_at)
+        self.assertEqual(PublicOrder.objects.count(), 0)
+        self.assertEqual(PublicInvTransaction.objects.count(), 0)
+
+        with override_settings(ZOHO_PAY_WEBHOOK_SECRET=""):
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("ZOHO_PAY_WEBHOOK_SECRET", None)
+                no_sec_resp = self._post_webhook(
+                    {
+                        "event_id": "evt_missing_sec",
+                        "event_type": "payment_succeeded",
+                        "reference_id": intent.provider_order_id,
+                    }
+                )
+        self.assertEqual(no_sec_resp.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(PublicOrder.objects.count(), 0)
+
+    def test_webhook_promotes_order_inventory_payment_and_ignores_duplicates(self) -> None:
+        fake_gateway = _FakePaymentGateway()
+        intent = self._create_intent(fake_gateway, qty=2)
+        # Hold subtracted 2 from 5 -> current_stock is now 3
+        self.assertEqual(PublicInvProduct.objects.get(id=self.product.id).current_stock, 3)
+
+        webhook_payload = {
+            "event_id": "evt_zoho_success_1",
+            "event_type": "payment_succeeded",
+            "event_object": {
+                "payment": {
+                    "payment_id": "zp_tx_webhook_101",
+                    "reference_id": intent.provider_order_id,
+                    "amount": "100.00",
+                    "status": "succeeded",
+                }
+            },
+        }
+        with patch("application.payments.use_cases.datetime") as mock_dt:
+            mock_dt.now.return_value = self.fixed_utc + timedelta(minutes=1)
+            mock_dt.fromisoformat = datetime.fromisoformat
+            mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+            resp1 = self._post_webhook(webhook_payload)
+            # Repeat exact same webhook event
+            resp2 = self._post_webhook(webhook_payload)
+            # Different event_id for the same already-promoted PaymentIntent
+            resp3 = self._post_webhook(
+                {**webhook_payload, "event_id": "evt_zoho_success_2"}
+            )
+
+        self.assertEqual(resp1.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp1.data["status"], "CONFIRMED")
+        self.assertTrue(resp1.data["promoted"])
+        self.assertEqual(resp1.data["order_status"], "PLACED")
+        self.assertEqual(resp1.data["payment_status"], "PAID")
+        self.assertEqual(resp1.data["transaction_reference_number"], "zp_tx_webhook_101")
+
+        self.assertEqual(resp2.status_code, status.HTTP_200_OK)
+        self.assertFalse(resp2.data["promoted"])
+        self.assertEqual(resp2.data["order_id"], resp1.data["order_id"])
+
+        self.assertEqual(resp3.status_code, status.HTTP_200_OK)
+        self.assertFalse(resp3.data["promoted"])
+        self.assertEqual(resp3.data["order_id"], resp1.data["order_id"])
+
+        self.assertEqual(PublicOrder.objects.count(), 1)
+        order = PublicOrder.objects.get(id=resp1.data["order_id"])
+        self.assertEqual(order.status, "PLACED")
+        self.assertEqual(order.tenant_id, self.tenant_id)
+        self.assertEqual(order.canteen_id, self.canteen_id)
+        self.assertEqual(order.user_id, self.student_id)
+        self.assertEqual(order.pickup_time, "12:00")
+        self.assertIsNotNone(order.payment_id)
+
+        payment = PublicPayment.objects.get(id=order.payment_id)
+        self.assertEqual(payment.status, "PAID")
+        self.assertEqual(payment.provider_order_id, intent.provider_order_id)
+        self.assertEqual(payment.provider_payment_id, "zp_tx_webhook_101")
+        self.assertEqual(payment.amount, Decimal("100.00"))
+
+        order_items = {it.menu_item_id: it for it in PublicOrderItem.objects.filter(order_id=order.id)}
+        self.assertEqual(order_items[self.menu_item.id].quantity, 2)
+        self.assertEqual(order_items[self.menu_item.id].unit_price, Decimal("40.00"))
+        self.assertEqual(order_items[self.second_item.id].quantity, 1)
+        self.assertEqual(order_items[self.second_item.id].unit_price, Decimal("20.00"))
+
+        # Stock must remain 3 (not double-deducted) with exactly 1 SALE transaction
+        self.assertEqual(PublicInvProduct.objects.get(id=self.product.id).current_stock, 3)
+        txs = list(PublicInvTransaction.objects.filter(reference_id=order.id))
+        self.assertEqual(len(txs), 1)
+        self.assertEqual(txs[0].transaction_type, "SALE")
+        self.assertEqual(txs[0].quantity, -2)
+
+        intent.refresh_from_db()
+        self.assertEqual(intent.status, "CONFIRMED")
+        self.assertEqual(intent.order_id, order.id)
+        self.assertEqual(intent.transaction_reference_number, "zp_tx_webhook_101")
+        self.assertEqual(intent.paid_at, self.fixed_utc + timedelta(minutes=1))
+        self.assertEqual(PaymentWebhookEventModel.objects.filter(signature_valid=True).count(), 2)
+        self.assertEqual(PublicUserNotification.objects.filter(order_id=order.id).count(), 1)
+
+        # Polling after webhook promotion returns existing order without duplicating
+        with (
+            patch("application.payments.use_cases.datetime") as mock_dt,
+            patch("interface.v1.payments.views.build_payment_use_cases") as mock_build,
+        ):
+            mock_dt.now.return_value = self.fixed_utc + timedelta(minutes=2)
+            mock_dt.fromisoformat = datetime.fromisoformat
+            mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+            mock_build.side_effect = lambda **kw: real_build_payment_use_cases(
+                gateway=fake_gateway, **kw
+            )
+            poll_after_wh = self.client.get(
+                f"/api/v1/payments/intents/{intent.id}/status",
+                **self.student_headers,
+            )
+        self.assertEqual(poll_after_wh.status_code, status.HTTP_200_OK)
+        self.assertEqual(poll_after_wh.data, {"status": "CONFIRMED", "order_id": str(order.id)})
+        self.assertEqual(PublicOrder.objects.count(), 1)
+        self.assertEqual(PublicInvTransaction.objects.count(), 1)
+        self.assertEqual(len(fake_gateway.status_calls), 0)
+
+    def test_polling_promotes_once_and_subsequent_webhook_or_poll_is_noop(self) -> None:
+        fake_gateway = _FakePaymentGateway()
+        intent = self._create_intent(fake_gateway, qty=1)
+        fake_gateway.status_by_order[intent.provider_order_id] = GatewayStatusResult(
+            provider_order_id=intent.provider_order_id,
+            raw_status="PAID",
+            is_paid=True,
+            paid_amount_paise=6000,
+            currency="INR",
+            transaction_reference_number="zp_tx_poll_202",
+        )
+
+        with (
+            patch("application.payments.use_cases.datetime") as mock_dt,
+            patch("interface.v1.payments.views.build_payment_use_cases") as mock_build,
+        ):
+            mock_dt.now.return_value = self.fixed_utc + timedelta(minutes=1)
+            mock_dt.fromisoformat = datetime.fromisoformat
+            mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+            mock_build.side_effect = lambda **kw: real_build_payment_use_cases(
+                gateway=fake_gateway, **kw
+            )
+            poll1 = self.client.get(
+                f"/api/v1/payments/intents/{intent.id}/status",
+                **self.student_headers,
+            )
+            poll2 = self.client.get(
+                f"/api/v1/payments/intents/{intent.id}/status",
+                **self.student_headers,
+            )
+
+        self.assertEqual(poll1.status_code, status.HTTP_200_OK)
+        self.assertEqual(poll1.data["status"], "CONFIRMED")
+        self.assertIsNotNone(poll1.data["order_id"])
+        self.assertEqual(poll2.data, poll1.data)
+        self.assertEqual(len(fake_gateway.status_calls), 1)
+        self.assertEqual(PublicOrder.objects.count(), 1)
+        self.assertEqual(PublicInvProduct.objects.get(id=self.product.id).current_stock, 4)
+        self.assertEqual(PublicInvTransaction.objects.count(), 1)
+
+        # Follow-up webhook for same payment does not duplicate order or inventory transaction
+        wh_after_poll = self._post_webhook(
+            {
+                "event_id": "evt_after_poll",
+                "event_type": "payment_succeeded",
+                "event_object": {
+                    "payment": {
+                        "payment_id": "zp_tx_poll_202",
+                        "reference_id": intent.provider_order_id,
+                        "amount": "60.00",
+                        "status": "succeeded",
+                    }
+                },
+            }
+        )
+        self.assertEqual(wh_after_poll.status_code, status.HTTP_200_OK)
+        self.assertFalse(wh_after_poll.data["promoted"])
+        self.assertEqual(wh_after_poll.data["order_id"], poll1.data["order_id"])
+        self.assertEqual(PublicOrder.objects.count(), 1)
+        self.assertEqual(PublicInvTransaction.objects.count(), 1)
+
+    def test_simultaneous_promotion_locks_row_and_prevents_duplicates(self) -> None:
+        fake_gateway = _FakePaymentGateway()
+        intent = self._create_intent(fake_gateway, qty=1)
+        raced_webhook_responses: list = []
+
+        def webhook_arrives_during_gateway_fetch(*, provider_order_id: str) -> GatewayStatusResult:
+            raced_webhook_responses.append(
+                self._post_webhook(
+                    {
+                        "event_id": "evt_race_1",
+                        "event_type": "payment_succeeded",
+                        "event_object": {
+                            "payment": {
+                                "payment_id": "zp_tx_race_1",
+                                "reference_id": provider_order_id,
+                                "amount": "60.00",
+                                "status": "succeeded",
+                            }
+                        },
+                    }
+                )
+            )
+            return GatewayStatusResult(
+                provider_order_id=provider_order_id,
+                raw_status="PAID",
+                is_paid=True,
+                paid_amount_paise=6000,
+                currency="INR",
+                transaction_reference_number="zp_tx_race_1",
+            )
+
+        sfu_calls = 0
+        orig_sfu = QuerySet.select_for_update
+
+        def track_sfu(qs_self, *args, **kwargs):
+            nonlocal sfu_calls
+            sfu_calls += 1
+            return orig_sfu(qs_self, *args, **kwargs)
+
+        with (
+            patch.object(QuerySet, "select_for_update", track_sfu),
+            patch("application.payments.use_cases.datetime") as mock_dt,
+            patch("interface.v1.payments.views.build_payment_use_cases") as mock_build,
+            patch.object(fake_gateway, "fetch_status", side_effect=webhook_arrives_during_gateway_fetch),
+        ):
+            mock_dt.now.return_value = self.fixed_utc + timedelta(minutes=1)
+            mock_dt.fromisoformat = datetime.fromisoformat
+            mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+            mock_build.side_effect = lambda **kw: real_build_payment_use_cases(
+                gateway=fake_gateway, **kw
+            )
+            poll_resp = self.client.get(
+                f"/api/v1/payments/intents/{intent.id}/status",
+                **self.student_headers,
+            )
+
+        self.assertGreater(sfu_calls, 0)
+        self.assertEqual(len(raced_webhook_responses), 1)
+        self.assertEqual(raced_webhook_responses[0].status_code, status.HTTP_200_OK)
+        self.assertTrue(raced_webhook_responses[0].data["promoted"])
+        self.assertEqual(poll_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(poll_resp.data["status"], "CONFIRMED")
+        self.assertEqual(poll_resp.data["order_id"], raced_webhook_responses[0].data["order_id"])
+        self.assertEqual(PublicOrder.objects.count(), 1)
+        self.assertEqual(PublicInvTransaction.objects.count(), 1)
+        self.assertEqual(PublicInvProduct.objects.get(id=self.product.id).current_stock, 4)
+
+    def test_rollback_when_inventory_deduction_fails(self) -> None:
+        fake_gateway = _FakePaymentGateway()
+        intent = self._create_intent(fake_gateway, qty=2)
+
+        with patch(
+            "infrastructure.persistence.repositories.DjangoInventoryRepository.append_transaction",
+            side_effect=RuntimeError("Simulated inventory ledger write failure"),
+        ):
+            resp = self._post_webhook(
+                {
+                    "event_id": "evt_inv_fail",
+                    "event_type": "payment_succeeded",
+                    "event_object": {
+                        "payment": {
+                            "payment_id": "zp_tx_inv_fail",
+                            "reference_id": intent.provider_order_id,
+                            "amount": "100.00",
+                            "status": "succeeded",
+                        }
+                    },
+                }
+            )
+        self.assertEqual(resp.status_code, status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+        intent.refresh_from_db()
+        self.assertEqual(intent.status, "INITIATED")
+        self.assertIsNone(intent.order_id)
+        self.assertIsNone(intent.paid_at)
+        self.assertIsNone(intent.transaction_reference_number)
+        self.assertEqual(PublicOrder.objects.count(), 0)
+        self.assertEqual(PublicOrderItem.objects.count(), 0)
+        self.assertEqual(PublicPayment.objects.count(), 0)
+        self.assertEqual(PublicInvTransaction.objects.count(), 0)
+        self.assertEqual(PaymentWebhookEventModel.objects.count(), 0)
+
+    def test_rollback_when_order_creation_fails(self) -> None:
+        fake_gateway = _FakePaymentGateway()
+        intent = self._create_intent(fake_gateway, qty=2)
+
+        with patch(
+            "infrastructure.persistence.repositories.DjangoOrderRepository.create_order_with_items",
+            side_effect=RuntimeError("Simulated order write failure"),
+        ):
+            resp = self._post_webhook(
+                {
+                    "event_id": "evt_order_fail",
+                    "event_type": "payment_succeeded",
+                    "event_object": {
+                        "payment": {
+                            "payment_id": "zp_tx_ord_fail",
+                            "reference_id": intent.provider_order_id,
+                            "amount": "100.00",
+                            "status": "succeeded",
+                        }
+                    },
+                }
+            )
+        self.assertEqual(resp.status_code, status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+        intent.refresh_from_db()
+        self.assertEqual(intent.status, "INITIATED")
+        self.assertIsNone(intent.order_id)
+        self.assertIsNone(intent.paid_at)
+        self.assertEqual(PublicOrder.objects.count(), 0)
+        self.assertEqual(PublicPayment.objects.count(), 0)
+        self.assertEqual(PublicInvTransaction.objects.count(), 0)
+        self.assertEqual(PaymentWebhookEventModel.objects.count(), 0)
+
+    def test_pending_failed_cancelled_and_expired_states_do_not_promote(self) -> None:
+        fake_gateway = _FakePaymentGateway()
+
+        # Pending webhook event leaves intent INITIATED with zero orders
+        i_pending = self._create_intent(fake_gateway, qty=1)
+        r_pending = self._post_webhook(
+            {
+                "event_id": "evt_pending",
+                "event_type": "payment_initiated",
+                "event_object": {
+                    "payment": {
+                        "reference_id": i_pending.provider_order_id,
+                        "status": "pending",
+                    }
+                },
+            }
+        )
+        self.assertEqual(r_pending.status_code, status.HTTP_200_OK)
+        self.assertFalse(r_pending.data["promoted"])
+        self.assertEqual(r_pending.data["status"], "INITIATED")
+        self.assertIsNone(r_pending.data["order_id"])
+
+        # Failed/cancelled webhook transitions intent to FAILED and releases held stock
+        i_cancelled = self._create_intent(fake_gateway, qty=1)
+        stock_during_hold = PublicInvProduct.objects.get(id=self.product.id).current_stock
+        r_cancelled = self._post_webhook(
+            {
+                "event_id": "evt_cancelled",
+                "event_type": "payment_cancelled",
+                "event_object": {
+                    "payment": {
+                        "reference_id": i_cancelled.provider_order_id,
+                        "status": "cancelled",
+                    }
+                },
+            }
+        )
+        self.assertEqual(r_cancelled.status_code, status.HTTP_200_OK)
+        self.assertFalse(r_cancelled.data["promoted"])
+        self.assertEqual(r_cancelled.data["status"], "FAILED")
+        self.assertIsNone(r_cancelled.data["order_id"])
+        self.assertEqual(
+            PublicInvProduct.objects.get(id=self.product.id).current_stock,
+            stock_during_hold + 1,
+        )
+
+        # Expired webhook releases stock and subsequent success webhook preserves EXPIRED
+        i_expired = self._create_intent(fake_gateway, qty=1)
+        r_expired = self._post_webhook(
+            {
+                "event_id": "evt_expired",
+                "event_type": "payments_session.expired",
+                "event_object": {
+                    "payments_session": {
+                        "reference_id": i_expired.provider_order_id,
+                        "status": "EXPIRED",
+                    }
+                },
+            }
+        )
+        self.assertEqual(r_expired.status_code, status.HTTP_200_OK)
+        self.assertEqual(r_expired.data["status"], "EXPIRED")
+        self.assertIsNone(r_expired.data["order_id"])
+        self.assertEqual(PublicOrder.objects.count(), 0)
+        self.assertEqual(PublicInvTransaction.objects.count(), 0)
+
+    def test_payment_hold_ttl_seconds_setting_controls_intent_expiry(self) -> None:
+        fake_gateway = _FakePaymentGateway()
+        with override_settings(PAYMENT_HOLD_TTL_SECONDS=600):
+            with (
+                patch("application.payments.use_cases.datetime") as mock_dt,
+                patch("interface.v1.payments.views.build_payment_use_cases") as mock_build,
+            ):
+                mock_dt.now.return_value = self.fixed_utc
+                mock_dt.fromisoformat = datetime.fromisoformat
+                mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+                mock_build.side_effect = lambda **kw: real_build_payment_use_cases(
+                    gateway=fake_gateway, **kw
+                )
+                resp = self.client.post(
+                    "/api/v1/payments/intents",
+                    {
+                        "canteen_id": str(self.canteen_id),
+                        "pickup_slot": "12:00",
+                        "provider": "ZOHO_PAY",
+                        "items": [{"menu_item_id": str(self.menu_item.id), "quantity": 1}],
+                    },
+                    format="json",
+                    HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()),
+                    **self.student_headers,
+                )
+        self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
+        intent = PaymentIntentModel.objects.get(id=resp.data["intent_id"])
+        self.assertEqual(intent.expires_at, self.fixed_utc + timedelta(seconds=600))

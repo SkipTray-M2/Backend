@@ -7,6 +7,7 @@ from django.urls import re_path
 from interface.v1.payments.views import (
     PaymentIntentCreateView,
     PaymentIntentStatusView,
+    ZohoWebhookView,
 )
 
 _INTENT_UUID = (
@@ -21,4 +22,5 @@ urlpatterns = [
         PaymentIntentStatusView.as_view(),
         name="payment-intent-status",
     ),
+    re_path(r"^webhooks/zoho/?$", ZohoWebhookView.as_view(), name="payment-zoho-webhook"),
 ]

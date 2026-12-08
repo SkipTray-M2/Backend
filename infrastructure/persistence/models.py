@@ -189,6 +189,22 @@ class PublicMenuItem(models.Model):
         db_table = "menu_items"
 
 
+class PublicPayment(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4)
+    tenant_id = models.UUIDField(null=True, blank=True)
+    user_id = models.UUIDField()
+    provider_order_id = models.TextField()
+    provider_payment_id = models.TextField(null=True, blank=True, unique=True)
+    amount = models.DecimalField(max_digits=10, decimal_places=2)
+    status = models.CharField(max_length=24, default="PENDING")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        managed = False
+        db_table = "payments"
+
+
 class PublicOrder(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4)
     tenant_id = models.UUIDField()

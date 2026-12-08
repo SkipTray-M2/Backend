@@ -209,6 +209,23 @@ PAYMENT_WEBHOOK_SECRET = os.getenv("PAYMENT_WEBHOOK_SECRET")
 if not PAYMENT_WEBHOOK_SECRET and not DEBUG:
     raise ImproperlyConfigured("PAYMENT_WEBHOOK_SECRET environment variable is required when DEBUG is False.")
 
+ZOHO_PAY_CLIENT_ID = os.getenv("ZOHO_PAY_CLIENT_ID", "").strip()
+ZOHO_PAY_CLIENT_SECRET = os.getenv("ZOHO_PAY_CLIENT_SECRET", "").strip()
+ZOHO_PAY_REFRESH_TOKEN = os.getenv("ZOHO_PAY_REFRESH_TOKEN", "").strip()
+ZOHO_PAY_ACCOUNT_ID = os.getenv("ZOHO_PAY_ACCOUNT_ID", "").strip()
+ZOHO_PAY_WEBHOOK_SECRET = os.getenv("ZOHO_PAY_WEBHOOK_SECRET", "").strip()
+ZOHO_PAY_BASE_URL = (
+    os.getenv("ZOHO_PAY_BASE_URL", "").strip() or "https://payments.zoho.in/api/v1"
+).rstrip("/")
+
+_raw_hold_ttl_seconds = os.getenv("PAYMENT_HOLD_TTL_SECONDS", "").strip()
+try:
+    PAYMENT_HOLD_TTL_SECONDS = int(_raw_hold_ttl_seconds) if _raw_hold_ttl_seconds else 300
+except ValueError as exc:
+    raise ImproperlyConfigured("PAYMENT_HOLD_TTL_SECONDS must be a valid integer.") from exc
+if PAYMENT_HOLD_TTL_SECONDS <= 0:
+    raise ImproperlyConfigured("PAYMENT_HOLD_TTL_SECONDS must be greater than zero.")
+
 if not DEBUG:
     SECURE_SSL_REDIRECT = True
     SESSION_COOKIE_SECURE = True

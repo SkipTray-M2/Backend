@@ -1,12 +1,16 @@
-"""Thin DRF APIViews for idempotent payment intent creation and status reconciliation."""
+"""Thin DRF APIViews for payment intents, status reconciliation, and Zoho webhooks."""
 
 from __future__ import annotations
 
+import os
 from typing import Any
 from uuid import UUID
 
+from django.conf import settings
+from django.utils.decorators import method_decorator
+from django.views.decorators.csrf import csrf_exempt
 from rest_framework import status
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -16,6 +20,9 @@ from application.payments.use_cases import (
     CreatePaymentIntentUseCase,
     GetPaymentIntentStatusUseCase,
     PaymentIntentItemInput,
+    PromotePaymentIntentToOrderUseCase,
+    VerifyZohoWebhookCommand,
+    VerifyZohoWebhookUseCase,
     validate_idempotency_key,
 )
 from domain.common.exceptions import ValidationDomainException
@@ -25,8 +32,14 @@ from infrastructure.auth.permissions import (
     IsStudentOrTeacher,
     ResolveTenantPermission,
 )
+from infrastructure.notifications.expo_push_adapter import ExpoPushAdapter
 from infrastructure.payments.gateways import ZohoPaymentsAdapter
 from infrastructure.payments.repositories import DjangoPaymentIntentRepository
+from infrastructure.persistence.repositories import (
+    DjangoInventoryRepository,
+    DjangoNotificationRepository,
+    DjangoOrderRepository,
+)
 from infrastructure.persistence.uow import DjangoUnitOfWork
 from interface.v1.exceptions import v1_exception_handler
 from interface.v1.payments.serializers import CreatePaymentIntentSerializer
@@ -36,9 +49,17 @@ def build_payment_use_cases(
     *,
     gateway: PaymentGatewayPort | dict[str, PaymentGatewayPort] | None = None,
     uow_factory=DjangoUnitOfWork,
+    webhook_secret: str | None = None,
+    push_gateway=None,
+    hold_ttl_seconds: int | None = None,
 ) -> dict[str, Any]:
-    """Wire payment intent repository, gateway adapters, and use cases."""
+    """Wire payment intent repository, shared order promoter, gateway adapters, and use cases."""
     intent_repo = DjangoPaymentIntentRepository()
+    order_repo = DjangoOrderRepository()
+    inventory_repo = DjangoInventoryRepository()
+    notification_repo = DjangoNotificationRepository()
+    pusher = push_gateway or ExpoPushAdapter()
+
     resolved_gateway: PaymentGatewayPort | dict[str, PaymentGatewayPort] = (
         gateway
         if gateway is not None
@@ -46,16 +67,48 @@ def build_payment_use_cases(
             "ZOHO_PAY": ZohoPaymentsAdapter(),
         }
     )
+    resolved_hold_ttl = int(
+        hold_ttl_seconds
+        if hold_ttl_seconds is not None
+        else (getattr(settings, "PAYMENT_HOLD_TTL_SECONDS", 300) or 300)
+    )
+    resolved_webhook_secret = (
+        webhook_secret
+        if webhook_secret is not None
+        else (
+            getattr(settings, "ZOHO_PAY_WEBHOOK_SECRET", "")
+            or os.getenv("ZOHO_PAY_WEBHOOK_SECRET", "")
+        )
+    )
+
+    order_promoter = PromotePaymentIntentToOrderUseCase(
+        uow_factory=uow_factory,
+        intent_repo=intent_repo,
+        order_repo=order_repo,
+        inventory_repo=inventory_repo,
+        notification_repo=notification_repo,
+        push_gateway=pusher,
+    )
+
     return {
+        "promote_payment_intent_to_order": order_promoter,
         "create_payment_intent": CreatePaymentIntentUseCase(
             uow_factory,
             intent_repo,
             resolved_gateway,
+            hold_ttl_seconds=resolved_hold_ttl,
         ),
         "get_payment_intent_status": GetPaymentIntentStatusUseCase(
             uow_factory,
             intent_repo,
             resolved_gateway,
+            order_promoter=order_promoter,
+        ),
+        "verify_zoho_webhook": VerifyZohoWebhookUseCase(
+            uow_factory=uow_factory,
+            intent_repo=intent_repo,
+            order_promoter=order_promoter,
+            webhook_secret=resolved_webhook_secret,
         ),
     }
 
@@ -152,3 +205,36 @@ class PaymentIntentStatusView(_BasePaymentConsumerAPIView):
             },
             status=status.HTTP_200_OK,
         )
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class ZohoWebhookView(APIView):
+    """POST /api/v1/payments/webhooks/zoho: HMAC-authenticated webhook receiver."""
+
+    authentication_classes = []
+    permission_classes = [AllowAny]
+    throttle_classes = []
+
+    def get_exception_handler(self):
+        return v1_exception_handler
+
+    def dispatch(self, request, *args, **kwargs):
+        try:
+            return super().dispatch(request, *args, **kwargs)
+        except Exception as exc:
+            return v1_exception_handler(exc, {"view": self, "request": request})
+
+    def post(self, request):
+        signature_header = (
+            request.headers.get("X-Zoho-Webhook-Signature")
+            or request.headers.get("X-Zoho-Signature")
+            or ""
+        )
+        use_case = build_payment_use_cases()["verify_zoho_webhook"]
+        result = use_case.execute(
+            VerifyZohoWebhookCommand(
+                raw_body=request.body,
+                signature_header=signature_header,
+            )
+        )
+        return Response(result, status=status.HTTP_200_OK)

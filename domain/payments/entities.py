@@ -49,6 +49,8 @@ class PaymentIntentEntity:
     order_id: UUID | None
     expires_at: datetime
     created_at: datetime
+    paid_at: datetime | None = None
+    transaction_reference_number: str | None = None
 
 
 def verify_request_hash(existing_hash: str, incoming_hash: str) -> None:

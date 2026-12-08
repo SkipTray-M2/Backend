@@ -8,7 +8,7 @@ from typing import Any
 from uuid import UUID
 import uuid
 
-from django.db import models, transaction
+from django.db import connection, transaction
 from django.db.models import Count, F
 from django.utils import timezone
 
@@ -18,46 +18,17 @@ from infrastructure.persistence.models import (
     PublicCanteen,
     PublicCanteenTaxConfig,
     PublicInvProduct,
+    PublicInvTransaction,
     PublicLunchSlotConfig,
     PublicMenuItem,
     PublicOrder,
+    PublicPayment,
     PublicProfile,
 )
-
-
-class PaymentIntentModel(models.Model):
-    """Unmanaged ORM model mapped to public.payment_intents (PRD 6B - BE 1)."""
-
-    id = models.UUIDField(primary_key=True, default=uuid.uuid4)
-    tenant_id = models.UUIDField()
-    canteen_id = models.UUIDField()
-    user_id = models.UUIDField()
-    idempotency_key = models.UUIDField()
-    request_hash = models.CharField(max_length=64)
-    cart_snapshot = models.JSONField(default=dict)
-    pickup_slot = models.DateTimeField()
-    amount_paise = models.IntegerField()
-    currency = models.CharField(max_length=8, default="INR")
-    provider = models.CharField(max_length=24)
-    provider_order_id = models.CharField(max_length=128, unique=True)
-    payment_session_id = models.CharField(max_length=255)
-    upi_uri = models.TextField(blank=True, default="")
-    payment_url = models.TextField(blank=True, default="")
-    status = models.CharField(max_length=32, default="INITIATED")
-    order_id = models.UUIDField(null=True, blank=True)
-    expires_at = models.DateTimeField()
-    created_at = models.DateTimeField(default=timezone.now)
-
-    class Meta:
-        managed = False
-        app_label = "infrastructure"
-        db_table = "payment_intents"
-        constraints = [
-            models.UniqueConstraint(
-                fields=["user_id", "idempotency_key"],
-                name="uq_payment_intents_user_idempotency",
-            )
-        ]
+from infrastructure.persistence.payment_models import (
+    PaymentIntentModel,
+    PaymentWebhookEventModel,
+)
 
 
 def _lock_qs(queryset, for_update: bool):
@@ -85,6 +56,8 @@ def _serialize_intent(obj: PaymentIntentModel) -> dict[str, Any]:
         "payment_url": obj.payment_url,
         "status": obj.status,
         "order_id": obj.order_id,
+        "paid_at": obj.paid_at,
+        "transaction_reference_number": obj.transaction_reference_number,
         "expires_at": obj.expires_at,
         "created_at": obj.created_at,
     }
@@ -166,6 +139,32 @@ class DjangoPaymentIntentRepository:
         for_update: bool = False,
     ) -> dict[str, Any] | None:
         qs = _lock_qs(PaymentIntentModel.objects.filter(id=intent_id), for_update)
+        obj = qs.first()
+        return _serialize_intent(obj) if obj is not None else None
+
+    def get_by_provider_order_id(
+        self,
+        provider_order_id: str,
+        *,
+        for_update: bool = False,
+    ) -> dict[str, Any] | None:
+        qs = _lock_qs(
+            PaymentIntentModel.objects.filter(provider_order_id=provider_order_id),
+            for_update,
+        )
+        obj = qs.first()
+        return _serialize_intent(obj) if obj is not None else None
+
+    def get_by_payment_session_id(
+        self,
+        payment_session_id: str,
+        *,
+        for_update: bool = False,
+    ) -> dict[str, Any] | None:
+        qs = _lock_qs(
+            PaymentIntentModel.objects.filter(payment_session_id=payment_session_id),
+            for_update,
+        )
         obj = qs.first()
         return _serialize_intent(obj) if obj is not None else None
 
@@ -452,6 +451,8 @@ class DjangoPaymentIntentRepository:
         intent_id: UUID,
         status: str,
         order_id: UUID | None = None,
+        paid_at: datetime | None = None,
+        transaction_reference_number: str | None = None,
     ) -> dict[str, Any] | None:
         with transaction.atomic():
             obj = _lock_qs(
@@ -460,10 +461,131 @@ class DjangoPaymentIntentRepository:
             ).first()
             if obj is None:
                 return None
+            update_fields = ["status"]
             obj.status = status
             if order_id is not None:
                 obj.order_id = order_id
-                obj.save(update_fields=["status", "order_id"])
-            else:
-                obj.save(update_fields=["status"])
+                update_fields.append("order_id")
+            if paid_at is not None:
+                obj.paid_at = paid_at
+                update_fields.append("paid_at")
+            if transaction_reference_number:
+                obj.transaction_reference_number = transaction_reference_number
+                update_fields.append("transaction_reference_number")
+            obj.save(update_fields=update_fields)
             return _serialize_intent(obj)
+
+    def has_inventory_transactions_for_order(self, order_id: UUID) -> bool:
+        return PublicInvTransaction.objects.filter(reference_id=order_id).exists()
+
+    def record_paid_payment(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: UUID,
+        provider_order_id: str,
+        provider_payment_id: str | None,
+        amount: Decimal,
+        now_utc: datetime,
+    ) -> UUID | None:
+        if "payments" not in set(connection.introspection.table_names()):
+            return None
+        existing = None
+        if provider_payment_id:
+            existing = PublicPayment.objects.filter(
+                provider_payment_id=provider_payment_id
+            ).first()
+        if existing is None:
+            existing = PublicPayment.objects.filter(
+                provider_order_id=provider_order_id
+            ).first()
+        if existing is not None:
+            update_fields: list[str] = []
+            if existing.status != "PAID":
+                existing.status = "PAID"
+                update_fields.append("status")
+            if provider_payment_id and not existing.provider_payment_id:
+                existing.provider_payment_id = provider_payment_id
+                update_fields.append("provider_payment_id")
+            if update_fields:
+                existing.updated_at = now_utc
+                update_fields.append("updated_at")
+                existing.save(update_fields=update_fields)
+            return existing.id
+
+        payment = PublicPayment.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=tenant_id,
+            user_id=user_id,
+            provider_order_id=provider_order_id,
+            provider_payment_id=provider_payment_id or None,
+            amount=amount,
+            status="PAID",
+            created_at=now_utc,
+            updated_at=now_utc,
+        )
+        return payment.id
+
+    def get_webhook_event(
+        self,
+        *,
+        provider: str,
+        provider_event_id: str,
+    ) -> dict[str, Any] | None:
+        if "payment_webhook_events" not in set(connection.introspection.table_names()):
+            return None
+        obj = PaymentWebhookEventModel.objects.filter(
+            provider=provider,
+            provider_event_id=provider_event_id,
+        ).first()
+        if obj is None:
+            return None
+        return {
+            "id": obj.id,
+            "provider": obj.provider,
+            "provider_event_id": obj.provider_event_id,
+            "provider_order_id": obj.provider_order_id,
+            "event_type": obj.event_type,
+            "signature_valid": obj.signature_valid,
+            "processed_at": obj.processed_at,
+        }
+
+    def record_webhook_event(
+        self,
+        *,
+        provider: str,
+        provider_event_id: str,
+        provider_order_id: str,
+        event_type: str,
+        raw_payload: dict[str, Any],
+        signature_valid: bool,
+        processed_at: datetime | None,
+    ) -> dict[str, Any] | None:
+        if "payment_webhook_events" not in set(connection.introspection.table_names()):
+            return None
+        obj, created = PaymentWebhookEventModel.objects.get_or_create(
+            provider=provider,
+            provider_event_id=provider_event_id,
+            defaults={
+                "id": uuid.uuid4(),
+                "provider_order_id": provider_order_id,
+                "event_type": event_type,
+                "raw_payload": raw_payload,
+                "signature_valid": signature_valid,
+                "processed_at": processed_at,
+            },
+        )
+        if not created and processed_at is not None and obj.processed_at is None:
+            obj.processed_at = processed_at
+            obj.signature_valid = signature_valid
+            obj.provider_order_id = provider_order_id or obj.provider_order_id
+            obj.save(update_fields=["processed_at", "signature_valid", "provider_order_id"])
+        return {
+            "id": obj.id,
+            "provider": obj.provider,
+            "provider_event_id": obj.provider_event_id,
+            "provider_order_id": obj.provider_order_id,
+            "event_type": obj.event_type,
+            "signature_valid": obj.signature_valid,
+            "processed_at": obj.processed_at,
+        }
