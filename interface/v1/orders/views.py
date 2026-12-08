@@ -38,12 +38,8 @@ def is_paid_canteen(tenant_id: UUID, canteen_id: UUID) -> bool:
             }
             if "is_paid_canteen" not in columns:
                 return False
-            db_canteen_id = (
-                canteen_id.hex if connection.vendor == "sqlite" else str(canteen_id)
-            )
-            db_tenant_id = (
-                tenant_id.hex if connection.vendor == "sqlite" else str(tenant_id)
-            )
+            db_canteen_id = canteen_id.hex if connection.vendor == "sqlite" else str(canteen_id)
+            db_tenant_id = tenant_id.hex if connection.vendor == "sqlite" else str(tenant_id)
             cursor.execute(
                 "SELECT is_paid_canteen FROM canteens WHERE id = %s AND tenant_id = %s",
                 [db_canteen_id, db_tenant_id],
@@ -64,7 +60,7 @@ def has_confirmed_payment_intent(
     canteen_id: UUID,
     payment_intent_id: Any,
 ) -> bool:
-    """Verify a CONFIRMED payment intent owned by user_id for the canteen and tenant."""
+    """Verify a PAID payment intent owned by user_id for the canteen and tenant."""
     if payment_intent_id is None or str(payment_intent_id).strip() == "":
         return False
     try:
@@ -77,7 +73,7 @@ def has_confirmed_payment_intent(
         tenant_id=tenant_id,
         user_id=user_id,
         canteen_id=canteen_id,
-        status=PaymentStatus.CONFIRMED.value,
+        status=PaymentStatus.PAID.value,
     ).exists()
 
 

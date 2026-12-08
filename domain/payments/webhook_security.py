@@ -1,44 +1,11 @@
-"""Pure-Python webhook HMAC-SHA256 signature verifiers for Cashfree and Zoho."""
+"""Pure-Python webhook HMAC-SHA256 signature verifier for Zoho Payments."""
 
-import base64
 import hashlib
 import hmac
 import time
 
 _HEX_CHARS = frozenset("0123456789abcdefABCDEF")
 DEFAULT_TIMESTAMP_TOLERANCE_SECONDS = 300
-
-
-def verify_cashfree_signature(
-    raw_body: bytes,
-    timestamp: str,
-    signature: str,
-    secret: str,
-) -> bool:
-    """
-    Verify Cashfree webhook HMAC-SHA256 signature.
-
-    Algorithm:
-        signed_payload = timestamp.encode("utf-8") + raw_body
-        expected = Base64(HMAC-SHA256(secret.encode("utf-8"), signed_payload))
-        compare_digest(expected, signature.strip())
-    """
-    if (
-        not isinstance(raw_body, bytes)
-        or not raw_body
-        or not isinstance(timestamp, str)
-        or not timestamp
-        or not isinstance(signature, str)
-        or not signature.strip()
-        or not isinstance(secret, str)
-        or not secret
-    ):
-        return False
-
-    signed_payload = timestamp.encode("utf-8") + raw_body
-    digest = hmac.new(secret.encode("utf-8"), signed_payload, hashlib.sha256).digest()
-    expected = base64.b64encode(digest).decode("ascii")
-    return hmac.compare_digest(expected, signature.strip())
 
 
 def verify_zoho_signature(

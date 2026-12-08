@@ -8,6 +8,7 @@ from interface.v1.payments.admin_views import TenantPaymentIntentListView
 from interface.v1.payments.views import (
     PaymentIntentCreateView,
     PaymentIntentStatusView,
+    ZohoWebhookView,
 )
 
 app_name = "payments"
@@ -34,5 +35,10 @@ urlpatterns = [
         rf"^intents/{_INTENT_UUID}/status/?$",
         PaymentIntentStatusView.as_view(),
         name="payment-intent-status",
+    ),
+    re_path(
+        r"^webhooks/zoho/?$",
+        ZohoWebhookView.as_view(),
+        name="payment-zoho-webhook",
     ),
 ]

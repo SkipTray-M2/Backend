@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import ast
-from datetime import datetime, timedelta, timezone
+import uuid
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from unittest.mock import MagicMock, patch
-import uuid
 
 from django.db import connection
 from django.test import SimpleTestCase, override_settings
@@ -23,7 +24,11 @@ from infrastructure.persistence.models import (
 )
 from infrastructure.persistence.payment_models import PaymentIntentModel
 from interface.v1.orders.views import OrderPlaceView
-from interface.v1.tests import TEST_JWT_SECRET, _build_ddl_statements, _make_supabase_jwt
+from interface.v1.tests import (
+    TEST_JWT_SECRET,
+    _build_ddl_statements,
+    _make_supabase_jwt,
+)
 
 urlpatterns = [
     path("api/v1/payments/", include("interface.v1.payments.urls")),
@@ -95,8 +100,14 @@ class PaidCanteenGuardAndLedgerApiTests(APITestCase):
     @classmethod
     def setUpClass(cls) -> None:
         super().setUpClass()
+        is_postgres = connection.vendor == "postgresql"
+        uuid_type = "UUID" if is_postgres else "TEXT"
+        dt_type = "TIMESTAMPTZ" if is_postgres else "TEXT"
+        json_type = "JSONB" if is_postgres else "TEXT"
+        json_default = "'[]'::jsonb" if is_postgres else "'[]'"
+        gst_type = "NUMERIC(5,2)" if is_postgres else "REAL"
         with connection.cursor() as cursor:
-            for ddl in _build_ddl_statements(connection.vendor == "postgresql"):
+            for ddl in _build_ddl_statements(is_postgres):
                 cursor.execute(ddl)
             canteen_cols = {
                 col.name
@@ -107,37 +118,43 @@ class PaidCanteenGuardAndLedgerApiTests(APITestCase):
                     "ALTER TABLE canteens ADD COLUMN is_paid_canteen BOOLEAN NOT NULL DEFAULT FALSE"
                 )
             cursor.execute(
-                """
+                f"""
                 CREATE TABLE IF NOT EXISTS payment_intents (
-                    id TEXT PRIMARY KEY,
-                    tenant_id TEXT NOT NULL,
-                    canteen_id TEXT NOT NULL,
-                    user_id TEXT NOT NULL,
-                    idempotency_key TEXT NOT NULL,
-                    request_hash TEXT NOT NULL,
-                    cart_snapshot TEXT NOT NULL,
-                    pickup_slot TIMESTAMP NOT NULL,
+                    id {uuid_type} PRIMARY KEY,
+                    tenant_id {uuid_type} NOT NULL,
+                    canteen_id {uuid_type} NOT NULL,
+                    user_id {uuid_type} NOT NULL,
+                    idempotency_key VARCHAR(128) NOT NULL,
+                    request_hash VARCHAR(128) NOT NULL,
+                    cart_snapshot {json_type} NOT NULL DEFAULT {json_default},
+                    pickup_slot {dt_type} NOT NULL,
+                    subtotal_paise INTEGER NOT NULL DEFAULT 0,
+                    gst_rate_percent {gst_type} NOT NULL DEFAULT 0.00,
+                    gst_amount_paise INTEGER NOT NULL DEFAULT 0,
                     amount_paise INTEGER NOT NULL,
-                    currency TEXT NOT NULL,
-                    provider TEXT NOT NULL,
-                    provider_order_id TEXT UNIQUE NOT NULL,
-                    payment_session_id TEXT NOT NULL,
-                    upi_uri TEXT NOT NULL,
-                    payment_url TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    order_id TEXT,
-                    expires_at TIMESTAMP NOT NULL,
-                    created_at TIMESTAMP NOT NULL
+                    is_tax_inclusive BOOLEAN NOT NULL DEFAULT TRUE,
+                    currency VARCHAR(8) NOT NULL DEFAULT 'INR',
+                    provider VARCHAR(32) NOT NULL,
+                    provider_order_id VARCHAR(128) UNIQUE NOT NULL,
+                    payment_session_id VARCHAR(255) NOT NULL DEFAULT '',
+                    upi_uri TEXT NOT NULL DEFAULT '',
+                    payment_url TEXT NOT NULL DEFAULT '',
+                    status VARCHAR(32) NOT NULL,
+                    order_id {uuid_type} NULL,
+                    expires_at {dt_type} NOT NULL,
+                    created_at {dt_type} NOT NULL
                 )
                 """
             )
 
     @classmethod
     def tearDownClass(cls) -> None:
+        is_postgres = connection.vendor == "postgresql"
+        cascade = " CASCADE" if is_postgres else ""
         with connection.cursor() as cursor:
-            cursor.execute("DROP TABLE IF EXISTS payment_intents")
-            if connection.vendor == "postgresql":
-                cursor.execute("DROP TABLE IF EXISTS auth.users")
+            cursor.execute(f"DROP TABLE IF EXISTS payment_intents{cascade}")
+            if is_postgres:
+                cursor.execute("DROP TABLE IF EXISTS auth.users CASCADE")
             for table in (
                 "order_security_audit_log",
                 "admin_provisioning_audit_log",
@@ -147,11 +164,11 @@ class PaidCanteenGuardAndLedgerApiTests(APITestCase):
                 "tenant_settings",
                 "tenants",
             ):
-                cursor.execute(f"DROP TABLE IF EXISTS {table}")
+                cursor.execute(f"DROP TABLE IF EXISTS {table}{cascade}")
         super().tearDownClass()
 
     def setUp(self) -> None:
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         self.tenant_a = PublicTenant.objects.create(
             id=uuid.uuid4(),
             name="Uni Alpha",
@@ -189,14 +206,14 @@ class PaidCanteenGuardAndLedgerApiTests(APITestCase):
             is_active=True,
         )
         with connection.cursor() as cursor:
-            canteen_id_param = (
-                str(self.paid_canteen.id)
-                if connection.vendor == "postgresql"
-                else self.paid_canteen.id.hex
+            db_paid_id = (
+                self.paid_canteen.id.hex
+                if connection.vendor == "sqlite"
+                else str(self.paid_canteen.id)
             )
             cursor.execute(
                 "UPDATE canteens SET is_paid_canteen = TRUE WHERE id = %s",
-                [canteen_id_param],
+                [db_paid_id],
             )
 
         self.student_id = uuid.uuid4()
@@ -241,11 +258,15 @@ class PaidCanteenGuardAndLedgerApiTests(APITestCase):
             request_hash="hash-1",
             cart_snapshot=[],
             pickup_slot=now + timedelta(minutes=30),
+            subtotal_paise=12500,
+            gst_rate_percent=Decimal("5.00"),
+            gst_amount_paise=595,
             amount_paise=12500,
+            is_tax_inclusive=True,
             currency="INR",
-            provider=PaymentProvider.CASHFREE.value,
-            provider_order_id="cf_order_confirmed",
-            status=PaymentStatus.CONFIRMED.value,
+            provider=PaymentProvider.ZOHO_PAY.value,
+            provider_order_id="zp_order_confirmed",
+            status=PaymentStatus.PAID.value,
             order_id=self.confirmed_order_id,
             expires_at=now + timedelta(minutes=5),
         )
@@ -258,15 +279,19 @@ class PaidCanteenGuardAndLedgerApiTests(APITestCase):
             request_hash="hash-2",
             cart_snapshot=[],
             pickup_slot=now + timedelta(minutes=30),
+            subtotal_paise=8000,
+            gst_rate_percent=Decimal("5.00"),
+            gst_amount_paise=381,
             amount_paise=8000,
+            is_tax_inclusive=True,
             currency="INR",
             provider=PaymentProvider.ZOHO_PAY.value,
             provider_order_id="zp_order_refund",
             status=PaymentStatus.REFUND_REQUIRED.value,
-            order_id=uuid.uuid4(),  # Must serialize as null when not CONFIRMED
+            order_id=uuid.uuid4(),  # Must serialize as null when not PAID
             expires_at=now + timedelta(minutes=5),
         )
-        self.intent_initiated = PaymentIntentModel.objects.create(
+        self.intent_pending = PaymentIntentModel.objects.create(
             id=uuid.uuid4(),
             tenant_id=self.tenant_a.id,
             canteen_id=self.paid_canteen.id,
@@ -275,11 +300,15 @@ class PaidCanteenGuardAndLedgerApiTests(APITestCase):
             request_hash="hash-3",
             cart_snapshot=[],
             pickup_slot=now + timedelta(minutes=30),
+            subtotal_paise=5000,
+            gst_rate_percent=Decimal("5.00"),
+            gst_amount_paise=238,
             amount_paise=5000,
+            is_tax_inclusive=True,
             currency="INR",
-            provider=PaymentProvider.CASHFREE.value,
-            provider_order_id="cf_order_initiated",
-            status=PaymentStatus.INITIATED.value,
+            provider=PaymentProvider.ZOHO_PAY.value,
+            provider_order_id="zp_order_pending",
+            status=PaymentStatus.PENDING.value,
             order_id=None,
             expires_at=now + timedelta(minutes=5),
         )
@@ -292,10 +321,14 @@ class PaidCanteenGuardAndLedgerApiTests(APITestCase):
             request_hash="hash-4",
             cart_snapshot=[],
             pickup_slot=now + timedelta(minutes=30),
+            subtotal_paise=9900,
+            gst_rate_percent=Decimal("5.00"),
+            gst_amount_paise=471,
             amount_paise=9900,
+            is_tax_inclusive=True,
             currency="INR",
-            provider=PaymentProvider.CASHFREE.value,
-            provider_order_id="cf_order_other_tenant",
+            provider=PaymentProvider.ZOHO_PAY.value,
+            provider_order_id="zp_order_other_tenant",
             status=PaymentStatus.REFUND_REQUIRED.value,
             order_id=None,
             expires_at=now + timedelta(minutes=5),
@@ -322,12 +355,12 @@ class PaidCanteenGuardAndLedgerApiTests(APITestCase):
                 self._order_payload(self.paid_canteen.id),
                 format="json",
             )
-            # Unconfirmed (INITIATED) payment_intent_id
+            # Unpaid (PENDING) payment_intent_id
             resp_initiated = self.client.post(
                 "/api/v1/orders/",
                 self._order_payload(
                     self.paid_canteen.id,
-                    payment_intent_id=str(self.intent_initiated.id),
+                    payment_intent_id=str(self.intent_pending.id),
                 ),
                 format="json",
             )
@@ -395,7 +428,7 @@ class PaidCanteenGuardAndLedgerApiTests(APITestCase):
             {
                 str(self.intent_confirmed.id),
                 str(self.intent_refund_required.id),
-                str(self.intent_initiated.id),
+                str(self.intent_pending.id),
             },
         )
 
@@ -409,7 +442,7 @@ class PaidCanteenGuardAndLedgerApiTests(APITestCase):
             str(self.confirmed_order_id),
         )
         self.assertIsNone(by_id[str(self.intent_refund_required.id)]["order_id"])
-        self.assertIsNone(by_id[str(self.intent_initiated.id)]["order_id"])
+        self.assertIsNone(by_id[str(self.intent_pending.id)]["order_id"])
 
     def test_uni_admin_filters_by_status_refund_required(self) -> None:
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {self.uni_admin_token}")

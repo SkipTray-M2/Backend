@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
+from django.conf import settings
 from rest_framework import status
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -12,10 +13,12 @@ from rest_framework.views import APIView
 
 from application.payments.ports import PaymentGatewayPort
 from application.payments.use_cases import (
+    ConfirmPaymentRefundUseCase,
     CreatePaymentIntentCommand,
     CreatePaymentIntentUseCase,
     GetPaymentIntentStatusUseCase,
     PaymentIntentItemInput,
+    ProcessPaymentWebhookUseCase,
     validate_idempotency_key,
 )
 from domain.common.exceptions import ValidationDomainException
@@ -56,6 +59,14 @@ def build_payment_use_cases(
             uow_factory,
             intent_repo,
             resolved_gateway,
+        ),
+        "process_payment_webhook": ProcessPaymentWebhookUseCase(
+            uow_factory,
+            intent_repo,
+        ),
+        "confirm_payment_refund": ConfirmPaymentRefundUseCase(
+            uow_factory,
+            intent_repo,
         ),
     }
 
@@ -125,10 +136,17 @@ class PaymentIntentCreateView(_BasePaymentConsumerAPIView):
         return Response(
             {
                 "intent_id": result["intent_id"],
+                "provider": result["provider"],
+                "currency": result["currency"],
+                "subtotal_paise": result["subtotal_paise"],
+                "gst_rate_percent": result["gst_rate_percent"],
+                "gst_amount_paise": result["gst_amount_paise"],
+                "is_tax_inclusive": result["is_tax_inclusive"],
+                "amount_paise": result["amount_paise"],
+                "status": result["status"],
                 "upi_uri": result["upi_uri"],
                 "payment_url": result["payment_url"],
                 "expires_at": result["expires_at"],
-                "amount_paise": result["amount_paise"],
             },
             status=http_status,
         )
@@ -152,3 +170,34 @@ class PaymentIntentStatusView(_BasePaymentConsumerAPIView):
             },
             status=status.HTTP_200_OK,
         )
+
+
+class ZohoWebhookView(APIView):
+    """POST /api/v1/payments/webhooks/zoho: authenticated Zoho Payments webhook."""
+
+    authentication_classes: tuple = ()
+    permission_classes: tuple = ()
+
+    def get_exception_handler(self):
+        return v1_exception_handler
+
+    def dispatch(self, request, *args, **kwargs):
+        try:
+            return super().dispatch(request, *args, **kwargs)
+        except Exception as exc:
+            return v1_exception_handler(exc, {"view": self, "request": request})
+
+    def post(self, request):
+        signature_header = (
+            request.headers.get("X-Zoho-Webhook-Signature")
+            or request.headers.get("Zoho-Webhook-Signature")
+            or ""
+        )
+        webhook_secret = getattr(settings, "PAYMENT_WEBHOOK_SECRET", None) or ""
+        use_case = build_payment_use_cases()["process_payment_webhook"]
+        result = use_case.execute(
+            raw_body=request.body,
+            signature_header=signature_header,
+            webhook_secret=webhook_secret,
+        )
+        return Response(result, status=status.HTTP_200_OK)
