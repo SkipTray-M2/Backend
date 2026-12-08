@@ -2151,6 +2151,27 @@ class PostgresRealConcurrencyTests(TransactionTestCase):
             cursor.execute("DROP TABLE IF EXISTS payment_intents CASCADE")
         super().tearDownClass()
 
+    def _clear_unmanaged_tables(self) -> None:
+        PaymentWebhookEventModel.objects.all().delete()
+        PaymentIntentModel.objects.all().delete()
+        PublicOrder.objects.all().delete()
+        PublicMenuItem.objects.all().delete()
+        PublicInvProduct.objects.all().delete()
+        PublicCanteenTaxConfig.objects.all().delete()
+        PublicLunchSlotConfig.objects.all().delete()
+        PublicCanteen.objects.all().delete()
+        PublicProfile.objects.all().delete()
+        PublicTenantSettings.objects.all().delete()
+        PublicTenant.objects.all().delete()
+
+    def setUp(self) -> None:
+        super().setUp()
+        self._clear_unmanaged_tables()
+
+    def tearDown(self) -> None:
+        self._clear_unmanaged_tables()
+        super().tearDown()
+
     def test_postgres_last_stock_and_duplicate_idempotency_concurrency(self) -> None:
         now = datetime.now(UTC)
         tenant_id = uuid.uuid4()
