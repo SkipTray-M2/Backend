@@ -100,48 +100,61 @@ class PaidCanteenGuardAndLedgerApiTests(APITestCase):
     @classmethod
     def setUpClass(cls) -> None:
         super().setUpClass()
+        is_postgres = connection.vendor == "postgresql"
+        uuid_type = "UUID" if is_postgres else "TEXT"
+        dt_type = "TIMESTAMPTZ" if is_postgres else "TEXT"
+        json_type = "JSONB" if is_postgres else "TEXT"
+        json_default = "'[]'::jsonb" if is_postgres else "'[]'"
+        gst_type = "NUMERIC(5,2)" if is_postgres else "REAL"
         with connection.cursor() as cursor:
-            for ddl in _build_ddl_statements(connection.vendor == "postgresql"):
+            for ddl in _build_ddl_statements(is_postgres):
                 cursor.execute(ddl)
+            canteen_cols = {
+                col.name
+                for col in connection.introspection.get_table_description(cursor, "canteens")
+            }
+            if "is_paid_canteen" not in canteen_cols:
+                cursor.execute(
+                    "ALTER TABLE canteens ADD COLUMN is_paid_canteen BOOLEAN NOT NULL DEFAULT FALSE"
+                )
             cursor.execute(
-                "ALTER TABLE canteens ADD COLUMN is_paid_canteen BOOLEAN NOT NULL DEFAULT FALSE"
-            )
-            cursor.execute(
-                """
+                f"""
                 CREATE TABLE IF NOT EXISTS payment_intents (
-                    id TEXT PRIMARY KEY,
-                    tenant_id TEXT NOT NULL,
-                    canteen_id TEXT NOT NULL,
-                    user_id TEXT NOT NULL,
-                    idempotency_key TEXT NOT NULL,
-                    request_hash TEXT NOT NULL,
-                    cart_snapshot TEXT NOT NULL,
-                    pickup_slot TIMESTAMP NOT NULL,
+                    id {uuid_type} PRIMARY KEY,
+                    tenant_id {uuid_type} NOT NULL,
+                    canteen_id {uuid_type} NOT NULL,
+                    user_id {uuid_type} NOT NULL,
+                    idempotency_key VARCHAR(128) NOT NULL,
+                    request_hash VARCHAR(128) NOT NULL,
+                    cart_snapshot {json_type} NOT NULL DEFAULT {json_default},
+                    pickup_slot {dt_type} NOT NULL,
                     subtotal_paise INTEGER NOT NULL DEFAULT 0,
-                    gst_rate_percent REAL NOT NULL DEFAULT 0.00,
+                    gst_rate_percent {gst_type} NOT NULL DEFAULT 0.00,
                     gst_amount_paise INTEGER NOT NULL DEFAULT 0,
                     amount_paise INTEGER NOT NULL,
                     is_tax_inclusive BOOLEAN NOT NULL DEFAULT TRUE,
-                    currency TEXT NOT NULL,
-                    provider TEXT NOT NULL,
-                    provider_order_id TEXT UNIQUE NOT NULL,
-                    payment_session_id TEXT NOT NULL DEFAULT '',
+                    currency VARCHAR(8) NOT NULL DEFAULT 'INR',
+                    provider VARCHAR(32) NOT NULL,
+                    provider_order_id VARCHAR(128) UNIQUE NOT NULL,
+                    payment_session_id VARCHAR(255) NOT NULL DEFAULT '',
                     upi_uri TEXT NOT NULL DEFAULT '',
                     payment_url TEXT NOT NULL DEFAULT '',
-                    status TEXT NOT NULL,
-                    order_id TEXT,
-                    expires_at TIMESTAMP NOT NULL,
-                    created_at TIMESTAMP NOT NULL
+                    status VARCHAR(32) NOT NULL,
+                    order_id {uuid_type} NULL,
+                    expires_at {dt_type} NOT NULL,
+                    created_at {dt_type} NOT NULL
                 )
                 """
             )
 
     @classmethod
     def tearDownClass(cls) -> None:
+        is_postgres = connection.vendor == "postgresql"
+        cascade = " CASCADE" if is_postgres else ""
         with connection.cursor() as cursor:
-            cursor.execute("DROP TABLE IF EXISTS payment_intents")
-            if connection.vendor == "postgresql":
-                cursor.execute("DROP TABLE IF EXISTS auth.users")
+            cursor.execute(f"DROP TABLE IF EXISTS payment_intents{cascade}")
+            if is_postgres:
+                cursor.execute("DROP TABLE IF EXISTS auth.users CASCADE")
             for table in (
                 "order_security_audit_log",
                 "admin_provisioning_audit_log",
@@ -151,7 +164,7 @@ class PaidCanteenGuardAndLedgerApiTests(APITestCase):
                 "tenant_settings",
                 "tenants",
             ):
-                cursor.execute(f"DROP TABLE IF EXISTS {table}")
+                cursor.execute(f"DROP TABLE IF EXISTS {table}{cascade}")
         super().tearDownClass()
 
     def setUp(self) -> None:

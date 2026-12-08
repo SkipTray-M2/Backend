@@ -71,8 +71,8 @@ def _build_payment_intents_ddl(is_postgres: bool) -> list[str]:
             tenant_id {uuid_type} NOT NULL,
             canteen_id {uuid_type} NOT NULL,
             user_id {uuid_type} NOT NULL,
-            idempotency_key {uuid_type} NOT NULL,
-            request_hash VARCHAR(64) NOT NULL,
+            idempotency_key VARCHAR(128) NOT NULL,
+            request_hash VARCHAR(128) NOT NULL,
             cart_snapshot {json_type} NOT NULL DEFAULT {json_default},
             pickup_slot {dt_type} NOT NULL,
             subtotal_paise INTEGER NOT NULL DEFAULT 0,
@@ -314,6 +314,7 @@ class PaymentIntentsAPITests(APITestCase):
             canteen_id=self.canteen_id,
             gst_rate_percent=Decimal("5.00"),
             is_tax_inclusive=True,
+            gstin="",
         )
 
         self.product = PublicInvProduct.objects.create(
@@ -1293,6 +1294,7 @@ class PaymentIntentsAPITests(APITestCase):
                 canteen_id=self.canteen_id,
                 gst_rate_percent=Decimal("5.00"),
                 is_tax_inclusive=True,
+                gstin="",
             )
             PublicMenuItem.objects.filter(id=self.second_item.id).update(price=Decimal("0.00"))
             r_zero = self.client.post(
@@ -1631,6 +1633,7 @@ class PostgresRealConcurrencyTests(TransactionTestCase):
             canteen_id=canteen_id,
             gst_rate_percent=Decimal("5.00"),
             is_tax_inclusive=True,
+            gstin="",
         )
         prod = PublicInvProduct.objects.create(
             id=uuid.uuid4(),
