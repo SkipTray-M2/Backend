@@ -99,7 +99,7 @@ class PaidCanteenGuardAndLedgerApiTests(APITestCase):
             for ddl in _build_ddl_statements(connection.vendor == "postgresql"):
                 cursor.execute(ddl)
             cursor.execute(
-                "ALTER TABLE canteens ADD COLUMN is_paid_canteen BOOLEAN NOT NULL DEFAULT 0"
+                "ALTER TABLE canteens ADD COLUMN is_paid_canteen BOOLEAN NOT NULL DEFAULT FALSE"
             )
             cursor.execute(
                 """
@@ -185,7 +185,7 @@ class PaidCanteenGuardAndLedgerApiTests(APITestCase):
         )
         with connection.cursor() as cursor:
             cursor.execute(
-                "UPDATE canteens SET is_paid_canteen = 1 WHERE id = %s",
+                "UPDATE canteens SET is_paid_canteen = TRUE WHERE id = %s",
                 [str(self.paid_canteen.id)],
             )
 
