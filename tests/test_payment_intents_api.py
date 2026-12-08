@@ -3,22 +3,24 @@
 from __future__ import annotations
 
 import ast
-from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone as dt_timezone
-from decimal import Decimal
+import hashlib
+import hmac
 import json
 import os
-from pathlib import Path
 import threading
 import unittest
-from unittest.mock import MagicMock, patch
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+from unittest.mock import MagicMock, patch
 
-from django.db import close_old_connections, connection
+import jwt
+from django.db import DatabaseError, close_old_connections, connection
 from django.db.models.query import QuerySet
 from django.test import SimpleTestCase, TransactionTestCase, override_settings
 from django.urls import resolve
-import jwt
 from rest_framework import status
 from rest_framework.test import APIClient, APITestCase
 
@@ -44,9 +46,13 @@ from infrastructure.persistence.models import (
     PublicTenant,
     PublicTenantSettings,
 )
+from infrastructure.persistence.payment_models import PaymentWebhookEventModel
+from interface.v1.payments.urls import payment_intents_dispatch
 from interface.v1.payments.views import (
-    PaymentIntentCreateView,
     PaymentIntentStatusView,
+    ZohoWebhookView,
+)
+from interface.v1.payments.views import (
     build_payment_use_cases as real_build_payment_use_cases,
 )
 from interface.v1.tests import TEST_JWT_SECRET, _build_ddl_statements
@@ -57,6 +63,7 @@ def _build_payment_intents_ddl(is_postgres: bool) -> list[str]:
     dt_type = "TIMESTAMPTZ" if is_postgres else "TEXT"
     json_type = "JSONB" if is_postgres else "TEXT"
     json_default = "'{}'::jsonb" if is_postgres else "'{}'"
+    gst_type = "NUMERIC(5,2)" if is_postgres else "REAL"
     return [
         f"""
         CREATE TABLE IF NOT EXISTS payment_intents (
@@ -68,25 +75,42 @@ def _build_payment_intents_ddl(is_postgres: bool) -> list[str]:
             request_hash VARCHAR(64) NOT NULL,
             cart_snapshot {json_type} NOT NULL DEFAULT {json_default},
             pickup_slot {dt_type} NOT NULL,
+            subtotal_paise INTEGER NOT NULL DEFAULT 0,
+            gst_rate_percent {gst_type} NOT NULL DEFAULT 0.00,
+            gst_amount_paise INTEGER NOT NULL DEFAULT 0,
             amount_paise INTEGER NOT NULL,
+            is_tax_inclusive BOOLEAN NOT NULL DEFAULT TRUE,
             currency VARCHAR(8) NOT NULL DEFAULT 'INR',
             provider VARCHAR(24) NOT NULL,
             provider_order_id VARCHAR(128) NOT NULL UNIQUE,
-            payment_session_id VARCHAR(255) NOT NULL,
+            payment_session_id VARCHAR(255) NOT NULL DEFAULT '',
             upi_uri TEXT NOT NULL DEFAULT '',
             payment_url TEXT NOT NULL DEFAULT '',
-            status VARCHAR(32) NOT NULL DEFAULT 'INITIATED',
+            status VARCHAR(32) NOT NULL DEFAULT 'CREATED',
             order_id {uuid_type} NULL,
             expires_at {dt_type} NOT NULL,
             created_at {dt_type} NOT NULL,
             UNIQUE (user_id, idempotency_key)
         )
-        """
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS payment_webhook_events (
+            id {uuid_type} PRIMARY KEY,
+            provider VARCHAR(32) NOT NULL,
+            provider_event_id VARCHAR(255) NOT NULL,
+            provider_order_id VARCHAR(128) NOT NULL DEFAULT '',
+            event_type VARCHAR(128) NOT NULL,
+            raw_payload {json_type} NOT NULL DEFAULT {json_default},
+            signature_valid BOOLEAN NOT NULL DEFAULT FALSE,
+            processed_at {dt_type} NULL,
+            UNIQUE (provider, provider_event_id)
+        )
+        """,
     ]
 
 
 def _make_jwt(user_id: uuid.UUID, email: str = "student@uni.edu") -> str:
-    now = datetime.now(dt_timezone.utc)
+    now = datetime.now(UTC)
     payload = {
         "sub": str(user_id),
         "email": email,
@@ -214,14 +238,16 @@ class PaymentIntentsAPITests(APITestCase):
     def tearDownClass(cls) -> None:
         with connection.cursor() as cursor:
             if connection.vendor == "postgresql":
+                cursor.execute("DROP TABLE IF EXISTS payment_webhook_events CASCADE")
                 cursor.execute("DROP TABLE IF EXISTS payment_intents CASCADE")
             else:
+                cursor.execute("DROP TABLE IF EXISTS payment_webhook_events")
                 cursor.execute("DROP TABLE IF EXISTS payment_intents")
         super().tearDownClass()
 
     def setUp(self) -> None:
         super().setUp()
-        now = datetime.now(dt_timezone.utc)
+        now = datetime.now(UTC)
         self.tenant_id = uuid.uuid4()
         self.canteen_id = uuid.uuid4()
         self.student_id = uuid.uuid4()
@@ -336,7 +362,7 @@ class PaymentIntentsAPITests(APITestCase):
             "HTTP_X_TENANT_SLUG": "alpha",
         }
         self.fixed_ist = datetime(2026, 12, 3, 10, 30, tzinfo=IST)
-        self.fixed_utc = self.fixed_ist.astimezone(dt_timezone.utc)
+        self.fixed_utc = self.fixed_ist.astimezone(UTC)
 
     def _checkout_payload(self, *, qty: int = 2, slot: str = "12:00") -> dict:
         return {
@@ -370,14 +396,38 @@ class PaymentIntentsAPITests(APITestCase):
         self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
         self.assertEqual(
             set(resp.data.keys()),
-            {"intent_id", "upi_uri", "payment_url", "expires_at", "amount_paise"},
+            {
+                "intent_id",
+                "provider",
+                "currency",
+                "subtotal_paise",
+                "gst_rate_percent",
+                "gst_amount_paise",
+                "is_tax_inclusive",
+                "amount_paise",
+                "status",
+                "upi_uri",
+                "payment_url",
+                "expires_at",
+            },
         )
+        self.assertEqual(resp.data["provider"], "ZOHO_PAY")
+        self.assertEqual(resp.data["currency"], "INR")
+        self.assertEqual(resp.data["subtotal_paise"], 15000)
+        self.assertEqual(resp.data["gst_rate_percent"], "5.00")
+        self.assertEqual(resp.data["gst_amount_paise"], 714)
+        self.assertTrue(resp.data["is_tax_inclusive"])
         self.assertEqual(resp.data["amount_paise"], 15000)
+        self.assertEqual(resp.data["status"], "PENDING")
         self.assertTrue(resp.data["upi_uri"].startswith("upi://pay"))
         self.assertIn(resp.data["intent_id"], {str(i.id) for i in PaymentIntentModel.objects.all()})
 
         intent = PaymentIntentModel.objects.get(id=resp.data["intent_id"])
-        self.assertEqual(intent.status, "INITIATED")
+        self.assertEqual(intent.status, "PENDING")
+        self.assertEqual(intent.subtotal_paise, 15000)
+        self.assertEqual(intent.gst_amount_paise, 714)
+        self.assertEqual(Decimal(str(intent.gst_rate_percent)).quantize(Decimal("0.01")), Decimal("5.00"))
+        self.assertTrue(intent.is_tax_inclusive)
         self.assertIsNone(intent.order_id)
         self.assertEqual(intent.expires_at, self.fixed_utc + timedelta(minutes=5))
         self.assertEqual(PublicOrder.objects.count(), 0)
@@ -746,7 +796,7 @@ class PaymentIntentsAPITests(APITestCase):
                 gateway=fake_gateway, **kw
             )
 
-            # Create two intents: one will reconcile to FAILED, one to CONFIRMED (order_id=None)
+            # Create two intents: one will reconcile to FAILED, one to PAID (order_id=None)
             r1 = self.client.post(
                 "/api/v1/payments/intents",
                 {
@@ -778,13 +828,13 @@ class PaymentIntentsAPITests(APITestCase):
             intent1 = PaymentIntentModel.objects.get(id=r1.data["intent_id"])
             intent2 = PaymentIntentModel.objects.get(id=r2.data["intent_id"])
 
-            # Within TTL: intent1 ACTIVE -> stays INITIATED; then FAILED -> releases 2 stock
+            # Within TTL: intent1 ACTIVE -> stays PENDING; then FAILED -> releases 2 stock
             mock_dt.now.return_value = self.fixed_utc + timedelta(minutes=2)
             s1_active = self.client.get(
                 f"/api/v1/payments/intents/{intent1.id}/status",
                 **self.student_headers,
             )
-            self.assertEqual(s1_active.data, {"status": "INITIATED", "order_id": None})
+            self.assertEqual(s1_active.data, {"status": "PENDING", "order_id": None})
 
             fake_gateway.status_by_order[intent1.provider_order_id] = GatewayStatusResult(
                 provider_order_id=intent1.provider_order_id,
@@ -800,7 +850,7 @@ class PaymentIntentsAPITests(APITestCase):
             self.assertEqual(s1_failed.data, {"status": "FAILED", "order_id": None})
             self.assertEqual(PublicInvProduct.objects.get(id=self.product.id).current_stock, 4)
 
-            # intent2 PAID -> reconciles to CONFIRMED, order_id remains None, 0 orders created
+            # intent2 PAID -> reconciles to PAID, order_id remains None, 0 orders created
             fake_gateway.status_by_order[intent2.provider_order_id] = GatewayStatusResult(
                 provider_order_id=intent2.provider_order_id,
                 raw_status="PAID",
@@ -813,16 +863,16 @@ class PaymentIntentsAPITests(APITestCase):
                 **self.student_headers,
             )
             self.assertEqual(s2_paid.status_code, status.HTTP_200_OK)
-            self.assertEqual(s2_paid.data, {"status": "CONFIRMED", "order_id": None})
+            self.assertEqual(s2_paid.data, {"status": "PAID", "order_id": None})
             self.assertEqual(PublicOrder.objects.count(), 0)
 
     def test_root_url_routing_and_select_for_update_calls(self) -> None:
         create_match = resolve("/api/v1/payments/intents")
-        self.assertIs(create_match.func.view_class, PaymentIntentCreateView)
-        sample_id = uuid.uuid4()
-        status_match = resolve(f"/api/v1/payments/intents/{sample_id}/status")
+        self.assertIs(create_match.func, payment_intents_dispatch)
+        status_match = resolve(f"/api/v1/payments/intents/{uuid.uuid4()}/status")
         self.assertIs(status_match.func.view_class, PaymentIntentStatusView)
-        self.assertEqual(status_match.kwargs["intent_id"], str(sample_id))
+        webhook_match = resolve("/api/v1/payments/webhooks/zoho")
+        self.assertIs(webhook_match.func.view_class, ZohoWebhookView)
 
         fake_gateway = _FakePaymentGateway()
         select_for_update_calls = 0
@@ -923,7 +973,7 @@ class PaymentIntentsAPITests(APITestCase):
                 **self.student_headers,
             )
             self.assertEqual(s_zoho.status_code, status.HTTP_200_OK)
-            self.assertEqual(s_zoho.data, {"status": "INITIATED", "order_id": None})
+            self.assertEqual(s_zoho.data, {"status": "PENDING", "order_id": None})
             self.assertEqual(PublicOrder.objects.count(), 0)
 
     def test_amount_mismatch_transitions_to_refund_required_without_order(self) -> None:
@@ -1119,6 +1169,412 @@ class PaymentIntentsAPITests(APITestCase):
                 stock_before_expiry + 1,
             )
 
+    def test_gst_exclusive_historical_snapshot_and_tamper_resistance(self) -> None:
+        # Configure canteen-level 5% EXCLUSIVE tax; set menu item override to 18% to confirm it is ignored.
+        PublicCanteenTaxConfig.objects.filter(canteen_id=self.canteen_id).update(
+            gst_rate_percent=Decimal("5.00"),
+            is_tax_inclusive=False,
+        )
+        PublicMenuItem.objects.filter(id=self.menu_item.id).update(
+            gst_rate_percent=Decimal("18.00")
+        )
+        fake_gateway = _FakePaymentGateway()
+        idem_key = str(uuid.uuid4())
+
+        with (
+            patch("application.payments.use_cases.datetime") as mock_dt,
+            patch("interface.v1.payments.views.build_payment_use_cases") as mock_build,
+        ):
+            mock_dt.now.return_value = self.fixed_utc
+            mock_dt.fromisoformat = datetime.fromisoformat
+            mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+            mock_build.side_effect = lambda **kw: real_build_payment_use_cases(
+                gateway=fake_gateway, **kw
+            )
+
+            # Client spoofs subtotal/gst/amount/status -> all must be ignored
+            resp = self.client.post(
+                "/api/v1/payments/intents",
+                {
+                    "canteen_id": str(self.canteen_id),
+                    "pickup_slot": "12:00",
+                    "subtotal_paise": 1,
+                    "gst_rate_percent": "0.00",
+                    "gst_amount_paise": 0,
+                    "amount_paise": 1,
+                    "status": "PAID",
+                    "items": [
+                        {"menu_item_id": str(self.menu_item.id), "quantity": 1},
+                        {"menu_item_id": str(self.second_item.id), "quantity": 1},
+                    ],
+                },
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=idem_key,
+                **self.student_headers,
+            )
+
+            self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
+            self.assertEqual(resp.data["subtotal_paise"], 10000)
+            self.assertEqual(resp.data["gst_rate_percent"], "5.00")
+            self.assertEqual(resp.data["gst_amount_paise"], 500)
+            self.assertFalse(resp.data["is_tax_inclusive"])
+            self.assertEqual(resp.data["amount_paise"], 10500)
+            self.assertEqual(resp.data["status"], "PENDING")
+            self.assertEqual(fake_gateway.create_calls[0]["amount_paise"], 10500)
+
+            # Mutating canteen GST config after creation must NOT mutate historical intent
+            PublicCanteenTaxConfig.objects.filter(canteen_id=self.canteen_id).update(
+                gst_rate_percent=Decimal("28.00"),
+                is_tax_inclusive=True,
+            )
+            replay = self.client.post(
+                "/api/v1/payments/intents",
+                {
+                    "canteen_id": str(self.canteen_id),
+                    "pickup_slot": "12:00",
+                    "items": [
+                        {"menu_item_id": str(self.menu_item.id), "quantity": 1},
+                        {"menu_item_id": str(self.second_item.id), "quantity": 1},
+                    ],
+                },
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=idem_key,
+                **self.student_headers,
+            )
+            self.assertEqual(replay.status_code, status.HTTP_200_OK)
+            self.assertEqual(replay.data["gst_rate_percent"], "5.00")
+            self.assertEqual(replay.data["gst_amount_paise"], 500)
+            self.assertEqual(replay.data["amount_paise"], 10500)
+            self.assertFalse(replay.data["is_tax_inclusive"])
+
+    def test_missing_or_invalid_tax_config_and_zero_total_rejected(self) -> None:
+        fake_gateway = _FakePaymentGateway()
+        with (
+            patch("application.payments.use_cases.datetime") as mock_dt,
+            patch("interface.v1.payments.views.build_payment_use_cases") as mock_build,
+        ):
+            mock_dt.now.return_value = self.fixed_utc
+            mock_dt.fromisoformat = datetime.fromisoformat
+            mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+            mock_build.side_effect = lambda **kw: real_build_payment_use_cases(
+                gateway=fake_gateway, **kw
+            )
+
+            # Out-of-range GST > 28%
+            PublicCanteenTaxConfig.objects.filter(canteen_id=self.canteen_id).update(
+                gst_rate_percent=Decimal("29.00")
+            )
+            r_bad_rate = self.client.post(
+                "/api/v1/payments/intents",
+                self._checkout_payload(qty=1, slot="12:00"),
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()),
+                **self.student_headers,
+            )
+            self.assertEqual(r_bad_rate.status_code, status.HTTP_400_BAD_REQUEST)
+            self.assertEqual(r_bad_rate.data["code"], "INVALID_GST_RATE")
+
+            # Missing tax config must NOT silently default to 0%
+            PublicCanteenTaxConfig.objects.filter(canteen_id=self.canteen_id).delete()
+            r_missing = self.client.post(
+                "/api/v1/payments/intents",
+                self._checkout_payload(qty=1, slot="12:00"),
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()),
+                **self.student_headers,
+            )
+            self.assertEqual(r_missing.status_code, status.HTTP_404_NOT_FOUND)
+            self.assertEqual(r_missing.data["code"], "TAX_CONFIG_NOT_FOUND")
+
+            # Zero total rejected cleanly
+            PublicCanteenTaxConfig.objects.create(
+                id=uuid.uuid4(),
+                tenant_id=self.tenant_id,
+                canteen_id=self.canteen_id,
+                gst_rate_percent=Decimal("5.00"),
+                is_tax_inclusive=True,
+            )
+            PublicMenuItem.objects.filter(id=self.second_item.id).update(price=Decimal("0.00"))
+            r_zero = self.client.post(
+                "/api/v1/payments/intents",
+                {
+                    "canteen_id": str(self.canteen_id),
+                    "pickup_slot": "12:00",
+                    "items": [{"menu_item_id": str(self.second_item.id), "quantity": 1}],
+                },
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()),
+                **self.student_headers,
+            )
+            self.assertEqual(r_zero.status_code, status.HTTP_400_BAD_REQUEST)
+            self.assertEqual(r_zero.data["code"], "INVALID_AMOUNT")
+            self.assertEqual(len(fake_gateway.create_calls), 0)
+            self.assertEqual(PublicInvProduct.objects.get(id=self.product.id).current_stock, 5)
+
+    def test_created_to_pending_lifecycle_and_db_failure_before_gateway(self) -> None:
+        fake_gateway = _FakePaymentGateway()
+        recorded_statuses: list[str] = []
+        orig_create_intent = DjangoPaymentIntentRepository.create_intent
+
+        def spy_create_intent(repo_self, *args, **kwargs):
+            recorded_statuses.append(kwargs.get("status", ""))
+            return orig_create_intent(repo_self, *args, **kwargs)
+
+        with (
+            patch.object(DjangoPaymentIntentRepository, "create_intent", spy_create_intent),
+            patch("application.payments.use_cases.datetime") as mock_dt,
+            patch("interface.v1.payments.views.build_payment_use_cases") as mock_build,
+        ):
+            mock_dt.now.return_value = self.fixed_utc
+            mock_dt.fromisoformat = datetime.fromisoformat
+            mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+            mock_build.side_effect = lambda **kw: real_build_payment_use_cases(
+                gateway=fake_gateway, **kw
+            )
+
+            resp = self.client.post(
+                "/api/v1/payments/intents",
+                self._checkout_payload(qty=1, slot="12:00"),
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()),
+                **self.student_headers,
+            )
+            self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
+            self.assertEqual(recorded_statuses, ["CREATED"])
+            self.assertEqual(resp.data["status"], "PENDING")
+
+        # Database write failure aborts BEFORE creating Zoho gateway session
+        fake_gateway_2 = _FakePaymentGateway()
+        with (
+            patch.object(
+                DjangoPaymentIntentRepository,
+                "create_intent",
+                side_effect=DatabaseError("simulated DB failure"),
+            ),
+            patch("application.payments.use_cases.datetime") as mock_dt,
+            patch("interface.v1.payments.views.build_payment_use_cases") as mock_build,
+        ):
+            mock_dt.now.return_value = self.fixed_utc
+            mock_dt.fromisoformat = datetime.fromisoformat
+            mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+            mock_build.side_effect = lambda **kw: real_build_payment_use_cases(
+                gateway=fake_gateway_2, **kw
+            )
+            r_db_fail = self.client.post(
+                "/api/v1/payments/intents",
+                self._checkout_payload(qty=1, slot="12:15"),
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()),
+                **self.student_headers,
+            )
+            self.assertEqual(r_db_fail.status_code, status.HTTP_500_INTERNAL_SERVER_ERROR)
+            self.assertEqual(len(fake_gateway_2.create_calls), 0)
+            self.assertEqual(PublicInvProduct.objects.get(id=self.product.id).current_stock, 4)
+
+    def test_zoho_webhook_auth_idempotency_mismatch_stale_and_refund_flows(self) -> None:
+        fake_gateway = _FakePaymentGateway()
+        webhook_secret = "zoho_webhook_test_secret"
+
+        def sign(body: bytes, ts: str = "1733550999") -> str:
+            digest = hmac.new(
+                webhook_secret.encode("utf-8"),
+                f"{ts}.".encode() + body,
+                hashlib.sha256,
+            ).hexdigest()
+            return f"t={ts},v={digest}"
+
+        with (
+            override_settings(PAYMENT_WEBHOOK_SECRET=webhook_secret),
+            patch("application.payments.use_cases.datetime") as mock_dt,
+            patch("interface.v1.payments.views.build_payment_use_cases") as mock_build,
+        ):
+            mock_dt.now.return_value = self.fixed_utc
+            mock_dt.fromisoformat = datetime.fromisoformat
+            mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+            mock_build.side_effect = lambda **kw: real_build_payment_use_cases(
+                gateway=fake_gateway, **kw
+            )
+
+            # Create intent A (paid cleanly) and intent B (currency mismatch)
+            r_a = self.client.post(
+                "/api/v1/payments/intents",
+                self._checkout_payload(qty=1, slot="12:00"),
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()),
+                **self.student_headers,
+            )
+            r_b = self.client.post(
+                "/api/v1/payments/intents",
+                self._checkout_payload(qty=1, slot="12:15"),
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()),
+                **self.student_headers,
+            )
+            intent_a = PaymentIntentModel.objects.get(id=r_a.data["intent_id"])
+            intent_b = PaymentIntentModel.objects.get(id=r_b.data["intent_id"])
+
+            # 1) Invalid webhook signature rejected with 401
+            paid_payload = json.dumps(
+                {
+                    "event_id": "evt_paid_1",
+                    "event_type": "payment_succeeded",
+                    "event_object": {
+                        "payments_session": {
+                            "reference_id": intent_a.provider_order_id,
+                            "status": "PAID",
+                            "amount_paise": 7500,
+                            "currency": "INR",
+                        }
+                    },
+                }
+            ).encode("utf-8")
+            bad_sig = self.client.post(
+                "/api/v1/payments/webhooks/zoho",
+                data=paid_payload,
+                content_type="application/json",
+                HTTP_X_ZOHO_WEBHOOK_SIGNATURE="t=1733550999,v=" + ("0" * 64),
+            )
+            self.assertEqual(bad_sig.status_code, status.HTTP_401_UNAUTHORIZED)
+            self.assertEqual(bad_sig.data["code"], "INVALID_WEBHOOK_SIGNATURE")
+
+            # 2) Valid webhook transitions PENDING -> PAID; duplicate is idempotent
+            ok_1 = self.client.post(
+                "/api/v1/payments/webhooks/zoho",
+                data=paid_payload,
+                content_type="application/json",
+                HTTP_X_ZOHO_WEBHOOK_SIGNATURE=sign(paid_payload),
+            )
+            self.assertEqual(ok_1.status_code, status.HTTP_200_OK)
+            self.assertEqual(ok_1.data["status"], "PAID")
+            self.assertFalse(ok_1.data["duplicate"])
+
+            dup = self.client.post(
+                "/api/v1/payments/webhooks/zoho",
+                data=paid_payload,
+                content_type="application/json",
+                HTTP_X_ZOHO_WEBHOOK_SIGNATURE=sign(paid_payload),
+            )
+            self.assertEqual(dup.status_code, status.HTTP_200_OK)
+            self.assertEqual(dup.data["status"], "PAID")
+            self.assertTrue(dup.data["duplicate"])
+
+            # 3) Stale failure event after PAID is rejected and cannot overwrite PAID
+            stale_fail = json.dumps(
+                {
+                    "event_id": "evt_stale_fail",
+                    "event_type": "payment_failed",
+                    "event_object": {
+                        "payments_session": {
+                            "reference_id": intent_a.provider_order_id,
+                            "status": "FAILED",
+                        }
+                    },
+                }
+            ).encode("utf-8")
+            res_stale = self.client.post(
+                "/api/v1/payments/webhooks/zoho",
+                data=stale_fail,
+                content_type="application/json",
+                HTTP_X_ZOHO_WEBHOOK_SIGNATURE=sign(stale_fail),
+            )
+            self.assertEqual(res_stale.status_code, status.HTTP_409_CONFLICT)
+            self.assertEqual(res_stale.data["code"], "INVALID_STATUS_TRANSITION")
+            intent_a.refresh_from_db()
+            self.assertEqual(intent_a.status, "PAID")
+
+            # 4) Refund initiated/pending does NOT mark REFUNDED; refund_succeeded marks REFUNDED
+            refund_pending = json.dumps(
+                {
+                    "event_id": "evt_ref_pending",
+                    "event_type": "refund_initiated",
+                    "event_object": {
+                        "refund": {
+                            "reference_id": intent_a.provider_order_id,
+                            "status": "PENDING",
+                            "currency": "INR",
+                        }
+                    },
+                }
+            ).encode("utf-8")
+            res_rp = self.client.post(
+                "/api/v1/payments/webhooks/zoho",
+                data=refund_pending,
+                content_type="application/json",
+                HTTP_X_ZOHO_WEBHOOK_SIGNATURE=sign(refund_pending),
+            )
+            self.assertEqual(res_rp.status_code, status.HTTP_200_OK)
+            self.assertEqual(res_rp.data["status"], "PAID")
+
+            refund_ok = json.dumps(
+                {
+                    "event_id": "evt_ref_done",
+                    "event_type": "refund_succeeded",
+                    "event_object": {
+                        "refund": {
+                            "reference_id": intent_a.provider_order_id,
+                            "status": "SUCCEEDED",
+                            "currency": "INR",
+                        }
+                    },
+                }
+            ).encode("utf-8")
+            res_rd = self.client.post(
+                "/api/v1/payments/webhooks/zoho",
+                data=refund_ok,
+                content_type="application/json",
+                HTTP_X_ZOHO_WEBHOOK_SIGNATURE=sign(refund_ok),
+            )
+            self.assertEqual(res_rd.status_code, status.HTTP_200_OK)
+            self.assertEqual(res_rd.data["status"], "REFUNDED")
+
+            # 5) REFUNDED cannot return to PAID
+            replay_paid_after_refund = json.dumps(
+                {
+                    "event_id": "evt_paid_after_refund",
+                    "event_type": "payment_succeeded",
+                    "event_object": {
+                        "payments_session": {
+                            "reference_id": intent_a.provider_order_id,
+                            "status": "PAID",
+                            "amount_paise": 7500,
+                            "currency": "INR",
+                        }
+                    },
+                }
+            ).encode("utf-8")
+            res_rev = self.client.post(
+                "/api/v1/payments/webhooks/zoho",
+                data=replay_paid_after_refund,
+                content_type="application/json",
+                HTTP_X_ZOHO_WEBHOOK_SIGNATURE=sign(replay_paid_after_refund),
+            )
+            self.assertEqual(res_rev.status_code, status.HTTP_409_CONFLICT)
+
+            # 6) Currency mismatch never transitions to PAID -> moves to REFUND_REQUIRED
+            curr_mismatch = json.dumps(
+                {
+                    "event_id": "evt_curr_mismatch",
+                    "event_type": "payment_succeeded",
+                    "event_object": {
+                        "payments_session": {
+                            "reference_id": intent_b.provider_order_id,
+                            "status": "PAID",
+                            "amount_paise": 7500,
+                            "currency": "USD",
+                        }
+                    },
+                }
+            ).encode("utf-8")
+            res_cm = self.client.post(
+                "/api/v1/payments/webhooks/zoho",
+                data=curr_mismatch,
+                content_type="application/json",
+                HTTP_X_ZOHO_WEBHOOK_SIGNATURE=sign(curr_mismatch),
+            )
+            self.assertEqual(res_cm.status_code, status.HTTP_200_OK)
+            self.assertEqual(res_cm.data["status"], "REFUND_REQUIRED")
+            self.assertEqual(PaymentWebhookEventModel.objects.count(), 4)
+
 
 @unittest.skipUnless(
     connection.vendor == "postgresql",
@@ -1144,11 +1600,12 @@ class PostgresRealConcurrencyTests(TransactionTestCase):
     @classmethod
     def tearDownClass(cls) -> None:
         with connection.cursor() as cursor:
+            cursor.execute("DROP TABLE IF EXISTS payment_webhook_events CASCADE")
             cursor.execute("DROP TABLE IF EXISTS payment_intents CASCADE")
         super().tearDownClass()
 
     def test_postgres_last_stock_and_duplicate_idempotency_concurrency(self) -> None:
-        now = datetime.now(dt_timezone.utc)
+        now = datetime.now(UTC)
         tenant_id = uuid.uuid4()
         canteen_id = uuid.uuid4()
         u1 = uuid.uuid4()
@@ -1167,6 +1624,13 @@ class PostgresRealConcurrencyTests(TransactionTestCase):
             service_start_time="11:30",
             service_end_time="14:00",
             slot_capacities={"12:00": 5},
+        )
+        PublicCanteenTaxConfig.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=tenant_id,
+            canteen_id=canteen_id,
+            gst_rate_percent=Decimal("5.00"),
+            is_tax_inclusive=True,
         )
         prod = PublicInvProduct.objects.create(
             id=uuid.uuid4(),
@@ -1212,7 +1676,7 @@ class PostgresRealConcurrencyTests(TransactionTestCase):
             finally:
                 close_old_connections()
 
-        fixed_utc = datetime(2026, 12, 3, 10, 30, tzinfo=IST).astimezone(dt_timezone.utc)
+        fixed_utc = datetime(2026, 12, 3, 10, 30, tzinfo=IST).astimezone(UTC)
         with (
             patch("application.payments.use_cases.datetime") as mock_dt,
             patch("interface.v1.payments.views.build_payment_use_cases") as mock_build,

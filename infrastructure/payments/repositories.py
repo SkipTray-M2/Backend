@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 from uuid import UUID
-import uuid
 
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Count, F
+from django.utils import timezone
 
 from domain.canteens.scheduling import IST
+from domain.payments.entities import (
+    ACTIVE_HOLD_STATUSES,
+    PaymentStatus,
+    validate_payment_status_transition,
+)
 from domain.tenants.entities import ACTIVE_ORDER_STATUSES
 from infrastructure.persistence.models import (
     PublicCanteen,
@@ -22,13 +27,20 @@ from infrastructure.persistence.models import (
     PublicOrder,
     PublicProfile,
 )
-from infrastructure.persistence.payment_models import PaymentIntentModel
+from infrastructure.persistence.payment_models import (
+    PaymentIntentModel,
+    PaymentWebhookEventModel,
+)
 
 
 def _lock_qs(queryset, for_update: bool):
     if for_update:
         return queryset.select_for_update()
     return queryset
+
+
+def _format_rate_2dp(raw_rate: Any) -> str:
+    return f"{Decimal(str(raw_rate)).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP):.2f}"
 
 
 def _serialize_intent(obj: PaymentIntentModel) -> dict[str, Any]:
@@ -41,7 +53,11 @@ def _serialize_intent(obj: PaymentIntentModel) -> dict[str, Any]:
         "request_hash": obj.request_hash,
         "cart_snapshot": obj.cart_snapshot,
         "pickup_slot": obj.pickup_slot,
+        "subtotal_paise": int(obj.subtotal_paise),
+        "gst_rate_percent": _format_rate_2dp(obj.gst_rate_percent),
+        "gst_amount_paise": int(obj.gst_amount_paise),
         "amount_paise": int(obj.amount_paise),
+        "is_tax_inclusive": bool(obj.is_tax_inclusive),
         "currency": obj.currency,
         "provider": obj.provider,
         "provider_order_id": obj.provider_order_id,
@@ -131,6 +147,19 @@ class DjangoPaymentIntentRepository:
         for_update: bool = False,
     ) -> dict[str, Any] | None:
         qs = _lock_qs(PaymentIntentModel.objects.filter(id=intent_id), for_update)
+        obj = qs.first()
+        return _serialize_intent(obj) if obj is not None else None
+
+    def get_by_provider_order_id(
+        self,
+        provider_order_id: str,
+        *,
+        for_update: bool = False,
+    ) -> dict[str, Any] | None:
+        qs = _lock_qs(
+            PaymentIntentModel.objects.filter(provider_order_id=provider_order_id),
+            for_update,
+        )
         obj = qs.first()
         return _serialize_intent(obj) if obj is not None else None
 
@@ -242,7 +271,7 @@ class DjangoPaymentIntentRepository:
         active_holds = list(
             PaymentIntentModel.objects.filter(
                 canteen_id=canteen_id,
-                status="INITIATED",
+                status__in=tuple(ACTIVE_HOLD_STATUSES),
                 expires_at__gt=now_utc,
             )
         )
@@ -299,7 +328,11 @@ class DjangoPaymentIntentRepository:
         request_hash: str,
         cart_snapshot: dict[str, Any],
         pickup_slot: datetime,
+        subtotal_paise: int,
+        gst_rate_percent: Decimal | str,
+        gst_amount_paise: int,
         amount_paise: int,
+        is_tax_inclusive: bool,
         currency: str,
         provider: str,
         provider_order_id: str,
@@ -308,6 +341,7 @@ class DjangoPaymentIntentRepository:
         payment_url: str,
         expires_at: datetime,
         created_at: datetime,
+        status: str = PaymentStatus.CREATED.value,
     ) -> dict[str, Any]:
         obj = PaymentIntentModel.objects.create(
             id=intent_id,
@@ -318,26 +352,66 @@ class DjangoPaymentIntentRepository:
             request_hash=request_hash,
             cart_snapshot=cart_snapshot,
             pickup_slot=pickup_slot,
+            subtotal_paise=subtotal_paise,
+            gst_rate_percent=Decimal(str(gst_rate_percent)).quantize(Decimal("0.01")),
+            gst_amount_paise=gst_amount_paise,
             amount_paise=amount_paise,
+            is_tax_inclusive=is_tax_inclusive,
             currency=currency,
             provider=provider,
             provider_order_id=provider_order_id,
             payment_session_id=payment_session_id,
             upi_uri=upi_uri,
             payment_url=payment_url,
-            status="INITIATED",
+            status=status,
             order_id=None,
             expires_at=expires_at,
             created_at=created_at,
         )
         return _serialize_intent(obj)
 
+    def mark_session_pending(
+        self,
+        *,
+        intent_id: UUID,
+        provider_order_id: str,
+        payment_session_id: str,
+        upi_uri: str,
+        payment_url: str,
+    ) -> dict[str, Any]:
+        with transaction.atomic():
+            obj = _lock_qs(
+                PaymentIntentModel.objects.filter(id=intent_id),
+                True,
+            ).first()
+            if obj is None:
+                raise LookupError(f"PaymentIntent '{intent_id}' not found.")
+            next_status = validate_payment_status_transition(
+                obj.status,
+                PaymentStatus.PENDING,
+            )
+            obj.provider_order_id = provider_order_id
+            obj.payment_session_id = payment_session_id
+            obj.upi_uri = upi_uri
+            obj.payment_url = payment_url
+            obj.status = next_status.value
+            obj.save(
+                update_fields=[
+                    "provider_order_id",
+                    "payment_session_id",
+                    "upi_uri",
+                    "payment_url",
+                    "status",
+                ]
+            )
+            return _serialize_intent(obj)
+
     def expire_intent_and_release_stock(
         self,
         *,
         intent_id: UUID,
         now_utc: datetime,
-        target_status: str = "EXPIRED",
+        target_status: str = PaymentStatus.EXPIRED.value,
     ) -> dict[str, Any] | None:
         with transaction.atomic():
             obj = _lock_qs(
@@ -346,8 +420,9 @@ class DjangoPaymentIntentRepository:
             ).first()
             if obj is None:
                 return None
-            if obj.status != "INITIATED":
+            if obj.status != PaymentStatus.PENDING.value:
                 return _serialize_intent(obj)
+            next_status = validate_payment_status_transition(obj.status, target_status)
 
             snapshot = obj.cart_snapshot
             raw_items = (
@@ -407,7 +482,7 @@ class DjangoPaymentIntentRepository:
                             is_sold_out=True,
                         ).update(is_sold_out=False, updated_at=now_utc)
 
-            obj.status = target_status
+            obj.status = next_status.value
             obj.save(update_fields=["status"])
             return _serialize_intent(obj)
 
@@ -425,10 +500,37 @@ class DjangoPaymentIntentRepository:
             ).first()
             if obj is None:
                 return None
-            obj.status = status
-            if order_id is not None:
+            next_status = validate_payment_status_transition(obj.status, status)
+            obj.status = next_status.value
+            if order_id is not None and obj.order_id is None:
                 obj.order_id = order_id
                 obj.save(update_fields=["status", "order_id"])
             else:
                 obj.save(update_fields=["status"])
             return _serialize_intent(obj)
+
+    def record_webhook_event_if_new(
+        self,
+        *,
+        provider: str,
+        provider_event_id: str,
+        provider_order_id: str,
+        event_type: str,
+        raw_payload: dict[str, Any],
+        signature_valid: bool,
+        processed_at: datetime,
+    ) -> bool:
+        try:
+            with transaction.atomic():
+                PaymentWebhookEventModel.objects.create(
+                    provider=provider,
+                    provider_event_id=provider_event_id,
+                    provider_order_id=provider_order_id,
+                    event_type=event_type,
+                    raw_payload=raw_payload,
+                    signature_valid=signature_valid,
+                    processed_at=processed_at,
+                )
+        except IntegrityError:
+            return False
+        return True

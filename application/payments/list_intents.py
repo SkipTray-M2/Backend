@@ -34,7 +34,7 @@ class PaymentIntentRecordDTO:
     def to_dict(self) -> dict[str, Any]:
         confirmed_order_id = (
             str(self.order_id)
-            if self.status == PaymentStatus.CONFIRMED.value and self.order_id is not None
+            if self.status == PaymentStatus.PAID.value and self.order_id is not None
             else None
         )
         return {

@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal, ROUND_HALF_UP
 import hashlib
 import json
-from typing import Any, Callable, Protocol, runtime_checkable
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+from typing import Any, Protocol, runtime_checkable
 from uuid import UUID, uuid4
 
 from application.canteens.consumer_use_cases import (
@@ -32,20 +33,44 @@ from domain.common.exceptions import (
     NotFoundDomainException,
     ValidationDomainException,
 )
+from domain.payments.entities import (
+    PaymentStatus,
+    calculate_gst_breakdown,
+    rupees_to_paise_exact,
+    validate_payment_status_transition,
+)
+from domain.payments.webhook_security import verify_zoho_signature
 
 HOLD_TTL_MINUTES = 5
 VALID_PROVIDERS: frozenset[str] = frozenset({"ZOHO_PAY"})
 
-INTENT_STATUS_INITIATED = "INITIATED"
-INTENT_STATUS_CONFIRMED = "CONFIRMED"
-INTENT_STATUS_FAILED = "FAILED"
-INTENT_STATUS_EXPIRED = "EXPIRED"
-INTENT_STATUS_REFUND_REQUIRED = "REFUND_REQUIRED"
+INTENT_STATUS_CREATED = PaymentStatus.CREATED.value
+INTENT_STATUS_PENDING = PaymentStatus.PENDING.value
+INTENT_STATUS_PAID = PaymentStatus.PAID.value
+INTENT_STATUS_FAILED = PaymentStatus.FAILED.value
+INTENT_STATUS_EXPIRED = PaymentStatus.EXPIRED.value
+INTENT_STATUS_REFUND_REQUIRED = PaymentStatus.REFUND_REQUIRED.value
+INTENT_STATUS_REFUNDED = PaymentStatus.REFUNDED.value
 
 TERMINAL_GATEWAY_FAILURE_STATUSES: frozenset[str] = frozenset(
-    {"FAILED", "CANCELLED", "CANCELED", "TERMINATED", "USER_DROPPED", "VOID"}
+    {"FAILED", "CANCELLED", "CANCELED", "TERMINATED", "USER_DROPPED", "VOID", "PAYMENT_FAILED"}
 )
-TERMINAL_GATEWAY_EXPIRED_STATUSES: frozenset[str] = frozenset({"EXPIRED"})
+TERMINAL_GATEWAY_EXPIRED_STATUSES: frozenset[str] = frozenset({"EXPIRED", "PAYMENT_EXPIRED"})
+PAID_EVENT_STATUSES: frozenset[str] = frozenset(
+    {"PAID", "SUCCEEDED", "CAPTURED", "COMPLETED", "PAYMENT_SUCCEEDED"}
+)
+REFUND_PENDING_EVENT_STATUSES: frozenset[str] = frozenset(
+    {
+        "REFUND_INITIATED",
+        "REFUND_PENDING",
+        "REFUND_PROCESSING",
+        "REFUND_REQUESTED",
+        "REFUND_ACCEPTED",
+    }
+)
+REFUND_CONFIRMED_EVENT_STATUSES: frozenset[str] = frozenset(
+    {"REFUNDED", "REFUND_SUCCEEDED", "REFUND_COMPLETED"}
+)
 
 
 class IdempotencyMismatchError(ConflictDomainException):
@@ -92,6 +117,20 @@ class PaymentGatewayError(DomainException):
         )
 
 
+class WebhookSignatureError(DomainException):
+    """Raised when webhook HMAC verification fails or secret is missing."""
+
+    def __init__(
+        self,
+        message: str = "Invalid payment webhook signature.",
+    ) -> None:
+        super().__init__(
+            message,
+            code="INVALID_WEBHOOK_SIGNATURE",
+            http_status=401,
+        )
+
+
 @dataclass(frozen=True)
 class PaymentIntentItemInput:
     """Single item requested for payment intent creation."""
@@ -130,6 +169,13 @@ class PaymentIntentRepository(Protocol):
     def get_by_id(
         self,
         intent_id: UUID,
+        *,
+        for_update: bool = False,
+    ) -> dict[str, Any] | None: ...
+
+    def get_by_provider_order_id(
+        self,
+        provider_order_id: str,
         *,
         for_update: bool = False,
     ) -> dict[str, Any] | None: ...
@@ -195,7 +241,11 @@ class PaymentIntentRepository(Protocol):
         request_hash: str,
         cart_snapshot: dict[str, Any],
         pickup_slot: datetime,
+        subtotal_paise: int,
+        gst_rate_percent: Decimal | str,
+        gst_amount_paise: int,
         amount_paise: int,
+        is_tax_inclusive: bool,
         currency: str,
         provider: str,
         provider_order_id: str,
@@ -204,6 +254,17 @@ class PaymentIntentRepository(Protocol):
         payment_url: str,
         expires_at: datetime,
         created_at: datetime,
+        status: str = INTENT_STATUS_CREATED,
+    ) -> dict[str, Any]: ...
+
+    def mark_session_pending(
+        self,
+        *,
+        intent_id: UUID,
+        provider_order_id: str,
+        payment_session_id: str,
+        upi_uri: str,
+        payment_url: str,
     ) -> dict[str, Any]: ...
 
     def expire_intent_and_release_stock(
@@ -222,19 +283,23 @@ class PaymentIntentRepository(Protocol):
         order_id: UUID | None = None,
     ) -> dict[str, Any] | None: ...
 
-
-def _quantize_2dp(val: Decimal) -> Decimal:
-    return val.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-
-
-def _to_paise(amount_rupees: Decimal) -> int:
-    return int((amount_rupees * Decimal("100")).to_integral_value(rounding=ROUND_HALF_UP))
+    def record_webhook_event_if_new(
+        self,
+        *,
+        provider: str,
+        provider_event_id: str,
+        provider_order_id: str,
+        event_type: str,
+        raw_payload: dict[str, Any],
+        signature_valid: bool,
+        processed_at: datetime,
+    ) -> bool: ...
 
 
 def _ensure_utc(dt: datetime) -> datetime:
     if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
 
 def compute_request_hash(
@@ -312,7 +377,7 @@ def _parse_pickup_slot(
         if parsed_dt.tzinfo is None:
             parsed_dt = parsed_dt.replace(tzinfo=IST)
         slot_ist = parsed_dt.astimezone(IST)
-        canonical = parsed_dt.astimezone(timezone.utc).isoformat()
+        canonical = parsed_dt.astimezone(UTC).isoformat()
         hhmm = slot_ist.strftime("%H:%M")
         matched_custom = next(
             (s for s in config_custom_slots if s == hhmm or s.startswith(f"{hhmm}-")),
@@ -351,10 +416,16 @@ def _session_response(
     )
     return {
         "intent_id": str(intent["id"]),
+        "provider": intent["provider"],
+        "currency": intent["currency"],
+        "subtotal_paise": int(intent["subtotal_paise"]),
+        "gst_rate_percent": str(intent["gst_rate_percent"]),
+        "gst_amount_paise": int(intent["gst_amount_paise"]),
+        "is_tax_inclusive": bool(intent["is_tax_inclusive"]),
+        "amount_paise": int(intent["amount_paise"]),
         "upi_uri": intent.get("upi_uri") or "",
         "payment_url": intent.get("payment_url") or "",
         "expires_at": expires_str,
-        "amount_paise": int(intent["amount_paise"]),
         "status": intent["status"],
         "order_id": str(intent["order_id"]) if intent.get("order_id") else None,
         "is_replay": is_replay,
@@ -421,7 +492,7 @@ class CreatePaymentIntentUseCase:
         sorted_item_ids = sorted(aggregated_qty.keys(), key=lambda x: str(x))
         sorted_items = [(item_id, aggregated_qty[item_id]) for item_id in sorted_item_ids]
 
-        now_utc = _ensure_utc(cmd.now_utc or datetime.now(timezone.utc))
+        now_utc = _ensure_utc(cmd.now_utc or datetime.now(UTC))
         now_ist = now_utc.astimezone(IST)
 
         # Normalize ISO timestamps to UTC before hashing while preserving slot labels as-is.
@@ -492,8 +563,16 @@ class CreatePaymentIntentUseCase:
 
             prep_times: list[int] = []
             inv_qty_by_product: dict[UUID, int] = {}
+            subtotal_paise = 0
+            snapshot_items: list[dict[str, Any]] = []
+
             for item_id in sorted_item_ids:
                 item = items_by_id[item_id]
+                if item.get("tenant_id") is not None and item["tenant_id"] != cmd.tenant_id:
+                    raise ValidationDomainException(
+                        "All checkout items must belong to the target tenant.",
+                        code="CROSS_TENANT_ITEM",
+                    )
                 if item["canteen_id"] != cmd.canteen_id:
                     raise ValidationDomainException(
                         "All checkout items must belong to the target canteen.",
@@ -502,11 +581,56 @@ class CreatePaymentIntentUseCase:
                 if not item.get("is_available", True) or item.get("is_sold_out", False):
                     raise ItemSoldOutException(item.get("name"))
                 prep_times.append(int(item.get("prep_time_minutes", 10)))
+                qty = aggregated_qty[item_id]
                 inv_pid = item.get("inv_product_id")
                 if inv_pid is not None:
                     inv_qty_by_product[inv_pid] = (
-                        inv_qty_by_product.get(inv_pid, 0) + aggregated_qty[item_id]
+                        inv_qty_by_product.get(inv_pid, 0) + qty
                     )
+
+                unit_price_paise = rupees_to_paise_exact(item["price"])
+                line_amount_paise = unit_price_paise * qty
+                subtotal_paise += line_amount_paise
+                snapshot_items.append(
+                    {
+                        "menu_item_id": str(item_id),
+                        "inv_product_id": str(inv_pid) if inv_pid else None,
+                        "name": item["name"],
+                        "quantity": qty,
+                        "unit_price_paise": unit_price_paise,
+                        "line_amount_paise": line_amount_paise,
+                    }
+                )
+
+            tax_config = self._intent_repo.get_tax_config(cmd.canteen_id)
+            if tax_config is None:
+                raise NotFoundDomainException(
+                    "Canteen tax configuration not found.",
+                    code="TAX_CONFIG_NOT_FOUND",
+                )
+            if tax_config.get("tenant_id") is not None and tax_config["tenant_id"] != cmd.tenant_id:
+                raise ValidationDomainException(
+                    "Canteen tax configuration does not belong to target tenant.",
+                    code="CROSS_TENANT_TAX_CONFIG",
+                )
+            raw_rate = tax_config.get("gst_rate_percent")
+            if raw_rate is None:
+                raise ValidationDomainException(
+                    "Canteen GST rate configuration is missing.",
+                    code="INVALID_GST_RATE",
+                )
+            raw_inclusive = tax_config.get("is_tax_inclusive")
+            if not isinstance(raw_inclusive, bool):
+                raise ValidationDomainException(
+                    "Canteen tax inclusive configuration must be a boolean.",
+                    code="INVALID_TAX_CONFIG",
+                )
+
+            gst = calculate_gst_breakdown(
+                subtotal_paise=subtotal_paise,
+                gst_rate_percent=raw_rate,
+                is_tax_inclusive=raw_inclusive,
+            )
 
             sorted_product_ids = sorted(inv_qty_by_product.keys(), key=lambda x: str(x))
             locked_products = (
@@ -566,78 +690,12 @@ class CreatePaymentIntentUseCase:
                         is_sold_out=True,
                     )
 
-            tax_config = self._intent_repo.get_tax_config(cmd.canteen_id) or {}
-            default_gst = Decimal(str(tax_config.get("gst_rate_percent", "0.00")))
-            is_tax_inclusive = bool(tax_config.get("is_tax_inclusive", True))
-
-            subtotal = Decimal("0.00")
-            total_tax = Decimal("0.00")
-            snapshot_items: list[dict[str, Any]] = []
-
-            for item_id in sorted_item_ids:
-                item = items_by_id[item_id]
-                qty = aggregated_qty[item_id]
-                unit_price = _quantize_2dp(Decimal(str(item["price"])))
-                line_amount = _quantize_2dp(unit_price * qty)
-                rate = (
-                    Decimal(str(item["gst_rate_percent"]))
-                    if item.get("gst_rate_percent") is not None
-                    else default_gst
-                )
-                if rate > Decimal("0.00"):
-                    if is_tax_inclusive:
-                        base_amount = _quantize_2dp(
-                            line_amount / (Decimal("1") + rate / Decimal("100"))
-                        )
-                        line_tax = line_amount - base_amount
-                        subtotal += base_amount
-                    else:
-                        line_tax = _quantize_2dp(line_amount * rate / Decimal("100"))
-                        subtotal += line_amount
-                    total_tax += line_tax
-                else:
-                    subtotal += line_amount
-
-                snapshot_items.append(
-                    {
-                        "menu_item_id": str(item_id),
-                        "inv_product_id": str(item["inv_product_id"])
-                        if item.get("inv_product_id")
-                        else None,
-                        "name": item["name"],
-                        "quantity": qty,
-                        "unit_price_paise": _to_paise(unit_price),
-                        "line_amount_paise": _to_paise(line_amount),
-                    }
-                )
-
-            total_amount = _quantize_2dp(subtotal + total_tax)
-            amount_paise = _to_paise(total_amount)
-            if amount_paise <= 0:
-                raise ValidationDomainException(
-                    "Payment amount must be greater than zero.",
-                    code="INVALID_AMOUNT",
-                )
-
             intent_id = uuid4()
             provider_order_id = f"pi_{intent_id.hex}"
-            gateway_adapter = _resolve_gateway(self._gateway, provider)
-            try:
-                session: GatewaySessionResult = gateway_adapter.create_session(
-                    provider_order_id=provider_order_id,
-                    amount_paise=amount_paise,
-                    currency="INR",
-                    customer_id=str(cmd.user_id),
-                    customer_phone=cmd.customer_phone,
-                )
-            except GatewayAdapterError as exc:
-                raise PaymentGatewayError(
-                    str(exc),
-                    extra={"provider": exc.provider or provider},
-                ) from exc
-
             expires_at = now_utc + timedelta(minutes=HOLD_TTL_MINUTES)
-            created = self._intent_repo.create_intent(
+            gst_rate_str = f"{gst.gst_rate_percent:.2f}"
+
+            self._intent_repo.create_intent(
                 intent_id=intent_id,
                 tenant_id=cmd.tenant_id,
                 canteen_id=cmd.canteen_id,
@@ -648,19 +706,225 @@ class CreatePaymentIntentUseCase:
                     "items": snapshot_items,
                     "slot_label": slot_label,
                     "target_date": target_date.isoformat(),
+                    "subtotal_paise": gst.subtotal_paise,
+                    "gst_rate_percent": gst_rate_str,
+                    "gst_amount_paise": gst.gst_amount_paise,
+                    "is_tax_inclusive": gst.is_tax_inclusive,
                 },
                 pickup_slot=target_ready_utc,
-                amount_paise=amount_paise,
+                subtotal_paise=gst.subtotal_paise,
+                gst_rate_percent=gst_rate_str,
+                gst_amount_paise=gst.gst_amount_paise,
+                amount_paise=gst.total_paise,
+                is_tax_inclusive=gst.is_tax_inclusive,
                 currency="INR",
                 provider=provider,
+                provider_order_id=provider_order_id,
+                payment_session_id="",
+                upi_uri="",
+                payment_url="",
+                expires_at=expires_at,
+                created_at=now_utc,
+                status=INTENT_STATUS_CREATED,
+            )
+
+            gateway_adapter = _resolve_gateway(self._gateway, provider)
+            try:
+                session: GatewaySessionResult = gateway_adapter.create_session(
+                    provider_order_id=provider_order_id,
+                    amount_paise=gst.total_paise,
+                    currency="INR",
+                    customer_id=str(cmd.user_id),
+                    customer_phone=cmd.customer_phone,
+                )
+            except GatewayAdapterError as exc:
+                raise PaymentGatewayError(
+                    str(exc),
+                    extra={"provider": exc.provider or provider},
+                ) from exc
+
+            if not (session.payment_session_id or "").strip():
+                raise PaymentGatewayError(
+                    "Gateway returned an empty payment session identifier.",
+                    extra={"provider": provider},
+                )
+
+            pending_intent = self._intent_repo.mark_session_pending(
+                intent_id=intent_id,
                 provider_order_id=session.provider_order_id or provider_order_id,
                 payment_session_id=session.payment_session_id,
                 upi_uri=session.upi_uri,
                 payment_url=session.payment_url,
-                expires_at=expires_at,
-                created_at=now_utc,
             )
-            return _session_response(created, is_replay=False)
+            return _session_response(pending_intent, is_replay=False)
+
+
+def _normalize_token(raw: Any) -> str:
+    return str(raw or "").strip().upper().replace(".", "_").replace("-", "_")
+
+
+def _parse_optional_amount_paise(obj: dict[str, Any]) -> int | None:
+    if "amount_paise" in obj and obj["amount_paise"] is not None:
+        raw = obj["amount_paise"]
+        if isinstance(raw, (bool, float)):
+            raise ValidationDomainException("Invalid payment amount_paise.", code="INVALID_AMOUNT")
+        try:
+            return int(str(raw).strip())
+        except (ValueError, TypeError) as exc:
+            raise ValidationDomainException("Invalid payment amount_paise.", code="INVALID_AMOUNT") from exc
+    for key in ("paid_amount", "amount", "payment_amount"):
+        if obj.get(key) is not None:
+            return rupees_to_paise_exact(obj[key])
+    return None
+
+
+def _classify_gateway_event(event_type: str, raw_status: str) -> str:
+    etype = _normalize_token(event_type)
+    status_tok = _normalize_token(raw_status)
+    combined = {etype, status_tok}
+
+    if "REFUND" in etype or "REFUND" in status_tok:
+        if (
+            combined & REFUND_CONFIRMED_EVENT_STATUSES
+            or status_tok in {"SUCCEEDED", "COMPLETED"}
+        ):
+            return "REFUND_CONFIRMED"
+        if (
+            combined & REFUND_PENDING_EVENT_STATUSES
+            or status_tok in {"PENDING", "PROCESSING", "INITIATED", "ACCEPTED"}
+        ):
+            return "REFUND_PENDING"
+        raise ValidationDomainException(
+            f"Unsupported refund event status '{raw_status or event_type}'.",
+            code="UNSUPPORTED_WEBHOOK_EVENT",
+        )
+
+    if combined & PAID_EVENT_STATUSES:
+        return "PAID"
+    if combined & TERMINAL_GATEWAY_EXPIRED_STATUSES:
+        return "EXPIRED"
+    if combined & TERMINAL_GATEWAY_FAILURE_STATUSES:
+        return "FAILED"
+    if status_tok in {"ACTIVE", "PENDING", "AUTHORIZED", "CREATED", "OPEN", ""}:
+        return "PENDING"
+    raise ValidationDomainException(
+        f"Unsupported payment event status '{raw_status or event_type}'.",
+        code="UNSUPPORTED_WEBHOOK_EVENT",
+    )
+
+
+def _reconcile_locked_intent(
+    *,
+    intent_repo: PaymentIntentRepository,
+    locked: dict[str, Any],
+    event_kind: str,
+    provider_order_id: str,
+    paid_amount_paise: int | None,
+    currency: str | None,
+    now_utc: datetime,
+    settlement_handler: Callable[[dict[str, Any], Any], UUID | None] | None,
+    settlement_context: Any,
+) -> dict[str, Any]:
+    current_status = locked["status"]
+    if event_kind == "PENDING":
+        return locked
+
+    if event_kind == "PAID":
+        if not provider_order_id or provider_order_id != locked["provider_order_id"]:
+            raise ValidationDomainException(
+                "Provider order reference does not match payment intent.",
+                code="PROVIDER_REFERENCE_MISMATCH",
+            )
+        expected_currency = (locked.get("currency") or "INR").strip().upper()
+        actual_currency = (currency or "").strip().upper()
+        amount_matches = (
+            paid_amount_paise is not None and paid_amount_paise == int(locked["amount_paise"])
+        )
+        currency_matches = actual_currency == expected_currency
+
+        if current_status == INTENT_STATUS_PAID:
+            if amount_matches and currency_matches:
+                return locked
+            raise ValidationDomainException(
+                "Mismatched payment details received for already settled intent.",
+                code="PAYMENT_MISMATCH",
+            )
+
+        if current_status == INTENT_STATUS_PENDING:
+            if not amount_matches or not currency_matches:
+                validate_payment_status_transition(current_status, PaymentStatus.REFUND_REQUIRED)
+                return (
+                    intent_repo.update_intent_reconciliation(
+                        intent_id=locked["id"],
+                        status=INTENT_STATUS_REFUND_REQUIRED,
+                        order_id=None,
+                    )
+                    or locked
+                )
+
+            validate_payment_status_transition(current_status, PaymentStatus.PAID)
+            settled_order_id: UUID | None = locked.get("order_id")
+            if settlement_handler is not None and settled_order_id is None:
+                settled_order_id = settlement_handler(locked, settlement_context)
+            return (
+                intent_repo.update_intent_reconciliation(
+                    intent_id=locked["id"],
+                    status=INTENT_STATUS_PAID,
+                    order_id=settled_order_id,
+                )
+                or locked
+            )
+
+        validate_payment_status_transition(current_status, PaymentStatus.PAID)
+        return locked
+
+    if event_kind in ("EXPIRED", "FAILED"):
+        target = INTENT_STATUS_EXPIRED if event_kind == "EXPIRED" else INTENT_STATUS_FAILED
+        if current_status == INTENT_STATUS_PENDING:
+            return (
+                intent_repo.expire_intent_and_release_stock(
+                    intent_id=locked["id"],
+                    now_utc=now_utc,
+                    target_status=target,
+                )
+                or locked
+            )
+        if current_status == target:
+            return locked
+        validate_payment_status_transition(current_status, target)
+        return locked
+
+    if event_kind == "REFUND_PENDING":
+        if current_status not in (INTENT_STATUS_PAID, INTENT_STATUS_REFUND_REQUIRED):
+            validate_payment_status_transition(current_status, PaymentStatus.REFUNDED)
+        return locked
+
+    if event_kind == "REFUND_CONFIRMED":
+        if provider_order_id and provider_order_id != locked["provider_order_id"]:
+            raise ValidationDomainException(
+                "Provider order reference does not match payment intent.",
+                code="PROVIDER_REFERENCE_MISMATCH",
+            )
+        expected_currency = (locked.get("currency") or "INR").strip().upper()
+        if currency is not None and currency.strip().upper() != expected_currency:
+            raise ValidationDomainException(
+                "Currency mismatch on refund confirmation.",
+                code="CURRENCY_MISMATCH",
+            )
+        validate_payment_status_transition(current_status, PaymentStatus.REFUNDED)
+        return (
+            intent_repo.update_intent_reconciliation(
+                intent_id=locked["id"],
+                status=INTENT_STATUS_REFUNDED,
+                order_id=None,
+            )
+            or locked
+        )
+
+    raise ValidationDomainException(
+        f"Unsupported reconciliation event '{event_kind}'.",
+        code="UNSUPPORTED_WEBHOOK_EVENT",
+    )
 
 
 class GetPaymentIntentStatusUseCase:
@@ -687,7 +951,7 @@ class GetPaymentIntentStatusUseCase:
         intent_id: UUID,
         now_utc: datetime | None = None,
     ) -> dict[str, Any]:
-        current_utc = _ensure_utc(now_utc or datetime.now(timezone.utc))
+        current_utc = _ensure_utc(now_utc or datetime.now(UTC))
 
         intent = self._intent_repo.get_by_id(intent_id)
         if intent is None or intent["tenant_id"] != tenant_id:
@@ -700,7 +964,7 @@ class GetPaymentIntentStatusUseCase:
                 "You do not have permission to access this payment intent."
             )
 
-        if intent["status"] != INTENT_STATUS_INITIATED:
+        if intent["status"] != INTENT_STATUS_PENDING:
             return {
                 "status": intent["status"],
                 "order_id": str(intent["order_id"]) if intent.get("order_id") else None,
@@ -740,13 +1004,13 @@ class GetPaymentIntentStatusUseCase:
                     "Payment intent not found.",
                     code="PAYMENT_INTENT_NOT_FOUND",
                 )
-            if locked["status"] != INTENT_STATUS_INITIATED:
+            if locked["status"] != INTENT_STATUS_PENDING:
                 return {
                     "status": locked["status"],
                     "order_id": str(locked["order_id"]) if locked.get("order_id") else None,
                 }
 
-            post_gw_utc = _ensure_utc(now_utc or datetime.now(timezone.utc))
+            post_gw_utc = _ensure_utc(now_utc or datetime.now(UTC))
             locked_expires_at = _ensure_utc(locked["expires_at"])
             if post_gw_utc > locked_expires_at:
                 expired = self._intent_repo.expire_intent_and_release_stock(
@@ -763,40 +1027,219 @@ class GetPaymentIntentStatusUseCase:
                 }
 
             if gw_status.is_paid:
-                if gw_status.paid_amount_paise == int(locked["amount_paise"]):
-                    settled_order_id: UUID | None = None
-                    if self._settlement_handler is not None:
-                        settled_order_id = self._settlement_handler(locked, gw_status)
-                    updated = self._intent_repo.update_intent_reconciliation(
-                        intent_id=intent_id,
-                        status=INTENT_STATUS_CONFIRMED,
-                        order_id=settled_order_id,
-                    )
-                else:
-                    updated = self._intent_repo.update_intent_reconciliation(
-                        intent_id=intent_id,
-                        status=INTENT_STATUS_REFUND_REQUIRED,
-                        order_id=None,
-                    )
+                event_kind = "PAID"
             else:
-                raw_upper = (gw_status.raw_status or "").strip().upper()
+                raw_upper = _normalize_token(gw_status.raw_status)
                 if raw_upper in TERMINAL_GATEWAY_EXPIRED_STATUSES:
-                    updated = self._intent_repo.expire_intent_and_release_stock(
-                        intent_id=intent_id,
-                        now_utc=post_gw_utc,
-                        target_status=INTENT_STATUS_EXPIRED,
-                    )
+                    event_kind = "EXPIRED"
                 elif raw_upper in TERMINAL_GATEWAY_FAILURE_STATUSES:
-                    updated = self._intent_repo.expire_intent_and_release_stock(
-                        intent_id=intent_id,
-                        now_utc=post_gw_utc,
-                        target_status=INTENT_STATUS_FAILED,
-                    )
+                    event_kind = "FAILED"
+                elif raw_upper in REFUND_CONFIRMED_EVENT_STATUSES:
+                    event_kind = "REFUND_CONFIRMED"
                 else:
-                    updated = locked
+                    event_kind = "PENDING"
+
+            updated = _reconcile_locked_intent(
+                intent_repo=self._intent_repo,
+                locked=locked,
+                event_kind=event_kind,
+                provider_order_id=gw_status.provider_order_id,
+                paid_amount_paise=gw_status.paid_amount_paise,
+                currency=gw_status.currency,
+                now_utc=post_gw_utc,
+                settlement_handler=self._settlement_handler,
+                settlement_context=gw_status,
+            )
 
         final_intent = updated or locked
         return {
             "status": final_intent["status"],
             "order_id": str(final_intent["order_id"]) if final_intent.get("order_id") else None,
+        }
+
+
+class ProcessPaymentWebhookUseCase:
+    """Verify Zoho webhook HMAC signature, deduplicate events, and apply transitions."""
+
+    def __init__(
+        self,
+        uow_factory: Callable[[], UnitOfWork],
+        intent_repo: PaymentIntentRepository,
+        settlement_handler: Callable[[dict[str, Any], dict[str, Any]], UUID | None]
+        | None = None,
+    ) -> None:
+        self._uow_factory = uow_factory
+        self._intent_repo = intent_repo
+        self._settlement_handler = settlement_handler
+
+    def execute(
+        self,
+        *,
+        raw_body: bytes,
+        signature_header: str,
+        webhook_secret: str,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        if not verify_zoho_signature(raw_body, signature_header, webhook_secret):
+            raise WebhookSignatureError()
+
+        try:
+            payload = json.loads(raw_body.decode("utf-8"), parse_float=Decimal)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValidationDomainException(
+                "Webhook payload must be valid UTF-8 JSON.",
+                code="INVALID_WEBHOOK_PAYLOAD",
+            ) from exc
+
+        if not isinstance(payload, dict):
+            raise ValidationDomainException(
+                "Webhook payload must be a JSON object.",
+                code="INVALID_WEBHOOK_PAYLOAD",
+            )
+
+        event_obj = (
+            payload.get("event_object")
+            or payload.get("data")
+            or payload.get("payload")
+            or payload
+        )
+        if not isinstance(event_obj, dict):
+            event_obj = payload
+
+        entity_obj = (
+            event_obj.get("payments_session")
+            or event_obj.get("payment")
+            or event_obj.get("refund")
+            or event_obj.get("payment_link")
+            or event_obj
+        )
+        if not isinstance(entity_obj, dict):
+            entity_obj = event_obj
+
+        provider_event_id = str(
+            payload.get("event_id") or payload.get("id") or entity_obj.get("event_id") or ""
+        ).strip()
+        if not provider_event_id:
+            raise ValidationDomainException(
+                "Webhook payload missing event_id.",
+                code="INVALID_WEBHOOK_PAYLOAD",
+            )
+
+        provider_order_id = str(
+            entity_obj.get("reference_id")
+            or entity_obj.get("provider_order_id")
+            or payload.get("reference_id")
+            or payload.get("provider_order_id")
+            or ""
+        ).strip()
+        if not provider_order_id:
+            raise ValidationDomainException(
+                "Webhook payload missing provider order reference.",
+                code="INVALID_WEBHOOK_PAYLOAD",
+            )
+
+        event_type = str(payload.get("event_type") or payload.get("event") or "").strip()
+        raw_status = str(entity_obj.get("status") or payload.get("status") or "").strip()
+        event_kind = _classify_gateway_event(event_type, raw_status)
+        paid_amount_paise = _parse_optional_amount_paise(entity_obj)
+        currency = str(entity_obj.get("currency") or payload.get("currency") or "").strip()
+        current_utc = _ensure_utc(now_utc or datetime.now(UTC))
+
+        serializable_payload = json.loads(raw_body.decode("utf-8"))
+
+        with self._uow_factory():
+            locked = self._intent_repo.get_by_provider_order_id(
+                provider_order_id,
+                for_update=True,
+            )
+            if locked is None:
+                raise NotFoundDomainException(
+                    "Payment intent not found.",
+                    code="PAYMENT_INTENT_NOT_FOUND",
+                )
+
+            is_new = self._intent_repo.record_webhook_event_if_new(
+                provider="ZOHO_PAY",
+                provider_event_id=provider_event_id,
+                provider_order_id=provider_order_id,
+                event_type=event_type or event_kind,
+                raw_payload=serializable_payload,
+                signature_valid=True,
+                processed_at=current_utc,
+            )
+            if not is_new:
+                return {
+                    "status": locked["status"],
+                    "order_id": str(locked["order_id"]) if locked.get("order_id") else None,
+                    "duplicate": True,
+                }
+
+            updated = _reconcile_locked_intent(
+                intent_repo=self._intent_repo,
+                locked=locked,
+                event_kind=event_kind,
+                provider_order_id=provider_order_id,
+                paid_amount_paise=paid_amount_paise,
+                currency=currency,
+                now_utc=current_utc,
+                settlement_handler=self._settlement_handler,
+                settlement_context=entity_obj,
+            )
+
+        return {
+            "status": updated["status"],
+            "order_id": str(updated["order_id"]) if updated.get("order_id") else None,
+            "duplicate": False,
+        }
+
+
+class ConfirmPaymentRefundUseCase:
+    """Apply provider-confirmed refund outcome without marking pending refunds complete."""
+
+    def __init__(
+        self,
+        uow_factory: Callable[[], UnitOfWork],
+        intent_repo: PaymentIntentRepository,
+    ) -> None:
+        self._uow_factory = uow_factory
+        self._intent_repo = intent_repo
+
+    def execute(
+        self,
+        *,
+        intent_id: UUID,
+        refund_status: str,
+        provider_order_id: str | None = None,
+        currency: str | None = None,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        current_utc = _ensure_utc(now_utc or datetime.now(UTC))
+        event_kind = _classify_gateway_event("REFUND", refund_status)
+        if event_kind not in ("REFUND_CONFIRMED", "REFUND_PENDING"):
+            raise ValidationDomainException(
+                f"Invalid refund confirmation status '{refund_status}'.",
+                code="INVALID_REFUND_STATUS",
+            )
+
+        with self._uow_factory():
+            locked = self._intent_repo.get_by_id(intent_id, for_update=True)
+            if locked is None:
+                raise NotFoundDomainException(
+                    "Payment intent not found.",
+                    code="PAYMENT_INTENT_NOT_FOUND",
+                )
+            updated = _reconcile_locked_intent(
+                intent_repo=self._intent_repo,
+                locked=locked,
+                event_kind=event_kind,
+                provider_order_id=provider_order_id or locked["provider_order_id"],
+                paid_amount_paise=None,
+                currency=currency,
+                now_utc=current_utc,
+                settlement_handler=None,
+                settlement_context=None,
+            )
+        return {
+            "status": updated["status"],
+            "order_id": str(updated["order_id"]) if updated.get("order_id") else None,
         }

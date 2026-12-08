@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from decimal import Decimal
 
 from django.db import models
 from django.utils import timezone
@@ -19,14 +20,22 @@ class PaymentIntentModel(models.Model):
     request_hash = models.CharField(max_length=128)
     cart_snapshot = models.JSONField(default=list)
     pickup_slot = models.DateTimeField()
+    subtotal_paise = models.IntegerField(default=0)
+    gst_rate_percent = models.DecimalField(
+        max_digits=5,
+        decimal_places=2,
+        default=Decimal("0.00"),
+    )
+    gst_amount_paise = models.IntegerField(default=0)
     amount_paise = models.IntegerField()
+    is_tax_inclusive = models.BooleanField(default=True)
     currency = models.CharField(max_length=8, default="INR")
     provider = models.CharField(max_length=32)
     provider_order_id = models.CharField(max_length=128, unique=True)
     payment_session_id = models.CharField(max_length=255, blank=True, default="")
     upi_uri = models.TextField(blank=True, default="")
     payment_url = models.TextField(blank=True, default="")
-    status = models.CharField(max_length=32, default="INITIATED")
+    status = models.CharField(max_length=32, default="CREATED")
     order_id = models.UUIDField(null=True, blank=True)
     expires_at = models.DateTimeField()
     created_at = models.DateTimeField(default=timezone.now)

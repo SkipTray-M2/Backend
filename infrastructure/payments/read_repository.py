@@ -61,7 +61,7 @@ class DjangoPaymentIntentReadRepository(PaymentIntentReadRepository):
                 status=row.status,
                 order_id=(
                     row.order_id
-                    if row.status == PaymentStatus.CONFIRMED.value
+                    if row.status == PaymentStatus.PAID.value
                     else None
                 ),
                 expires_at=row.expires_at,

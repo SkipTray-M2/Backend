@@ -1,90 +1,20 @@
-"""Unit and security tests for pure-Python Cashfree & Zoho webhook HMAC verifiers."""
+"""Unit and security tests for pure-Python Zoho webhook HMAC verifier."""
 
 import ast
-import base64
 import hashlib
 import hmac
-from pathlib import Path
 import unittest
+from pathlib import Path
 
-from domain.payments.webhook_security import (
-    verify_cashfree_signature,
-    verify_zoho_signature,
-)
-
-
-def _cashfree_sig(raw_body: bytes, timestamp: str, secret: str) -> str:
-    payload = timestamp.encode("utf-8") + raw_body
-    digest = hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).digest()
-    return base64.b64encode(digest).decode("ascii")
+from domain.payments.webhook_security import verify_zoho_signature
 
 
 def _zoho_header(raw_body: bytes, timestamp: str, secret: str, *, uppercase: bool = False) -> str:
-    payload = f"{timestamp}.".encode("utf-8") + raw_body
+    payload = f"{timestamp}.".encode() + raw_body
     hex_sig = hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
     if uppercase:
         hex_sig = hex_sig.upper()
     return f"t={timestamp},v={hex_sig}"
-
-
-class CashfreeWebhookHMACTests(unittest.TestCase):
-    def setUp(self):
-        self.raw_body = b'{"event":"PAYMENT_SUCCESS_WEBHOOK","order_id":"ord_123","amount":120.00}'
-        self.timestamp = "1733550000"
-        self.secret = "cf_test_secret_key_001"
-        self.valid_sig = _cashfree_sig(self.raw_body, self.timestamp, self.secret)
-
-    def test_valid_signature_returns_true(self):
-        self.assertTrue(
-            verify_cashfree_signature(self.raw_body, self.timestamp, self.valid_sig, self.secret)
-        )
-
-    def test_incorrect_signature_returns_false(self):
-        self.assertFalse(
-            verify_cashfree_signature(self.raw_body, self.timestamp, "wrong-signature", self.secret)
-        )
-
-    def test_incorrect_secret_returns_false(self):
-        self.assertFalse(
-            verify_cashfree_signature(self.raw_body, self.timestamp, self.valid_sig, "wrong-secret")
-        )
-
-    def test_one_byte_modified_body_returns_false(self):
-        tampered = self.raw_body[:-1] + b"!"
-        self.assertFalse(
-            verify_cashfree_signature(tampered, self.timestamp, self.valid_sig, self.secret)
-        )
-
-    def test_empty_raw_body_returns_false(self):
-        self.assertFalse(verify_cashfree_signature(b"", self.timestamp, self.valid_sig, self.secret))
-
-    def test_empty_timestamp_returns_false(self):
-        self.assertFalse(verify_cashfree_signature(self.raw_body, "", self.valid_sig, self.secret))
-
-    def test_empty_signature_returns_false(self):
-        self.assertFalse(verify_cashfree_signature(self.raw_body, self.timestamp, "", self.secret))
-
-    def test_empty_secret_returns_false(self):
-        self.assertFalse(verify_cashfree_signature(self.raw_body, self.timestamp, self.valid_sig, ""))
-
-    def test_signature_with_surrounding_whitespace_accepted(self):
-        padded_sig = f"  {self.valid_sig}\n"
-        self.assertTrue(
-            verify_cashfree_signature(self.raw_body, self.timestamp, padded_sig, self.secret)
-        )
-
-    def test_invalid_input_types_fail_safely(self):
-        invalid_cases = [
-            (None, self.timestamp, self.valid_sig, self.secret),
-            ("string-not-bytes", self.timestamp, self.valid_sig, self.secret),
-            (self.raw_body, None, self.valid_sig, self.secret),
-            (self.raw_body, 1733550000, self.valid_sig, self.secret),
-            (self.raw_body, self.timestamp, None, self.secret),
-            (self.raw_body, self.timestamp, b"bytes-sig", self.secret),
-            (self.raw_body, self.timestamp, self.valid_sig, None),
-        ]
-        for body, ts, sig, sec in invalid_cases:
-            self.assertFalse(verify_cashfree_signature(body, ts, sig, sec))
 
 
 class ZohoWebhookHMACTests(unittest.TestCase):
@@ -130,6 +60,12 @@ class ZohoWebhookHMACTests(unittest.TestCase):
         for malformed in ("garbage", "t=123;v=abc", "x=1,y=2", "t=1,t=2,v=3", "t=1,v=2,"):
             self.assertFalse(verify_zoho_signature(self.raw_body, malformed, self.secret))
 
+    def test_invalid_signature_length_returns_false(self):
+        short_hex = f"t={self.timestamp},v={'a' * 63}"
+        long_hex = f"t={self.timestamp},v={'a' * 65}"
+        self.assertFalse(verify_zoho_signature(self.raw_body, short_hex, self.secret))
+        self.assertFalse(verify_zoho_signature(self.raw_body, long_hex, self.secret))
+
     def test_invalid_hexadecimal_signature_returns_false(self):
         non_hex = f"t={self.timestamp},v={'z' * 64}"
         self.assertFalse(verify_zoho_signature(self.raw_body, non_hex, self.secret))
@@ -162,15 +98,14 @@ class WebhookSecurityArchitectureTests(unittest.TestCase):
         cls.tree = ast.parse(cls.source)
 
     def test_only_permitted_stdlib_imports_used(self):
-        allowed = {"hmac", "hashlib", "base64"}
+        allowed = {"hmac", "hashlib"}
         imported: set[str] = set()
         for node in ast.walk(self.tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     imported.add(alias.name.split(".")[0])
-            elif isinstance(node, ast.ImportFrom):
-                if node.module:
-                    imported.add(node.module.split(".")[0])
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported.add(node.module.split(".")[0])
         self.assertTrue(imported.issubset(allowed), f"Disallowed imports found: {imported - allowed}")
         self.assertEqual(imported, allowed)
 
@@ -183,20 +118,19 @@ class WebhookSecurityArchitectureTests(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom) and node.module:
                 self.assertNotIn(node.module.split(".")[0], forbidden)
 
-    def test_both_functions_use_hmac_compare_digest(self):
+    def test_verifier_uses_hmac_compare_digest(self):
         func_nodes = {
             node.name: node
             for node in self.tree.body
             if isinstance(node, ast.FunctionDef)
         }
-        for fn_name in ("verify_cashfree_signature", "verify_zoho_signature"):
-            self.assertIn(fn_name, func_nodes)
-            calls_compare_digest = any(
-                isinstance(n, ast.Call)
-                and isinstance(n.func, ast.Attribute)
-                and isinstance(n.func.value, ast.Name)
-                and n.func.value.id == "hmac"
-                and n.func.attr == "compare_digest"
-                for n in ast.walk(func_nodes[fn_name])
-            )
-            self.assertTrue(calls_compare_digest, f"{fn_name} must call hmac.compare_digest")
+        self.assertEqual(set(func_nodes.keys()), {"verify_zoho_signature"})
+        calls_compare_digest = any(
+            isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Attribute)
+            and isinstance(n.func.value, ast.Name)
+            and n.func.value.id == "hmac"
+            and n.func.attr == "compare_digest"
+            for n in ast.walk(func_nodes["verify_zoho_signature"])
+        )
+        self.assertTrue(calls_compare_digest, "verify_zoho_signature must call hmac.compare_digest")
