@@ -702,9 +702,9 @@ class PaymentIntentsAPITests(APITestCase):
         PublicInvProduct.objects.filter(id=self.product.id).update(current_stock=1)
         fake_gateway = _FakePaymentGateway()
         fake_gateway.fail_create = GatewayAdapterError(
-            "Cashfree HTTP error 503",
+            "Zoho Payments HTTP error 503",
             status_code=503,
-            provider="CASHFREE",
+            provider="ZOHO_PAY",
         )
 
         with (
@@ -764,7 +764,7 @@ class PaymentIntentsAPITests(APITestCase):
                 {
                     "canteen_id": str(self.canteen_id),
                     "pickup_slot": "12:15",
-                    "provider": "CASHFREE",
+                    "provider": "ZOHO_PAY",
                     "items": [{"menu_item_id": str(self.menu_item.id), "quantity": 1}],
                 },
                 format="json",
@@ -856,7 +856,7 @@ class PaymentIntentsAPITests(APITestCase):
             # Profile + idempotency + lunch_slot_config + menu_items + inv_products
             self.assertGreaterEqual(select_for_update_calls, 5)
 
-    def test_real_cashfree_and_zoho_adapters_end_to_end(self) -> None:
+    def test_real_zoho_adapter_end_to_end(self) -> None:
         def fake_http_response(payload: dict) -> MagicMock:
             resp = MagicMock()
             resp.status = 200
@@ -867,9 +867,6 @@ class PaymentIntentsAPITests(APITestCase):
             return resp
 
         env_vars = {
-            "CASHFREE_APP_ID": "cf_test_app",
-            "CASHFREE_SECRET_KEY": "cf_test_secret",
-            "CASHFREE_ENV": "SANDBOX",
             "ZOHO_PAY_API_KEY": "zoho_test_key",
             "ZOHO_PAY_ACCOUNT_ID": "zoho_acc_1",
             "ZOHO_PAY_BASE_URL": "https://payments.zoho.in/api/v1",
@@ -885,22 +882,6 @@ class PaymentIntentsAPITests(APITestCase):
             mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
 
             mock_urlopen.side_effect = [
-                fake_http_response(
-                    {
-                        "order_id": "cf_ord_1",
-                        "payment_session_id": "cf_sess_1",
-                        "upi_uri": "upi://pay?pa=cf@upi&tr=cf_ord_1",
-                        "payments": {"url": "https://sandbox.cashfree.com/pg/pay/cf_sess_1"},
-                    }
-                ),
-                fake_http_response(
-                    {
-                        "order_id": "cf_ord_1",
-                        "order_status": "PAID",
-                        "order_amount": 75.00,
-                        "order_currency": "INR",
-                    }
-                ),
                 fake_http_response(
                     {
                         "code": 0,
@@ -923,27 +904,6 @@ class PaymentIntentsAPITests(APITestCase):
                     }
                 ),
             ]
-
-            r_cf = self.client.post(
-                "/api/v1/payments/intents",
-                {
-                    "canteen_id": str(self.canteen_id),
-                    "pickup_slot": "12:00",
-                    "provider": "CASHFREE",
-                    "items": [{"menu_item_id": str(self.menu_item.id), "quantity": 1}],
-                },
-                format="json",
-                HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()),
-                **self.student_headers,
-            )
-            self.assertEqual(r_cf.status_code, status.HTTP_201_CREATED)
-            self.assertEqual(r_cf.data["amount_paise"], 7500)
-            s_cf = self.client.get(
-                f"/api/v1/payments/intents/{r_cf.data['intent_id']}/status",
-                **self.student_headers,
-            )
-            self.assertEqual(s_cf.status_code, status.HTTP_200_OK)
-            self.assertEqual(s_cf.data, {"status": "CONFIRMED", "order_id": None})
 
             r_zoho = self.client.post(
                 "/api/v1/payments/intents",

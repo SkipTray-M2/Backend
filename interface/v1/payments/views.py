@@ -25,10 +25,7 @@ from infrastructure.auth.permissions import (
     IsStudentOrTeacher,
     ResolveTenantPermission,
 )
-from infrastructure.payments.gateways import (
-    CashfreeGatewayAdapter,
-    ZohoPaymentsAdapter,
-)
+from infrastructure.payments.gateways import ZohoPaymentsAdapter
 from infrastructure.payments.repositories import DjangoPaymentIntentRepository
 from infrastructure.persistence.uow import DjangoUnitOfWork
 from interface.v1.exceptions import v1_exception_handler
@@ -46,7 +43,6 @@ def build_payment_use_cases(
         gateway
         if gateway is not None
         else {
-            "CASHFREE": CashfreeGatewayAdapter(),
             "ZOHO_PAY": ZohoPaymentsAdapter(),
         }
     )

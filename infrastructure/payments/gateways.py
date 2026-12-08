@@ -1,4 +1,4 @@
-"""HTTP gateway adapters for Cashfree and Zoho Payments."""
+"""HTTP gateway adapter for Zoho Payments."""
 
 from __future__ import annotations
 
@@ -18,11 +18,6 @@ from application.payments.ports import (
 
 GATEWAY_TIMEOUT_SECONDS = 10
 
-_CASHFREE_BASE_URLS = {
-    "SANDBOX": "https://sandbox.cashfree.com/pg",
-    "PROD": "https://api.cashfree.com/pg",
-}
-_CASHFREE_API_VERSION = "2023-08-01"
 _PAID_STATUSES = frozenset({"PAID", "SUCCEEDED", "CAPTURED", "COMPLETED"})
 
 
@@ -127,128 +122,6 @@ def _perform_json_request(
             provider=provider,
         )
     return parsed
-
-
-class CashfreeGatewayAdapter:
-    """PaymentGatewayPort implementation for Cashfree PG (API v2023-08-01)."""
-
-    provider = "CASHFREE"
-
-    def _config(self) -> tuple[str, dict[str, str]]:
-        app_id = _require_env("CASHFREE_APP_ID", provider=self.provider)
-        secret_key = _require_env("CASHFREE_SECRET_KEY", provider=self.provider)
-        env_name = (os.getenv("CASHFREE_ENV") or "SANDBOX").strip().upper()
-        base_url = _CASHFREE_BASE_URLS.get(env_name)
-        if not base_url:
-            raise GatewayAdapterError(
-                f"Unsupported CASHFREE_ENV={env_name!r}; expected SANDBOX or PROD.",
-                provider=self.provider,
-            )
-        headers = {
-            "x-api-version": _CASHFREE_API_VERSION,
-            "x-client-id": app_id,
-            "x-client-secret": secret_key,
-        }
-        return base_url, headers
-
-    def create_session(
-        self,
-        *,
-        provider_order_id: str,
-        amount_paise: int,
-        currency: str,
-        customer_id: str,
-        customer_phone: str,
-    ) -> GatewaySessionResult:
-        """Create a Cashfree PG order session."""
-        base_url, headers = self._config()
-        order_amount = float(_paise_to_rupees_decimal(amount_paise, provider=self.provider))
-        data = _perform_json_request(
-            provider=self.provider,
-            method="POST",
-            url=f"{base_url}/orders",
-            headers=headers,
-            payload={
-                "order_id": provider_order_id,
-                "order_amount": order_amount,
-                "order_currency": currency,
-                "customer_details": {
-                    "customer_id": customer_id,
-                    "customer_phone": customer_phone,
-                },
-            },
-        )
-        payment_session_id = str(data.get("payment_session_id") or "")
-        if not payment_session_id:
-            raise GatewayAdapterError(
-                "Cashfree response missing payment_session_id",
-                provider=self.provider,
-            )
-        payments_meta = data.get("payments")
-        nested_payment_url = payments_meta.get("url") if isinstance(payments_meta, dict) else ""
-        return GatewaySessionResult(
-            provider_order_id=str(data.get("order_id") or provider_order_id),
-            payment_session_id=payment_session_id,
-            upi_uri=str(data.get("upi_uri") or ""),
-            payment_url=str(data.get("payment_url") or nested_payment_url or ""),
-        )
-
-    def fetch_status(self, *, provider_order_id: str) -> GatewayStatusResult:
-        """Fetch current Cashfree PG order status and paid amount if settled."""
-        base_url, headers = self._config()
-        encoded_order_id = urllib.parse.quote(provider_order_id, safe="")
-        data = _perform_json_request(
-            provider=self.provider,
-            method="GET",
-            url=f"{base_url}/orders/{encoded_order_id}",
-            headers=headers,
-        )
-        raw_status = str(data.get("order_status") or data.get("status") or "")
-        is_paid = raw_status.strip().upper() == "PAID"
-        paid_amount_paise: int | None = None
-        if is_paid:
-            raw_paid = data.get("paid_amount")
-            if raw_paid is None:
-                raw_paid = data.get("order_amount")
-            paid_amount_paise = _rupees_to_paise(raw_paid, provider=self.provider)
-        return GatewayStatusResult(
-            provider_order_id=str(data.get("order_id") or provider_order_id),
-            raw_status=raw_status,
-            is_paid=is_paid,
-            paid_amount_paise=paid_amount_paise,
-            currency=str(data.get("order_currency") or data.get("currency") or "INR"),
-        )
-
-    def initiate_refund(
-        self,
-        *,
-        provider_order_id: str,
-        refund_id: str,
-        amount_paise: int,
-        reason: str,
-    ) -> str:
-        """Initiate a Cashfree PG refund and return the gateway refund reference ID."""
-        base_url, headers = self._config()
-        encoded_order_id = urllib.parse.quote(provider_order_id, safe="")
-        refund_amount = float(_paise_to_rupees_decimal(amount_paise, provider=self.provider))
-        data = _perform_json_request(
-            provider=self.provider,
-            method="POST",
-            url=f"{base_url}/orders/{encoded_order_id}/refunds",
-            headers=headers,
-            payload={
-                "refund_amount": refund_amount,
-                "refund_id": refund_id,
-                "refund_note": reason,
-            },
-        )
-        refund_ref = str(data.get("cf_refund_id") or data.get("refund_id") or "")
-        if not refund_ref:
-            raise GatewayAdapterError(
-                "Cashfree refund response missing cf_refund_id",
-                provider=self.provider,
-            )
-        return refund_ref
 
 
 class ZohoPaymentsAdapter:

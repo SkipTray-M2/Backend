@@ -18,9 +18,9 @@ class CreatePaymentIntentSerializer(serializers.Serializer):
     canteen_id = serializers.UUIDField()
     pickup_slot = serializers.CharField(max_length=64)
     provider = serializers.ChoiceField(
-        choices=["CASHFREE", "ZOHO_PAY"],
+        choices=["ZOHO_PAY"],
         required=False,
-        default="CASHFREE",
+        default="ZOHO_PAY",
     )
     customer_phone = serializers.CharField(
         max_length=20,

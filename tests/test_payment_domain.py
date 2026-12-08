@@ -116,7 +116,7 @@ class PaymentDomainLogicTests(TestCase):
         )
         self.assertEqual(
             [p.value for p in PaymentProvider],
-            ["CASHFREE", "ZOHO_PAY"],
+            ["ZOHO_PAY"],
         )
 
     def test_compute_hold_expiry_adds_five_minutes(self) -> None:
@@ -144,8 +144,8 @@ class PaymentDomainLogicTests(TestCase):
             pickup_slot=now + timedelta(minutes=30),
             amount_paise=5000,
             currency="INR",
-            provider=PaymentProvider.CASHFREE,
-            provider_order_id="cf_order_123",
+            provider=PaymentProvider.ZOHO_PAY,
+            provider_order_id="zoho_order_123",
             payment_session_id="session_123",
             upi_uri="upi://pay?pa=test@upi",
             payment_url="https://payments.example.com/session_123",

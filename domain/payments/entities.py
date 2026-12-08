@@ -17,7 +17,6 @@ class PaymentStatus(str, Enum):
 
 
 class PaymentProvider(str, Enum):
-    CASHFREE = "CASHFREE"
     ZOHO_PAY = "ZOHO_PAY"
 
 

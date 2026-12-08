@@ -34,7 +34,7 @@ from domain.common.exceptions import (
 )
 
 HOLD_TTL_MINUTES = 5
-VALID_PROVIDERS: frozenset[str] = frozenset({"CASHFREE", "ZOHO_PAY"})
+VALID_PROVIDERS: frozenset[str] = frozenset({"ZOHO_PAY"})
 
 INTENT_STATUS_INITIATED = "INITIATED"
 INTENT_STATUS_CONFIRMED = "CONFIRMED"
@@ -110,7 +110,7 @@ class CreatePaymentIntentCommand:
     pickup_slot: str
     idempotency_key: str
     items: list[PaymentIntentItemInput]
-    provider: str = "CASHFREE"
+    provider: str = "ZOHO_PAY"
     customer_phone: str = "9999999999"
     now_utc: datetime | None = None
 
@@ -400,10 +400,10 @@ class CreatePaymentIntentUseCase:
             )
 
         idem_uuid = validate_idempotency_key(cmd.idempotency_key)
-        provider = (cmd.provider or "CASHFREE").strip().upper()
+        provider = (cmd.provider or "ZOHO_PAY").strip().upper()
         if provider not in VALID_PROVIDERS:
             raise ValidationDomainException(
-                "provider must be CASHFREE or ZOHO_PAY.",
+                "provider must be ZOHO_PAY.",
                 code="UNSUPPORTED_PAYMENT_PROVIDER",
             )
 

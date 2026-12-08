@@ -1,11 +1,7 @@
 """Infrastructure payment gateway adapters."""
 
-from infrastructure.payments.gateways import (
-    CashfreeGatewayAdapter,
-    ZohoPaymentsAdapter,
-)
+from infrastructure.payments.gateways import ZohoPaymentsAdapter
 
 __all__ = [
-    "CashfreeGatewayAdapter",
     "ZohoPaymentsAdapter",
 ]
