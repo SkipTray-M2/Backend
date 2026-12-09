@@ -1,12 +1,18 @@
 # config/settings.py
-from datetime import timedelta
 import os
+from datetime import timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
+
 from corsheaders.defaults import default_headers
 from django.core.exceptions import ImproperlyConfigured
 from django.core.management.utils import get_random_secret_key
 from dotenv import load_dotenv
+
+from config.startup_validation import (
+    _validate_redis_url,
+    parse_and_validate_rate,
+)
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env.local")
@@ -119,6 +125,16 @@ def _build_database_config() -> dict:
     parsed = urlparse(database_url)
     if parsed.scheme not in {"postgres", "postgresql"}:
         raise ImproperlyConfigured("DATABASE_URL must use postgres:// or postgresql:// scheme.")
+    raw_conn_max_age = os.getenv("DB_CONN_MAX_AGE", "").strip()
+    if raw_conn_max_age:
+        try:
+            conn_max_age = int(raw_conn_max_age)
+        except ValueError as exc:
+            raise ImproperlyConfigured("DB_CONN_MAX_AGE must be a valid integer (0 for pooler).") from exc
+        if conn_max_age != 0:
+            raise ImproperlyConfigured(
+                "DB_CONN_MAX_AGE must be 0 when using Supabase PostgreSQL connection pooler."
+            )
     query = parse_qs(parsed.query)
     options = {k: v[-1] for k, v in query.items() if v}
     if "sslmode" not in options and parsed.hostname not in {"localhost", "127.0.0.1"}:
@@ -130,15 +146,65 @@ def _build_database_config() -> dict:
         "PASSWORD": unquote(parsed.password or ""),
         "HOST": parsed.hostname or "",
         "PORT": str(parsed.port or 5432),
-        "CONN_MAX_AGE": int(os.getenv("DB_CONN_MAX_AGE") or "0"),
+        "CONN_MAX_AGE": 0,
         "DISABLE_SERVER_SIDE_CURSORS": True,
         "OPTIONS": options,
     }
 
 
+def _build_caches_config() -> dict:
+    redis_url = (os.getenv("REDIS_URL") or os.getenv("CACHE_URL") or "").strip()
+    if redis_url:
+        err = _validate_redis_url(redis_url, var_name="REDIS_URL")
+        if err:
+            raise ImproperlyConfigured(err)
+        return {
+            "default": {
+                "BACKEND": "django.core.cache.backends.redis.RedisCache",
+                "LOCATION": redis_url,
+                "KEY_PREFIX": "skiptray",
+                "OPTIONS": {
+                    "socket_connect_timeout": 2,
+                    "socket_timeout": 2,
+                },
+            }
+        }
+    db_cache_table = os.getenv("DATABASE_CACHE_TABLE", "").strip()
+    if db_cache_table:
+        return {
+            "default": {
+                "BACKEND": "django.core.cache.backends.db.DatabaseCache",
+                "LOCATION": db_cache_table,
+                "KEY_PREFIX": "skiptray",
+            }
+        }
+    return {
+        "default": {
+            "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+            "LOCATION": "skiptray-local-cache",
+            "KEY_PREFIX": "skiptray",
+        }
+    }
+
+
+def _resolve_num_proxies() -> int:
+    raw = os.getenv("NUM_PROXIES", "").strip()
+    if not raw:
+        return 0 if DEBUG else 1
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ImproperlyConfigured("NUM_PROXIES must be a valid non-negative integer.") from exc
+    if value < 0:
+        raise ImproperlyConfigured("NUM_PROXIES must be a non-negative integer.")
+    return value
+
+
 DATABASES = {
     "default": _build_database_config(),
 }
+
+CACHES = _build_caches_config()
 
 SUPABASE_URL = os.getenv("SUPABASE_URL", "").rstrip("/")
 SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
@@ -156,6 +222,20 @@ LANGUAGE_CODE = "en-us"
 TIME_ZONE = "Asia/Kolkata"
 USE_I18N = True
 USE_TZ = True
+
+PAYMENT_INTENT_USER_RATE = parse_and_validate_rate(
+    os.getenv("PAYMENT_INTENT_USER_RATE", "").strip() or "10/minute",
+    var_name="PAYMENT_INTENT_USER_RATE",
+)
+PAYMENT_INTENT_IP_RATE = parse_and_validate_rate(
+    os.getenv("PAYMENT_INTENT_IP_RATE", "").strip() or "60/minute",
+    var_name="PAYMENT_INTENT_IP_RATE",
+)
+ZOHO_WEBHOOK_IP_RATE = parse_and_validate_rate(
+    os.getenv("ZOHO_WEBHOOK_IP_RATE", "").strip() or "120/minute",
+    var_name="ZOHO_WEBHOOK_IP_RATE",
+)
+THROTTLE_FAIL_OPEN = os.getenv("THROTTLE_FAIL_OPEN", "True").strip().lower() != "false"
 
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": (
@@ -176,8 +256,11 @@ REST_FRAMEWORK = {
         "register": "5/minute",
         "payment": "10/minute",
         "pickup_verify": "10/minute",
+        "payment_intent_user": PAYMENT_INTENT_USER_RATE,
+        "payment_intent_ip": PAYMENT_INTENT_IP_RATE,
+        "zoho_webhook_ip": ZOHO_WEBHOOK_IP_RATE,
     },
-    "NUM_PROXIES": int(os.getenv("NUM_PROXIES") or "0"),
+    "NUM_PROXIES": _resolve_num_proxies(),
     "EXCEPTION_HANDLER": "config.security.global_exception_handler",
 }
 
@@ -205,15 +288,16 @@ STORAGES = {
 }
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
-PAYMENT_WEBHOOK_SECRET = os.getenv("PAYMENT_WEBHOOK_SECRET")
-if not PAYMENT_WEBHOOK_SECRET and not DEBUG:
-    raise ImproperlyConfigured("PAYMENT_WEBHOOK_SECRET environment variable is required when DEBUG is False.")
-
 ZOHO_PAY_CLIENT_ID = os.getenv("ZOHO_PAY_CLIENT_ID", "").strip()
 ZOHO_PAY_CLIENT_SECRET = os.getenv("ZOHO_PAY_CLIENT_SECRET", "").strip()
 ZOHO_PAY_REFRESH_TOKEN = os.getenv("ZOHO_PAY_REFRESH_TOKEN", "").strip()
 ZOHO_PAY_ACCOUNT_ID = os.getenv("ZOHO_PAY_ACCOUNT_ID", "").strip()
 ZOHO_PAY_WEBHOOK_SECRET = os.getenv("ZOHO_PAY_WEBHOOK_SECRET", "").strip()
+PAYMENT_WEBHOOK_SECRET = (os.getenv("PAYMENT_WEBHOOK_SECRET") or "").strip() or ZOHO_PAY_WEBHOOK_SECRET
+if not PAYMENT_WEBHOOK_SECRET and not DEBUG:
+    raise ImproperlyConfigured(
+        "PAYMENT_WEBHOOK_SECRET or ZOHO_PAY_WEBHOOK_SECRET environment variable is required when DEBUG is False."
+    )
 ZOHO_PAY_BASE_URL = (
     os.getenv("ZOHO_PAY_BASE_URL", "").strip() or "https://payments.zoho.in/api/v1"
 ).rstrip("/")
@@ -228,6 +312,7 @@ if PAYMENT_HOLD_TTL_SECONDS <= 0:
 
 if not DEBUG:
     SECURE_SSL_REDIRECT = True
+    SECURE_REDIRECT_EXEMPT = [r"^healthz/?$", r"^api/v1/health/?$"]
     SESSION_COOKIE_SECURE = True
     CSRF_COOKIE_SECURE = True
     SECURE_HSTS_SECONDS = 31536000

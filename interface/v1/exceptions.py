@@ -46,9 +46,15 @@ def v1_exception_handler(exc: Exception, context: dict) -> Response:
     drf_resp = drf_exception_handler(exc, context)
     if drf_resp is not None:
         detail = drf_resp.data.get("detail", "Request failed.") if isinstance(drf_resp.data, dict) else "Request failed."
+        headers = (
+            {"Retry-After": drf_resp.headers["Retry-After"]}
+            if "Retry-After" in drf_resp.headers
+            else None
+        )
         return Response(
             {"error": str(detail), "code": f"HTTP_{drf_resp.status_code}"},
             status=drf_resp.status_code,
+            headers=headers,
         )
 
     logger.exception("Unhandled error in /api/v1/ handler: %s", type(exc).__name__)

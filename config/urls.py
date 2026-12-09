@@ -1,6 +1,7 @@
 from django.contrib import admin
 from django.http import JsonResponse
-from django.urls import include, path
+from django.urls import include, path, re_path
+from django.views.decorators.http import require_http_methods
 
 from config.security import robots_txt_view, sitemap_xml_view
 
@@ -17,8 +18,15 @@ def root_health_view(request):
     )
 
 
+@require_http_methods(["GET", "HEAD"])
+def healthz_view(_request):
+    """Lightweight unauthenticated health probe for Google Cloud Run."""
+    return JsonResponse({"status": "ok"})
+
+
 urlpatterns = [
     path("", root_health_view, name="root-health"),
+    re_path(r"^healthz/?$", healthz_view, name="healthz"),
     path("robots.txt", robots_txt_view, name="robots-txt"),
     path("sitemap.xml", sitemap_xml_view, name="sitemap-xml"),
     path("admin/", admin.site.urls),

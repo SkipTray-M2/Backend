@@ -17,6 +17,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import jwt
+from django.core.cache import cache
 from django.db import DatabaseError, close_old_connections, connection
 from django.db.models.query import QuerySet
 from django.test import SimpleTestCase, TransactionTestCase, override_settings
@@ -247,6 +248,7 @@ class PaymentIntentsAPITests(APITestCase):
 
     def setUp(self) -> None:
         super().setUp()
+        cache.clear()
         now = datetime.now(UTC)
         self.tenant_id = uuid.uuid4()
         self.canteen_id = uuid.uuid4()
@@ -2167,6 +2169,7 @@ class PostgresRealConcurrencyTests(TransactionTestCase):
 
     def setUp(self) -> None:
         super().setUp()
+        cache.clear()
         self._clear_unmanaged_tables()
 
     def tearDown(self) -> None:
