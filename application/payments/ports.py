@@ -25,6 +25,7 @@ class GatewayStatusResult:
     is_paid: bool
     paid_amount_paise: int | None
     currency: str
+    transaction_reference_number: str | None = None
 
 
 class GatewayAdapterError(Exception):

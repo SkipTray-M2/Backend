@@ -6,6 +6,8 @@ from typing import Any
 from uuid import UUID
 
 from django.conf import settings
+from django.utils.decorators import method_decorator
+from django.views.decorators.csrf import csrf_exempt
 from rest_framework import status
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -172,11 +174,13 @@ class PaymentIntentStatusView(_BasePaymentConsumerAPIView):
         )
 
 
+@method_decorator(csrf_exempt, name="dispatch")
 class ZohoWebhookView(APIView):
     """POST /api/v1/payments/webhooks/zoho: authenticated Zoho Payments webhook."""
 
     authentication_classes: tuple = ()
     permission_classes: tuple = ()
+    throttle_classes: tuple = ()
 
     def get_exception_handler(self):
         return v1_exception_handler
@@ -191,6 +195,7 @@ class ZohoWebhookView(APIView):
         signature_header = (
             request.headers.get("X-Zoho-Webhook-Signature")
             or request.headers.get("Zoho-Webhook-Signature")
+            or request.headers.get("X-Zoho-Signature")
             or ""
         )
         webhook_secret = getattr(settings, "PAYMENT_WEBHOOK_SECRET", None) or ""

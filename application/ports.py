@@ -353,6 +353,7 @@ class InventoryRepository(Protocol):
         quantity: int,
         notes: str,
         created_by: UUID,
+        reference_id: UUID | None = None,
     ) -> dict[str, Any]: ...
 
     def list_ledger(
@@ -462,6 +463,7 @@ class OrderRepository(Protocol):
         total_tax_amount: Decimal,
         total_amount: Decimal,
         items: list[dict[str, Any]],
+        payment_id: UUID | None = None,
     ) -> dict[str, Any]: ...
 
     def update_order_status(

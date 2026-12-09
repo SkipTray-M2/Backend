@@ -28,4 +28,5 @@ class CreatePaymentIntentSerializer(serializers.Serializer):
         default="9999999999",
         allow_blank=False,
     )
+    is_takeaway = serializers.BooleanField(required=False, default=False)
     items = PaymentIntentItemSerializer(many=True, allow_empty=False)
