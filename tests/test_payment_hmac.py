@@ -9,7 +9,8 @@ import unittest
 from unittest.mock import patch
 
 from domain.payments.webhook_security import (
-    DEFAULT_TIMESTAMP_TOLERANCE_SECONDS,
+    DEFAULT_MAX_AGE_MS,
+    DEFAULT_MAX_FUTURE_SKEW_MS,
     verify_zoho_signature,
 )
 
@@ -25,26 +26,36 @@ def _zoho_header(raw_body: bytes, timestamp: str, secret: str, *, uppercase: boo
 class ZohoWebhookHMACTests(unittest.TestCase):
     def setUp(self):
         self.raw_body = b'{"event_type":"payment_succeeded","payment_id":"zp_999","amount":25000}'
-        self.now = int(time.time())
-        self.timestamp = str(self.now)
+        self.now_ms = time.time_ns() // 1_000_000
+        self.timestamp = str(self.now_ms)
         self.secret = "zoho_test_secret_key_002"
         self.valid_header = _zoho_header(self.raw_body, self.timestamp, self.secret)
 
-    def test_default_tolerance_is_300_seconds(self):
-        self.assertEqual(DEFAULT_TIMESTAMP_TOLERANCE_SECONDS, 300)
+    def test_default_timestamp_windows_are_300000ms_and_60000ms(self):
+        self.assertEqual(DEFAULT_MAX_AGE_MS, 300_000)
+        self.assertEqual(DEFAULT_MAX_FUTURE_SKEW_MS, 60_000)
+
     def test_valid_signature_returns_true(self):
-        self.assertTrue(verify_zoho_signature(self.raw_body, self.valid_header, self.secret))
+        self.assertTrue(
+            verify_zoho_signature(self.raw_body, self.valid_header, self.secret, now_ms=self.now_ms)
+        )
 
     def test_incorrect_signature_returns_false(self):
         bad_header = f"t={self.timestamp},v={'0' * 64}"
-        self.assertFalse(verify_zoho_signature(self.raw_body, bad_header, self.secret))
+        self.assertFalse(
+            verify_zoho_signature(self.raw_body, bad_header, self.secret, now_ms=self.now_ms)
+        )
 
     def test_incorrect_secret_returns_false(self):
-        self.assertFalse(verify_zoho_signature(self.raw_body, self.valid_header, "wrong-secret"))
+        self.assertFalse(
+            verify_zoho_signature(self.raw_body, self.valid_header, "wrong-secret", now_ms=self.now_ms)
+        )
 
     def test_one_byte_modified_body_returns_false(self):
         tampered = self.raw_body[:-1] + b"X"
-        self.assertFalse(verify_zoho_signature(tampered, self.valid_header, self.secret))
+        self.assertFalse(
+            verify_zoho_signature(tampered, self.valid_header, self.secret, now_ms=self.now_ms)
+        )
 
     def test_empty_raw_body_returns_false(self):
         self.assertFalse(verify_zoho_signature(b"", self.valid_header, self.secret))
@@ -80,42 +91,53 @@ class ZohoWebhookHMACTests(unittest.TestCase):
 
     def test_uppercase_hexadecimal_signature_accepted(self):
         upper_header = _zoho_header(self.raw_body, self.timestamp, self.secret, uppercase=True)
-        self.assertTrue(verify_zoho_signature(self.raw_body, upper_header, self.secret))
+        self.assertTrue(
+            verify_zoho_signature(self.raw_body, upper_header, self.secret, now_ms=self.now_ms)
+        )
 
-    def test_timestamp_within_plus_minus_300s_accepted(self):
-        fixed_now = 1733550123.0
-        with patch("domain.payments.webhook_security.time.time", return_value=fixed_now):
-            for offset in (-300, -150, 0, 150, 300):
-                ts = str(int(fixed_now) + offset)
+    def test_timestamp_within_age_and_future_skew_accepted(self):
+        fixed_now_ms = 1_733_550_123_000
+        with patch("domain.payments.webhook_security.time.time_ns", return_value=fixed_now_ms * 1_000_000):
+            for offset_ms in (-300_000, -150_000, 0, 30_000, 60_000):
+                ts = str(fixed_now_ms + offset_ms)
                 header = _zoho_header(self.raw_body, ts, self.secret)
                 self.assertTrue(
                     verify_zoho_signature(self.raw_body, header, self.secret),
-                    f"Expected offset {offset}s to be accepted",
+                    f"Expected offset {offset_ms}ms to be accepted",
                 )
 
-    def test_timestamp_outside_plus_minus_300s_rejected_even_with_valid_hmac(self):
-        fixed_now = 1733550123.0
-        with patch("domain.payments.webhook_security.time.time", return_value=fixed_now):
-            for offset in (-301, -3600, 301, 3600):
-                ts = str(int(fixed_now) + offset)
+    def test_stale_and_excessively_future_timestamps_rejected_even_with_valid_hmac(self):
+        fixed_now_ms = 1_733_550_123_000
+        with patch("domain.payments.webhook_security.time.time_ns", return_value=fixed_now_ms * 1_000_000):
+            for offset_ms in (-300_001, -3_600_000, 60_001, 3_600_000):
+                ts = str(fixed_now_ms + offset_ms)
                 header = _zoho_header(self.raw_body, ts, self.secret)
                 self.assertFalse(
                     verify_zoho_signature(self.raw_body, header, self.secret),
-                    f"Expected offset {offset}s to be rejected",
+                    f"Expected offset {offset_ms}ms to be rejected",
                 )
 
-    def test_non_integer_or_malformed_timestamps_rejected_even_with_valid_hmac(self):
-        fixed_now = 1733550123.0
+    def test_seconds_timestamp_rejected_as_stale_against_millisecond_clock(self):
+        fixed_now_ms = 1_733_550_123_000
+        seconds_ts = str(fixed_now_ms // 1000)
+        header = _zoho_header(self.raw_body, seconds_ts, self.secret)
+        self.assertFalse(
+            verify_zoho_signature(self.raw_body, header, self.secret, now_ms=fixed_now_ms)
+        )
+
+    def test_non_integer_zero_or_malformed_timestamps_rejected_even_with_valid_hmac(self):
+        fixed_now_ms = 1_733_550_123_000
         malformed_timestamps = [
+            "0",
             "not-a-number",
-            "-1733550123",
-            "+1733550123",
-            "1733550123.5",
-            "1733_550_123",
+            "-1733550123000",
+            "+1733550123000",
+            "1733550123000.5",
+            "1733_550_123_000",
             "nan",
             "inf",
         ]
-        with patch("domain.payments.webhook_security.time.time", return_value=fixed_now):
+        with patch("domain.payments.webhook_security.time.time_ns", return_value=fixed_now_ms * 1_000_000):
             for bad_ts in malformed_timestamps:
                 header = _zoho_header(self.raw_body, bad_ts, self.secret)
                 self.assertFalse(
@@ -129,10 +151,20 @@ class ZohoWebhookHMACTests(unittest.TestCase):
                 self.raw_body,
                 self.valid_header,
                 self.secret,
-                tolerance_seconds=-1,
-                now=self.now,
+                max_age_ms=-1,
+                now_ms=self.now_ms,
             )
         )
+        self.assertFalse(
+            verify_zoho_signature(
+                self.raw_body,
+                self.valid_header,
+                self.secret,
+                max_future_skew_ms=-1,
+                now_ms=self.now_ms,
+            )
+        )
+
     def test_invalid_input_types_fail_safely(self):
         invalid_cases = [
             (None, self.valid_header, self.secret),

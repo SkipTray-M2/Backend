@@ -209,6 +209,10 @@ PAYMENT_WEBHOOK_SECRET = os.getenv("PAYMENT_WEBHOOK_SECRET")
 if not PAYMENT_WEBHOOK_SECRET and not DEBUG:
     raise ImproperlyConfigured("PAYMENT_WEBHOOK_SECRET environment variable is required when DEBUG is False.")
 
+ZOHO_PAY_WEBHOOK_SECRET = os.getenv("ZOHO_PAY_WEBHOOK_SECRET")
+if not ZOHO_PAY_WEBHOOK_SECRET and not DEBUG:
+    raise ImproperlyConfigured("ZOHO_PAY_WEBHOOK_SECRET environment variable is required when DEBUG is False.")
+
 if not DEBUG:
     SECURE_SSL_REDIRECT = True
     SESSION_COOKIE_SECURE = True

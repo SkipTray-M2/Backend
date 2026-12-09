@@ -539,19 +539,39 @@ class DjangoPaymentIntentRepository:
         event_type: str,
         raw_payload: dict[str, Any],
         signature_valid: bool,
-        processed_at: datetime,
+        processed_at: datetime | None = None,
     ) -> bool:
-        try:
-            with transaction.atomic():
-                PaymentWebhookEventModel.objects.create(
+        with transaction.atomic():
+            try:
+                with transaction.atomic():
+                    PaymentWebhookEventModel.objects.create(
+                        provider=provider,
+                        provider_event_id=provider_event_id,
+                        provider_order_id=provider_order_id,
+                        event_type=event_type,
+                        raw_payload=raw_payload,
+                        signature_valid=signature_valid,
+                        processed_at=processed_at,
+                    )
+                    return True
+            except IntegrityError:
+                locked_event = PaymentWebhookEventModel.objects.select_for_update().get(
                     provider=provider,
                     provider_event_id=provider_event_id,
-                    provider_order_id=provider_order_id,
-                    event_type=event_type,
-                    raw_payload=raw_payload,
-                    signature_valid=signature_valid,
-                    processed_at=processed_at,
                 )
-        except IntegrityError:
-            return False
-        return True
+                return locked_event.processed_at is None
+
+    def mark_webhook_event_processed(
+        self,
+        *,
+        provider: str,
+        provider_event_id: str,
+        processed_at: datetime,
+    ) -> None:
+        PaymentWebhookEventModel.objects.filter(
+            provider=provider,
+            provider_event_id=provider_event_id,
+        ).update(processed_at=processed_at)
+
+
+DjangoPaymentWebhookEventRepository = DjangoPaymentIntentRepository

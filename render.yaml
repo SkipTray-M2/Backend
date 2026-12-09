@@ -34,5 +34,7 @@ services:
         sync: false
       - key: PAYMENT_WEBHOOK_SECRET
         sync: false
+      - key: ZOHO_PAY_WEBHOOK_SECRET
+        sync: false
       - key: OTP_HMAC_SECRET
         sync: false

@@ -7,7 +7,7 @@ from uuid import UUID
 
 from django.conf import settings
 from rest_framework import status
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -19,6 +19,7 @@ from application.payments.use_cases import (
     GetPaymentIntentStatusUseCase,
     PaymentIntentItemInput,
     ProcessPaymentWebhookUseCase,
+    VerifyZohoWebhookUseCase,
     validate_idempotency_key,
 )
 from domain.common.exceptions import ValidationDomainException
@@ -60,6 +61,7 @@ def build_payment_use_cases(
             intent_repo,
             resolved_gateway,
         ),
+        "verify_zoho_webhook": VerifyZohoWebhookUseCase(intent_repo),
         "process_payment_webhook": ProcessPaymentWebhookUseCase(
             uow_factory,
             intent_repo,
@@ -176,7 +178,8 @@ class ZohoWebhookView(APIView):
     """POST /api/v1/payments/webhooks/zoho: authenticated Zoho Payments webhook."""
 
     authentication_classes: tuple = ()
-    permission_classes: tuple = ()
+    permission_classes = (AllowAny,)
+    throttle_classes: tuple = ()
 
     def get_exception_handler(self):
         return v1_exception_handler
@@ -188,16 +191,29 @@ class ZohoWebhookView(APIView):
             return v1_exception_handler(exc, {"view": self, "request": request})
 
     def post(self, request):
-        signature_header = (
-            request.headers.get("X-Zoho-Webhook-Signature")
-            or request.headers.get("Zoho-Webhook-Signature")
-            or ""
-        )
-        webhook_secret = getattr(settings, "PAYMENT_WEBHOOK_SECRET", None) or ""
-        use_case = build_payment_use_cases()["process_payment_webhook"]
-        result = use_case.execute(
-            raw_body=request.body,
-            signature_header=signature_header,
-            webhook_secret=webhook_secret,
-        )
+        raw_body = bytes(request.body)
+        signature_header = request.headers.get("X-Zoho-Webhook-Signature") or ""
+        webhook_secret = getattr(settings, "ZOHO_PAY_WEBHOOK_SECRET", None) or ""
+        use_cases = build_payment_use_cases()
+        with DjangoUnitOfWork():
+            verified = use_cases["verify_zoho_webhook"].execute(
+                raw_body=raw_body,
+                signature_header=signature_header,
+                webhook_secret=webhook_secret,
+            )
+            if verified["duplicate"]:
+                return Response(
+                    {
+                        "status": "duplicate",
+                        "duplicate": True,
+                        "event_id": verified["event_id"],
+                    },
+                    status=status.HTTP_200_OK,
+                )
+            result = use_cases["process_payment_webhook"].reconcile_verified_event(
+                payload=verified["payload"],
+                provider_event_id=verified["event_id"],
+                event_type=verified["event_type"],
+                provider_order_id=verified["provider_order_id"],
+            )
         return Response(result, status=status.HTTP_200_OK)

@@ -301,8 +301,41 @@ class PaymentIntentRepository(Protocol):
         event_type: str,
         raw_payload: dict[str, Any],
         signature_valid: bool,
-        processed_at: datetime,
+        processed_at: datetime | None = None,
     ) -> bool: ...
+
+    def mark_webhook_event_processed(
+        self,
+        *,
+        provider: str,
+        provider_event_id: str,
+        processed_at: datetime,
+    ) -> None: ...
+
+
+@runtime_checkable
+class PaymentWebhookEventRepository(Protocol):
+    """Persistence contract for atomic webhook event deduplication and completion."""
+
+    def record_webhook_event_if_new(
+        self,
+        *,
+        provider: str,
+        provider_event_id: str,
+        provider_order_id: str,
+        event_type: str,
+        raw_payload: dict[str, Any],
+        signature_valid: bool,
+        processed_at: datetime | None = None,
+    ) -> bool: ...
+
+    def mark_webhook_event_processed(
+        self,
+        *,
+        provider: str,
+        provider_event_id: str,
+        processed_at: datetime,
+    ) -> None: ...
 
 
 def _ensure_utc(dt: datetime) -> datetime:
@@ -1082,19 +1115,33 @@ class GetPaymentIntentStatusUseCase:
         }
 
 
-class ProcessPaymentWebhookUseCase:
-    """Verify Zoho webhook HMAC signature, deduplicate events, and apply transitions."""
+def _extract_zoho_entity_object(payload: dict[str, Any]) -> dict[str, Any]:
+    event_obj = (
+        payload.get("event_object")
+        or payload.get("data")
+        or payload.get("payload")
+        or payload
+    )
+    if not isinstance(event_obj, dict):
+        event_obj = payload
 
-    def __init__(
-        self,
-        uow_factory: Callable[[], UnitOfWork],
-        intent_repo: PaymentIntentRepository,
-        settlement_handler: Callable[[dict[str, Any], dict[str, Any]], UUID | None]
-        | None = None,
-    ) -> None:
-        self._uow_factory = uow_factory
-        self._intent_repo = intent_repo
-        self._settlement_handler = settlement_handler
+    entity_obj = (
+        event_obj.get("payments_session")
+        or event_obj.get("payment")
+        or event_obj.get("refund")
+        or event_obj.get("payment_link")
+        or event_obj
+    )
+    if not isinstance(entity_obj, dict):
+        return event_obj
+    return entity_obj
+
+
+class VerifyZohoWebhookUseCase:
+    """Verify Zoho webhook HMAC signature/timestamp and atomically deduplicate event_id."""
+
+    def __init__(self, webhook_repo: PaymentWebhookEventRepository) -> None:
+        self._webhook_repo = webhook_repo
 
     def execute(
         self,
@@ -1102,9 +1149,14 @@ class ProcessPaymentWebhookUseCase:
         raw_body: bytes,
         signature_header: str,
         webhook_secret: str,
-        now_utc: datetime | None = None,
+        now_ms: int | None = None,
     ) -> dict[str, Any]:
-        if not verify_zoho_signature(raw_body, signature_header, webhook_secret):
+        if not webhook_secret or not verify_zoho_signature(
+            raw_body,
+            signature_header,
+            webhook_secret,
+            now_ms=now_ms,
+        ):
             raise WebhookSignatureError()
 
         try:
@@ -1121,34 +1173,28 @@ class ProcessPaymentWebhookUseCase:
                 code="INVALID_WEBHOOK_PAYLOAD",
             )
 
-        event_obj = (
-            payload.get("event_object")
-            or payload.get("data")
-            or payload.get("payload")
-            or payload
-        )
-        if not isinstance(event_obj, dict):
-            event_obj = payload
-
-        entity_obj = (
-            event_obj.get("payments_session")
-            or event_obj.get("payment")
-            or event_obj.get("refund")
-            or event_obj.get("payment_link")
-            or event_obj
-        )
-        if not isinstance(entity_obj, dict):
-            entity_obj = event_obj
-
-        provider_event_id = str(
-            payload.get("event_id") or payload.get("id") or entity_obj.get("event_id") or ""
-        ).strip()
+        raw_event_id = payload.get("event_id")
+        if isinstance(raw_event_id, bool) or not isinstance(raw_event_id, (str, int)):
+            raise ValidationDomainException(
+                "Webhook payload missing valid event_id.",
+                code="INVALID_WEBHOOK_PAYLOAD",
+            )
+        provider_event_id = str(raw_event_id).strip()
         if not provider_event_id:
             raise ValidationDomainException(
-                "Webhook payload missing event_id.",
+                "Webhook payload missing valid event_id.",
                 code="INVALID_WEBHOOK_PAYLOAD",
             )
 
+        raw_event_type = payload.get("event_type")
+        if not isinstance(raw_event_type, str) or not raw_event_type.strip():
+            raise ValidationDomainException(
+                "Webhook payload missing valid event_type.",
+                code="INVALID_WEBHOOK_PAYLOAD",
+            )
+        event_type = raw_event_type.strip()
+
+        entity_obj = _extract_zoho_entity_object(payload)
         provider_order_id = str(
             entity_obj.get("reference_id")
             or entity_obj.get("provider_order_id")
@@ -1156,20 +1202,71 @@ class ProcessPaymentWebhookUseCase:
             or payload.get("provider_order_id")
             or ""
         ).strip()
+
+        serializable_payload = json.loads(raw_body.decode("utf-8"))
+        is_new = self._webhook_repo.record_webhook_event_if_new(
+            provider="ZOHO_PAY",
+            provider_event_id=provider_event_id,
+            provider_order_id=provider_order_id,
+            event_type=event_type,
+            raw_payload=serializable_payload,
+            signature_valid=True,
+            processed_at=None,
+        )
+        if not is_new:
+            return {
+                "status": "duplicate",
+                "duplicate": True,
+                "event_id": provider_event_id,
+                "event_type": event_type,
+                "provider_order_id": provider_order_id,
+            }
+
+        return {
+            "status": "accepted",
+            "duplicate": False,
+            "event_id": provider_event_id,
+            "event_type": event_type,
+            "provider_order_id": provider_order_id,
+            "payload": payload,
+        }
+
+
+class ProcessPaymentWebhookUseCase:
+    """Reconcile verified Zoho webhook events against payment intents."""
+
+    def __init__(
+        self,
+        uow_factory: Callable[[], UnitOfWork],
+        intent_repo: PaymentIntentRepository,
+        settlement_handler: Callable[[dict[str, Any], dict[str, Any]], UUID | None]
+        | None = None,
+    ) -> None:
+        self._uow_factory = uow_factory
+        self._intent_repo = intent_repo
+        self._settlement_handler = settlement_handler
+
+    def reconcile_verified_event(
+        self,
+        *,
+        payload: dict[str, Any],
+        provider_event_id: str,
+        event_type: str,
+        provider_order_id: str,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
         if not provider_order_id:
             raise ValidationDomainException(
                 "Webhook payload missing provider order reference.",
                 code="INVALID_WEBHOOK_PAYLOAD",
             )
 
-        event_type = str(payload.get("event_type") or payload.get("event") or "").strip()
+        entity_obj = _extract_zoho_entity_object(payload)
         raw_status = str(entity_obj.get("status") or payload.get("status") or "").strip()
         event_kind = _classify_gateway_event(event_type, raw_status)
         paid_amount_paise = _parse_optional_amount_paise(entity_obj)
         currency = str(entity_obj.get("currency") or payload.get("currency") or "").strip()
         current_utc = _ensure_utc(now_utc or datetime.now(UTC))
-
-        serializable_payload = json.loads(raw_body.decode("utf-8"))
 
         with self._uow_factory():
             locked = self._intent_repo.get_by_provider_order_id(
@@ -1182,22 +1279,6 @@ class ProcessPaymentWebhookUseCase:
                     code="PAYMENT_INTENT_NOT_FOUND",
                 )
 
-            is_new = self._intent_repo.record_webhook_event_if_new(
-                provider="ZOHO_PAY",
-                provider_event_id=provider_event_id,
-                provider_order_id=provider_order_id,
-                event_type=event_type or event_kind,
-                raw_payload=serializable_payload,
-                signature_valid=True,
-                processed_at=current_utc,
-            )
-            if not is_new:
-                return {
-                    "status": locked["status"],
-                    "order_id": str(locked["order_id"]) if locked.get("order_id") else None,
-                    "duplicate": True,
-                }
-
             updated = _reconcile_locked_intent(
                 intent_repo=self._intent_repo,
                 locked=locked,
@@ -1209,12 +1290,62 @@ class ProcessPaymentWebhookUseCase:
                 settlement_handler=self._settlement_handler,
                 settlement_context=entity_obj,
             )
+            self._intent_repo.mark_webhook_event_processed(
+                provider="ZOHO_PAY",
+                provider_event_id=provider_event_id,
+                processed_at=current_utc,
+            )
 
         return {
             "status": updated["status"],
             "order_id": str(updated["order_id"]) if updated.get("order_id") else None,
             "duplicate": False,
         }
+
+    def execute(
+        self,
+        *,
+        raw_body: bytes,
+        signature_header: str,
+        webhook_secret: str,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        now_ms = (
+            int(_ensure_utc(now_utc).timestamp() * 1000)
+            if now_utc is not None
+            else None
+        )
+        with self._uow_factory():
+            verified = VerifyZohoWebhookUseCase(self._intent_repo).execute(
+                raw_body=raw_body,
+                signature_header=signature_header,
+                webhook_secret=webhook_secret,
+                now_ms=now_ms,
+            )
+            if verified["duplicate"]:
+                provider_order_id = verified.get("provider_order_id", "")
+                intent = (
+                    self._intent_repo.get_by_provider_order_id(provider_order_id)
+                    if provider_order_id
+                    else None
+                )
+                return {
+                    "status": intent["status"] if intent else "duplicate",
+                    "order_id": (
+                        str(intent["order_id"])
+                        if intent and intent.get("order_id")
+                        else None
+                    ),
+                    "duplicate": True,
+                }
+
+            return self.reconcile_verified_event(
+                payload=verified["payload"],
+                provider_event_id=verified["event_id"],
+                event_type=verified["event_type"],
+                provider_order_id=verified["provider_order_id"],
+                now_utc=now_utc,
+            )
 
 
 class ConfirmPaymentRefundUseCase:
