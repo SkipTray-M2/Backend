@@ -66,7 +66,7 @@ def _valid_prod_env(**overrides: str) -> dict[str, str]:
         "ZOHO_PAY_CLIENT_SECRET": "zoho_client_secret_sentinel",
         "ZOHO_PAY_REFRESH_TOKEN": "zoho_refresh_token_sentinel",
         "ZOHO_PAY_ACCOUNT_ID": "zoho_account_id_sentinel",
-        "PAYMENT_WEBHOOK_SECRET": "zoho_webhook_secret_sentinel",
+        "ZOHO_PAY_WEBHOOK_SECRET": "zoho_webhook_secret_sentinel",
         "ZOHO_PAY_BASE_URL": "https://payments.zoho.in/api/v1",
     }
     env.update(overrides)
@@ -229,7 +229,7 @@ class CloudRunReadinessTests(SimpleTestCase):
             "ZOHO_PAY_CLIENT_SECRET",
             "ZOHO_PAY_REFRESH_TOKEN",
             "ZOHO_PAY_ACCOUNT_ID",
-            "PAYMENT_WEBHOOK_SECRET",
+            "ZOHO_PAY_WEBHOOK_SECRET",
         )
         for var_name in required_vars:
             missing_env = _valid_prod_env()
@@ -707,7 +707,7 @@ class PaymentAndWebhookRateLimitingTests(APITestCase):
 
         with (
             override_settings(
-                PAYMENT_WEBHOOK_SECRET=webhook_secret,
+                ZOHO_PAY_WEBHOOK_SECRET=webhook_secret,
                 REST_FRAMEWORK={
                     "DEFAULT_THROTTLE_RATES": {
                         "payment_intent_user": "10/minute",
@@ -760,7 +760,7 @@ class PaymentAndWebhookRateLimitingTests(APITestCase):
                 "/api/v1/payments/webhooks/zoho",
                 data=valid_body,
                 content_type="application/json",
-                HTTP_X_ZOHO_WEBHOOK_SIGNATURE="t=1733550999,v=" + ("0" * 64),
+                HTTP_X_ZOHO_WEBHOOK_SIGNATURE="t=1733550999000,v=" + ("0" * 64),
                 REMOTE_ADDR="198.51.100.80",
             )
             self.assertEqual(r_bad_sig.status_code, status.HTTP_401_UNAUTHORIZED)
@@ -802,7 +802,7 @@ class PaymentAndWebhookRateLimitingTests(APITestCase):
         cache.clear()
         with (
             override_settings(
-                PAYMENT_WEBHOOK_SECRET=webhook_secret,
+                ZOHO_PAY_WEBHOOK_SECRET=webhook_secret,
                 REST_FRAMEWORK={
                     "DEFAULT_THROTTLE_RATES": {
                         "payment_intent_user": "10/minute",
@@ -812,7 +812,10 @@ class PaymentAndWebhookRateLimitingTests(APITestCase):
                     "NUM_PROXIES": 0,
                 },
             ),
-            patch("domain.payments.webhook_security.time.time", return_value=1733550999.0),
+            patch(
+                "domain.payments.webhook_security.time.time_ns",
+                return_value=1733550999000 * 1_000_000,
+            ),
         ):
             for _ in range(10):
                 r_retry = self.client.post(
@@ -933,14 +936,12 @@ class PaymentAndWebhookRateLimitingTests(APITestCase):
                 },
             }
         ).encode("utf-8")
-        sig = hmac.new(
-            webhook_secret.encode(), b"1733550999000." + payload, hashlib.sha256
-        ).hexdigest()
+        sig = hmac.new(webhook_secret.encode(), b"1733550999000." + payload, hashlib.sha256).hexdigest()
         header = f"t=1733550999000,v={sig}"
 
         with (
             override_settings(
-                PAYMENT_WEBHOOK_SECRET=webhook_secret,
+                ZOHO_PAY_WEBHOOK_SECRET=webhook_secret,
                 REST_FRAMEWORK={
                     "DEFAULT_THROTTLE_RATES": {
                         "payment_intent_user": "10/minute",
