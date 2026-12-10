@@ -89,6 +89,7 @@ def _build_payment_intents_ddl(is_postgres: bool) -> list[str]:
             payment_url TEXT NOT NULL DEFAULT '',
             status VARCHAR(32) NOT NULL DEFAULT 'CREATED',
             order_id {uuid_type} NULL,
+            transaction_reference_number TEXT NULL,
             expires_at {dt_type} NOT NULL,
             created_at {dt_type} NOT NULL,
             UNIQUE (user_id, idempotency_key)

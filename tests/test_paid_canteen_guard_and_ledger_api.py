@@ -54,6 +54,14 @@ EXPECTED_RECORD_KEYS = {
     "user_id",
     "provider",
     "provider_order_id",
+    "transaction_reference_number",
+    "subtotal_paise",
+    "gst_rate_percent",
+    "gst_amount_paise",
+    "cgst_paise",
+    "sgst_paise",
+    "igst_paise",
+    "is_tax_inclusive",
     "amount_paise",
     "currency",
     "status",
@@ -141,6 +149,7 @@ class PaidCanteenGuardAndLedgerApiTests(APITestCase):
                     payment_url TEXT NOT NULL DEFAULT '',
                     status VARCHAR(32) NOT NULL,
                     order_id {uuid_type} NULL,
+                    transaction_reference_number TEXT NULL,
                     expires_at {dt_type} NOT NULL,
                     created_at {dt_type} NOT NULL
                 )
@@ -268,6 +277,7 @@ class PaidCanteenGuardAndLedgerApiTests(APITestCase):
             provider_order_id="zp_order_confirmed",
             status=PaymentStatus.PAID.value,
             order_id=self.confirmed_order_id,
+            transaction_reference_number="zp_tx_confirmed_1",
             expires_at=now + timedelta(minutes=5),
         )
         self.intent_refund_required = PaymentIntentModel.objects.create(
@@ -289,6 +299,7 @@ class PaidCanteenGuardAndLedgerApiTests(APITestCase):
             provider_order_id="zp_order_refund",
             status=PaymentStatus.REFUND_REQUIRED.value,
             order_id=uuid.uuid4(),  # Must serialize as null when not PAID
+            transaction_reference_number="zp_tx_refund_1",
             expires_at=now + timedelta(minutes=5),
         )
         self.intent_pending = PaymentIntentModel.objects.create(
@@ -474,3 +485,138 @@ class PaidCanteenGuardAndLedgerApiTests(APITestCase):
             f"/api/v1/payments/intents?canteen_id={self.free_canteen.id}"
         )
         self.assertEqual(cross_canteen_resp.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_uni_admin_lists_transaction_reference_and_gst_split_fields(self) -> None:
+        now = datetime.now(UTC)
+        zero_gst_intent = PaymentIntentModel.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant_a.id,
+            canteen_id=self.free_canteen.id,
+            user_id=self.student_id,
+            idempotency_key=str(uuid.uuid4()),
+            request_hash="hash-zero-gst",
+            cart_snapshot=[],
+            pickup_slot=now + timedelta(minutes=30),
+            subtotal_paise=4000,
+            gst_rate_percent=Decimal("0.00"),
+            gst_amount_paise=0,
+            amount_paise=4000,
+            is_tax_inclusive=False,
+            currency="INR",
+            provider=PaymentProvider.ZOHO_PAY.value,
+            provider_order_id="zp_order_zero_gst",
+            status=PaymentStatus.PAID.value,
+            order_id=uuid.uuid4(),
+            transaction_reference_number=None,
+            expires_at=now + timedelta(minutes=5),
+        )
+
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {self.uni_admin_token}")
+        resp = self.client.get("/api/v1/payments/intents")
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        by_id = {item["id"]: item for item in resp.json()["results"]}
+
+        confirmed = by_id[str(self.intent_confirmed.id)]
+        self.assertEqual(confirmed["transaction_reference_number"], "zp_tx_confirmed_1")
+        self.assertEqual(confirmed["subtotal_paise"], 12500)
+        self.assertEqual(confirmed["gst_rate_percent"], "5.00")
+        self.assertEqual(confirmed["gst_amount_paise"], 595)
+        self.assertEqual(confirmed["cgst_paise"], 297)
+        self.assertEqual(confirmed["sgst_paise"], 298)
+        self.assertEqual(confirmed["igst_paise"], 0)
+        self.assertEqual(
+            confirmed["cgst_paise"] + confirmed["sgst_paise"] + confirmed["igst_paise"],
+            confirmed["gst_amount_paise"],
+        )
+        self.assertTrue(confirmed["is_tax_inclusive"])
+
+        pending = by_id[str(self.intent_pending.id)]
+        self.assertIsNone(pending["transaction_reference_number"])
+        self.assertEqual(pending["gst_amount_paise"], 238)
+        self.assertEqual(pending["cgst_paise"], 119)
+        self.assertEqual(pending["sgst_paise"], 119)
+        self.assertEqual(pending["igst_paise"], 0)
+
+        zero_gst = by_id[str(zero_gst_intent.id)]
+        self.assertIsNone(zero_gst["transaction_reference_number"])
+        self.assertEqual(zero_gst["gst_rate_percent"], "0.00")
+        self.assertEqual(zero_gst["gst_amount_paise"], 0)
+        self.assertEqual(zero_gst["cgst_paise"], 0)
+        self.assertEqual(zero_gst["sgst_paise"], 0)
+        self.assertEqual(zero_gst["igst_paise"], 0)
+        self.assertFalse(zero_gst["is_tax_inclusive"])
+
+    def test_pagination_empty_results_and_invalid_filters(self) -> None:
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {self.uni_admin_token}")
+
+        page1 = self.client.get("/api/v1/payments/intents?page=1&page_size=2")
+        self.assertEqual(page1.status_code, status.HTTP_200_OK)
+        self.assertEqual(page1.json()["count"], 3)
+        self.assertEqual(len(page1.json()["results"]), 2)
+
+        page2 = self.client.get("/api/v1/payments/intents?page=2&page_size=2")
+        self.assertEqual(page2.status_code, status.HTTP_200_OK)
+        self.assertEqual(page2.json()["count"], 3)
+        self.assertEqual(len(page2.json()["results"]), 1)
+
+        empty_resp = self.client.get(
+            f"/api/v1/payments/intents?canteen_id={self.free_canteen.id}"
+        )
+        self.assertEqual(empty_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(empty_resp.json()["count"], 0)
+        self.assertEqual(empty_resp.json()["results"], [])
+
+        for bad_qs in (
+            "status=BOGUS",
+            "page=0",
+            "page=abc",
+            "page_size=101",
+            "canteen_id=not-a-uuid",
+        ):
+            bad_resp = self.client.get(f"/api/v1/payments/intents?{bad_qs}")
+            self.assertEqual(bad_resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_unauthenticated_and_super_admin_without_tenant_rejected(self) -> None:
+        self.client.credentials()
+        unauth_resp = self.client.get("/api/v1/payments/intents")
+        self.assertEqual(unauth_resp.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        super_admin_id = uuid.uuid4()
+        PublicProfile.objects.create(
+            id=super_admin_id,
+            name="Super Admin",
+            role="SUPER_ADMIN",
+            tenant_id=None,
+            must_change_password=False,
+        )
+        super_token = _make_supabase_jwt(super_admin_id, "super@skiptray.in")
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {super_token}")
+        super_resp = self.client.get(
+            "/api/v1/payments/intents",
+            HTTP_X_TENANT_ID=str(self.tenant_a.id),
+        )
+        self.assertEqual(super_resp.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_reconciliation_persists_transaction_reference_and_avoids_n_plus_one(self) -> None:
+        from infrastructure.payments.read_repository import DjangoPaymentIntentReadRepository
+        from infrastructure.payments.repositories import DjangoPaymentIntentRepository
+
+        repo = DjangoPaymentIntentRepository()
+        updated = repo.update_intent_reconciliation(
+            intent_id=self.intent_pending.id,
+            status=PaymentStatus.PAID.value,
+            order_id=uuid.uuid4(),
+            transaction_reference_number="zp_tx_reconciled_99",
+        )
+        self.assertIsNotNone(updated)
+        self.assertEqual(updated["transaction_reference_number"], "zp_tx_reconciled_99")
+
+        read_repo = DjangoPaymentIntentReadRepository()
+        with self.assertNumQueries(3):
+            records, total = read_repo.list_by_tenant(tenant_id=self.tenant_a.id)
+        self.assertEqual(total, 3)
+        by_id = {r.id: r for r in records}
+        self.assertEqual(
+            by_id[self.intent_pending.id].transaction_reference_number,
+            "zp_tx_reconciled_99",
+        )

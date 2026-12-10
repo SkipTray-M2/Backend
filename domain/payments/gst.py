@@ -155,3 +155,23 @@ def calculate_gst_breakdown(
         total_paise=total_paise,
         is_tax_inclusive=is_tax_inclusive,
     )
+
+
+def split_gst_paise(
+    gst_amount_paise: int,
+    *,
+    is_interstate: bool = False,
+) -> tuple[int, int, int]:
+    """Split persisted integer-paise GST into (cgst_paise, sgst_paise, igst_paise)."""
+    if isinstance(gst_amount_paise, bool) or not isinstance(gst_amount_paise, int) or gst_amount_paise < 0:
+        raise ValidationDomainException(
+            "gst_amount_paise must be a non-negative integer.",
+            code="INVALID_AMOUNT",
+        )
+    if gst_amount_paise == 0:
+        return 0, 0, 0
+    if is_interstate:
+        return 0, 0, gst_amount_paise
+    cgst_paise = gst_amount_paise // 2
+    sgst_paise = gst_amount_paise - cgst_paise
+    return cgst_paise, sgst_paise, 0

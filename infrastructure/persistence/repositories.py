@@ -33,6 +33,9 @@ from domain.tenants.entities import (
     TenantSettingsEntity,
 )
 from domain.tenants.settings_vo import TenantSettingsVO
+from infrastructure.persistence.payment_models import (
+    PaymentIntentModel as V2PaymentIntentModel,
+)
 from infrastructure.persistence.models import (
     PublicAdminProvisioningAuditLog,
     PublicCanteen,
@@ -61,6 +64,12 @@ from infrastructure.persistence.models import (
 def _lock_qs(queryset, for_update: bool):
     if for_update and connection.vendor != "sqlite":
         return queryset.select_for_update()
+    return queryset
+
+
+def _lock_qs_skip_locked(queryset, for_update: bool):
+    if for_update and connection.vendor != "sqlite":
+        return queryset.select_for_update(skip_locked=True)
     return queryset
 
 
@@ -2265,3 +2274,53 @@ class DjangoNotificationRepository:
         return list(
             PublicUserDevice.objects.filter(user_id=user_id, is_active=True).values_list("push_token", flat=True)
         )
+
+
+def _serialize_payment_intent(obj: V2PaymentIntentModel) -> dict[str, Any]:
+    return {
+        "id": obj.id,
+        "tenant_id": obj.tenant_id,
+        "canteen_id": obj.canteen_id,
+        "user_id": obj.user_id,
+        "order_id": obj.order_id,
+        "provider": obj.provider,
+        "provider_order_id": obj.provider_order_id,
+        "amount_paise": int(obj.amount_paise),
+        "currency": obj.currency,
+        "status": obj.status,
+        "cart_snapshot": dict(obj.cart_snapshot) if isinstance(obj.cart_snapshot, dict) else {},
+        "pickup_slot": obj.pickup_slot,
+        "expires_at": obj.expires_at,
+        "created_at": obj.created_at,
+    }
+
+
+class DjangoPaymentIntentRepository:
+    def lock_expired_unpaid_intents(
+        self,
+        *,
+        now_utc: datetime,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        qs = _lock_qs_skip_locked(
+            V2PaymentIntentModel.objects.filter(
+                status__in=["CREATED", "PENDING"],
+                order_id__isnull=True,
+                expires_at__lte=now_utc,
+            ).order_by("expires_at", "id"),
+            for_update=True,
+        )[:limit]
+        return [_serialize_payment_intent(obj) for obj in qs]
+
+    def mark_intent_expired(
+        self,
+        *,
+        intent_id: UUID,
+        cart_snapshot: dict[str, Any],
+        updated_at: datetime,
+    ) -> dict[str, Any]:
+        V2PaymentIntentModel.objects.filter(id=intent_id).update(
+            status="EXPIRED",
+            cart_snapshot=cart_snapshot,
+        )
+        return _serialize_payment_intent(V2PaymentIntentModel.objects.get(id=intent_id))

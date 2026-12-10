@@ -291,6 +291,7 @@ class PaymentIntentRepository(Protocol):
         intent_id: UUID,
         status: str,
         order_id: UUID | None = None,
+        transaction_reference_number: str | None = None,
     ) -> dict[str, Any] | None: ...
 
     def record_webhook_event_if_new(
@@ -903,6 +904,37 @@ def _classify_gateway_event(event_type: str, raw_status: str) -> str:
     )
 
 
+def _extract_webhook_tx_ref(
+    entity_obj: dict[str, Any],
+    payload: dict[str, Any],
+    *,
+    provider_order_id: str,
+) -> str | None:
+    containers: list[dict[str, Any]] = [entity_obj]
+    payments_list = entity_obj.get("payments")
+    if isinstance(payments_list, list) and payments_list:
+        if isinstance(payments_list[0], dict):
+            containers.append(payments_list[0])
+    if payload is not entity_obj:
+        containers.append(payload)
+    for container in containers:
+        for key in (
+            "transaction_reference_number",
+            "payment_id",
+            "transaction_id",
+            "bank_reference_number",
+            "reference_number",
+            "rrn",
+            "utr",
+        ):
+            raw_val = container.get(key)
+            if raw_val is not None:
+                cleaned = str(raw_val).strip()
+                if cleaned and cleaned != provider_order_id:
+                    return cleaned
+    return None
+
+
 def _reconcile_locked_intent(
     *,
     intent_repo: PaymentIntentRepository,
@@ -914,6 +946,7 @@ def _reconcile_locked_intent(
     now_utc: datetime,
     settlement_handler: Callable[[dict[str, Any], Any], UUID | None] | None,
     settlement_context: Any,
+    transaction_reference_number: str | None = None,
 ) -> dict[str, Any]:
     current_status = locked["status"]
     if event_kind == "PENDING":
@@ -958,6 +991,7 @@ def _reconcile_locked_intent(
                         intent_id=locked["id"],
                         status=INTENT_STATUS_REFUND_REQUIRED,
                         order_id=None,
+                        transaction_reference_number=transaction_reference_number,
                     )
                     or locked
                 )
@@ -971,6 +1005,7 @@ def _reconcile_locked_intent(
                     intent_id=locked["id"],
                     status=INTENT_STATUS_PAID,
                     order_id=settled_order_id,
+                    transaction_reference_number=transaction_reference_number,
                 )
                 or locked
             )
@@ -1149,6 +1184,7 @@ class GetPaymentIntentStatusUseCase:
                 now_utc=post_gw_utc,
                 settlement_handler=self._settlement_handler,
                 settlement_context=gw_status,
+                transaction_reference_number=gw_status.transaction_reference_number,
             )
 
         final_intent = updated or locked
@@ -1451,6 +1487,11 @@ class ProcessPaymentWebhookUseCase:
                 now_utc=current_utc,
                 settlement_handler=self._settlement_handler,
                 settlement_context=entity_obj,
+                transaction_reference_number=_extract_webhook_tx_ref(
+                    entity_obj,
+                    payload,
+                    provider_order_id=provider_order_id,
+                ),
             )
             self._intent_repo.mark_webhook_event_processed(
                 provider="ZOHO_PAY",

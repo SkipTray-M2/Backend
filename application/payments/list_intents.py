@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal
 from typing import Any, Protocol
 from uuid import UUID
 
@@ -30,6 +31,14 @@ class PaymentIntentRecordDTO:
     order_id: UUID | None
     expires_at: datetime
     created_at: datetime
+    transaction_reference_number: str | None = None
+    subtotal_paise: int = 0
+    gst_rate_percent: Decimal = Decimal("0.00")
+    gst_amount_paise: int = 0
+    is_tax_inclusive: bool = True
+    cgst_paise: int = 0
+    sgst_paise: int = 0
+    igst_paise: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         confirmed_order_id = (
@@ -44,6 +53,14 @@ class PaymentIntentRecordDTO:
             "user_id": str(self.user_id),
             "provider": self.provider,
             "provider_order_id": self.provider_order_id,
+            "transaction_reference_number": self.transaction_reference_number,
+            "subtotal_paise": self.subtotal_paise,
+            "gst_rate_percent": f"{Decimal(self.gst_rate_percent):.2f}",
+            "gst_amount_paise": self.gst_amount_paise,
+            "cgst_paise": self.cgst_paise,
+            "sgst_paise": self.sgst_paise,
+            "igst_paise": self.igst_paise,
+            "is_tax_inclusive": self.is_tax_inclusive,
             "amount_paise": self.amount_paise,
             "currency": self.currency,
             "status": self.status,

@@ -66,6 +66,7 @@ def _serialize_intent(obj: PaymentIntentModel) -> dict[str, Any]:
         "payment_url": obj.payment_url,
         "status": obj.status,
         "order_id": obj.order_id,
+        "transaction_reference_number": obj.transaction_reference_number,
         "expires_at": obj.expires_at,
         "created_at": obj.created_at,
     }
@@ -513,6 +514,7 @@ class DjangoPaymentIntentRepository:
         intent_id: UUID,
         status: str,
         order_id: UUID | None = None,
+        transaction_reference_number: str | None = None,
     ) -> dict[str, Any] | None:
         with transaction.atomic():
             obj = _lock_qs(
@@ -523,11 +525,15 @@ class DjangoPaymentIntentRepository:
                 return None
             next_status = validate_payment_status_transition(obj.status, status)
             obj.status = next_status.value
+            update_fields = ["status"]
             if order_id is not None and obj.order_id is None:
                 obj.order_id = order_id
-                obj.save(update_fields=["status", "order_id"])
-            else:
-                obj.save(update_fields=["status"])
+                update_fields.append("order_id")
+            cleaned_tx_ref = (transaction_reference_number or "").strip()
+            if cleaned_tx_ref and not obj.transaction_reference_number:
+                obj.transaction_reference_number = cleaned_tx_ref
+                update_fields.append("transaction_reference_number")
+            obj.save(update_fields=update_fields)
             return _serialize_intent(obj)
 
     def record_webhook_event_if_new(

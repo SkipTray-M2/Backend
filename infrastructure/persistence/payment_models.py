@@ -37,6 +37,7 @@ class PaymentIntentModel(models.Model):
     payment_url = models.TextField(blank=True, default="")
     status = models.CharField(max_length=32, default="CREATED")
     order_id = models.UUIDField(null=True, blank=True)
+    transaction_reference_number = models.TextField(null=True, blank=True)
     expires_at = models.DateTimeField()
     created_at = models.DateTimeField(default=timezone.now)
 
