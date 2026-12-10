@@ -100,8 +100,9 @@ class _FakePushGateway:
 class DomainSchedulingAndOtpTests(SimpleTestCase):
     def test_prep_minutes_clamp_and_slot_generation(self) -> None:
         self.assertEqual(compute_prep_minutes([4], 1), 8)
-        self.assertEqual(compute_prep_minutes([30], 10), 35)
-        self.assertEqual(compute_prep_minutes([12], 4), 15)
+        self.assertEqual(compute_prep_minutes([30], 10), 30)
+        self.assertEqual(compute_prep_minutes([12], 4), 12)
+        self.assertEqual(compute_prep_minutes([40], 1), 35)
 
         fixed_cfg = LunchSlotConfigEntity(
             slot_mode="FIXED",

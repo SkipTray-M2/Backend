@@ -125,11 +125,10 @@ class LunchSlotConfigEntity:
                     )
 
 
-def compute_prep_minutes(item_prep_times: list[int], total_quantity: int) -> int:
+def compute_prep_minutes(item_prep_times: list[int], total_quantity: int = 1) -> int:
     """Compute clamped prep duration in [8, 35] minutes."""
     base_max = max(item_prep_times) if item_prep_times else 8
-    raw = base_max + min(10, max(0, total_quantity - 1))
-    return max(8, min(35, raw))
+    return max(8, min(35, base_max))
 
 
 def generate_slots(config: LunchSlotConfigEntity) -> list[tuple[str, time, time]]:
