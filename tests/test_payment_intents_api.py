@@ -1379,7 +1379,7 @@ class PaymentIntentsAPITests(APITestCase):
         fake_gateway = _FakePaymentGateway()
         webhook_secret = "zoho_webhook_test_secret"
 
-        def sign(body: bytes, ts: str = "1733550999") -> str:
+        def sign(body: bytes, ts: str = "1733550999000") -> str:
             digest = hmac.new(
                 webhook_secret.encode("utf-8"),
                 f"{ts}.".encode() + body,
@@ -1388,8 +1388,8 @@ class PaymentIntentsAPITests(APITestCase):
             return f"t={ts},v={digest}"
 
         with (
-            override_settings(PAYMENT_WEBHOOK_SECRET=webhook_secret),
-            patch("domain.payments.webhook_security.time.time", return_value=1733550999.0),
+            override_settings(ZOHO_PAY_WEBHOOK_SECRET=webhook_secret),
+            patch("domain.payments.webhook_security.time.time_ns", return_value=1733550999000 * 1_000_000),
             patch("application.payments.use_cases.datetime") as mock_dt,
             patch("interface.v1.payments.views.build_payment_use_cases") as mock_build,
         ):
@@ -1437,7 +1437,7 @@ class PaymentIntentsAPITests(APITestCase):
                 "/api/v1/payments/webhooks/zoho",
                 data=paid_payload,
                 content_type="application/json",
-                HTTP_X_ZOHO_WEBHOOK_SIGNATURE="t=1733550999,v=" + ("0" * 64),
+                HTTP_X_ZOHO_WEBHOOK_SIGNATURE="t=1733550999000,v=" + ("0" * 64),
             )
             self.assertEqual(bad_sig.status_code, status.HTTP_401_UNAUTHORIZED)
             self.assertEqual(bad_sig.data["code"], "INVALID_WEBHOOK_SIGNATURE")
@@ -1460,8 +1460,10 @@ class PaymentIntentsAPITests(APITestCase):
                 HTTP_X_ZOHO_WEBHOOK_SIGNATURE=sign(paid_payload),
             )
             self.assertEqual(dup.status_code, status.HTTP_200_OK)
-            self.assertEqual(dup.data["status"], "PAID")
+            self.assertEqual(dup.data["status"], "duplicate")
             self.assertTrue(dup.data["duplicate"])
+            intent_a.refresh_from_db()
+            self.assertEqual(intent_a.status, "PAID")
 
             # 3) Stale failure event after PAID is rejected and cannot overwrite PAID
             stale_fail = json.dumps(

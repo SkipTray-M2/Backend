@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from django.urls import re_path
+from django.views.decorators.csrf import csrf_exempt
 
 from interface.v1.payments.admin_views import TenantPaymentIntentListView
 from interface.v1.payments.views import (
@@ -38,7 +39,7 @@ urlpatterns = [
     ),
     re_path(
         r"^webhooks/zoho/?$",
-        ZohoWebhookView.as_view(),
+        csrf_exempt(ZohoWebhookView.as_view()),
         name="payment-zoho-webhook",
     ),
 ]

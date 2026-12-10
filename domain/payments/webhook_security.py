@@ -5,7 +5,8 @@ import hmac
 import time
 
 _HEX_CHARS = frozenset("0123456789abcdefABCDEF")
-DEFAULT_TIMESTAMP_TOLERANCE_SECONDS = 300
+DEFAULT_MAX_AGE_MS = 300_000
+DEFAULT_MAX_FUTURE_SKEW_MS = 60_000
 
 
 def verify_zoho_signature(
@@ -13,16 +14,18 @@ def verify_zoho_signature(
     header_sig: str,
     secret: str,
     *,
-    tolerance_seconds: int = DEFAULT_TIMESTAMP_TOLERANCE_SECONDS,
-    now: float | None = None,
+    max_age_ms: int = DEFAULT_MAX_AGE_MS,
+    max_future_skew_ms: int = DEFAULT_MAX_FUTURE_SKEW_MS,
+    now_ms: int | None = None,
 ) -> bool:
     """
-    Verify Zoho Payments webhook HMAC-SHA256 signature and timestamp freshness.
+    Verify Zoho Payments webhook HMAC-SHA256 signature and millisecond timestamp freshness.
 
     Header format:
-        t=<timestamp>,v=<hex_sig>
+        t=<unix_ms>,v=<hex_sig>
     Algorithm:
-        Validate integer Unix timestamp is within +/- tolerance_seconds (default 300s).
+        Validate integer Unix millisecond timestamp is within
+        [-max_age_ms, +max_future_skew_ms] relative to now_ms.
         signed_payload = f"{timestamp}.".encode("utf-8") + raw_body
         expected = Hex(HMAC-SHA256(secret.encode("utf-8"), signed_payload))
         compare_digest(expected, received_sig.lower())
@@ -34,7 +37,8 @@ def verify_zoho_signature(
         or not header_sig.strip()
         or not isinstance(secret, str)
         or not secret
-        or tolerance_seconds < 0
+        or max_age_ms < 0
+        or max_future_skew_ms < 0
     ):
         return False
 
@@ -59,10 +63,16 @@ def verify_zoho_signature(
     if len(received_sig) != 64 or not all(ch in _HEX_CHARS for ch in received_sig):
         return False
 
-    ts_seconds = int(timestamp)
-    current_time = time.time() if now is None else now
-    if abs(current_time - ts_seconds) > tolerance_seconds:
+    ts_ms = int(timestamp)
+    if ts_ms <= 0:
         return False
+
+    current_ms = (time.time_ns() // 1_000_000) if now_ms is None else now_ms
+    if current_ms - ts_ms > max_age_ms:
+        return False
+    if ts_ms - current_ms > max_future_skew_ms:
+        return False
+
     signed_payload = f"{timestamp}.".encode("utf-8") + raw_body
     expected = hmac.new(secret.encode("utf-8"), signed_payload, hashlib.sha256).hexdigest()
     return hmac.compare_digest(expected, received_sig.lower())
