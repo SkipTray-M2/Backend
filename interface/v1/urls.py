@@ -47,6 +47,7 @@ from interface.v1.orders.handover_views import (
     ResetOTPView,
     VerifyPickupView,
 )
+from interface.v1.payments.webhook_views import ZohoWebhookView
 from interface.v1.views import (
     ActiveOrdersView,
     CancelOrderView,
@@ -176,5 +177,10 @@ urlpatterns = [
     re_path(r"^orders/history/?$", OrderHistoryView.as_view(), name="orders-history"),
     re_path(rf"^orders/{_ORDER_UUID}/cancel/?$", CancelOrderView.as_view(), name="order-cancel"),
     re_path(rf"^orders/{_ORDER_UUID}/request-otp/?$", RequestCollectionOTPView.as_view(), name="order-request-otp"),
+    re_path(
+        r"^payments/webhooks/zoho/?$",
+        ZohoWebhookView.as_view(),
+        name="zoho-payment-webhook",
+    ),
     re_path(r"^orders/?$", OrderPlaceView.as_view(), name="orders-place"),
 ]
