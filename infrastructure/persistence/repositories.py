@@ -1375,13 +1375,155 @@ def _serialize_inv_product(obj: PublicInvProduct) -> dict[str, Any]:
     }
 
 
-def _serialize_order(obj: PublicOrder, items: list[PublicOrderItem]) -> dict[str, Any]:
+def fetch_orders_payment_details(
+    order_ids: list[UUID],
+) -> dict[UUID, tuple[str | None, str | None]]:
+    """Batch-fetch (payment_status, transaction_reference_number) for orders without N+1 queries."""
+    if not order_ids:
+        return {}
+
+    result: dict[UUID, tuple[str | None, str | None]] = {oid: (None, None) for oid in order_ids}
+    existing_tables = set(connection.introspection.table_names())
+    if "orders" not in existing_tables:
+        return result
+
+    is_sqlite = connection.vendor == "sqlite"
+    db_order_ids = [oid.hex if is_sqlite else str(oid) for oid in order_ids]
+    placeholders = ", ".join(["%s"] * len(db_order_ids))
+
+    payment_statuses: dict[UUID, str | None] = {}
+    intent_ids_by_order: dict[UUID, UUID] = {}
+    payment_ids_by_order: dict[UUID, UUID] = {}
+
+    with connection.cursor() as cursor:
+        order_cols = {
+            col.name for col in connection.introspection.get_table_description(cursor, "orders")
+        }
+        select_cols = ["id"]
+        for col_name in ("payment_status", "payment_intent_id", "payment_id"):
+            if col_name in order_cols:
+                select_cols.append(col_name)
+
+        if len(select_cols) > 1:
+            cursor.execute(
+                f"SELECT {', '.join(select_cols)} FROM orders WHERE id IN ({placeholders})",
+                db_order_ids,
+            )
+            for row in cursor.fetchall():
+                mapping = dict(zip(select_cols, row))
+                oid = UUID(str(mapping["id"]))
+                if "payment_status" in mapping and mapping["payment_status"] is not None:
+                    payment_statuses[oid] = str(mapping["payment_status"])
+                if mapping.get("payment_intent_id") is not None:
+                    intent_ids_by_order[oid] = UUID(str(mapping["payment_intent_id"]))
+                if mapping.get("payment_id") is not None:
+                    payment_ids_by_order[oid] = UUID(str(mapping["payment_id"]))
+
+        tx_refs_by_order: dict[UUID, str | None] = {}
+        tx_refs_by_intent: dict[UUID, str | None] = {}
+        intent_statuses_by_order: dict[UUID, str | None] = {}
+        intent_statuses_by_intent: dict[UUID, str | None] = {}
+
+        if "payment_intents" in existing_tables:
+            pi_cols = {
+                col.name
+                for col in connection.introspection.get_table_description(cursor, "payment_intents")
+            }
+            pi_select = ["id"]
+            for col_name in ("order_id", "transaction_reference_number", "status"):
+                if col_name in pi_cols:
+                    pi_select.append(col_name)
+
+            where_clauses: list[str] = []
+            params: list[str] = []
+            if "order_id" in pi_cols:
+                where_clauses.append(f"order_id IN ({placeholders})")
+                params.extend(db_order_ids)
+            if intent_ids_by_order:
+                unique_intents = list(dict.fromkeys(intent_ids_by_order.values()))
+                db_intent_ids = [iid.hex if is_sqlite else str(iid) for iid in unique_intents]
+                pi_placeholders = ", ".join(["%s"] * len(db_intent_ids))
+                where_clauses.append(f"id IN ({pi_placeholders})")
+                params.extend(db_intent_ids)
+
+            if where_clauses and len(pi_select) > 1:
+                cursor.execute(
+                    f"SELECT {', '.join(pi_select)} FROM payment_intents WHERE {' OR '.join(where_clauses)}",
+                    params,
+                )
+                for row in cursor.fetchall():
+                    mapping = dict(zip(pi_select, row))
+                    iid = UUID(str(mapping["id"]))
+                    tx_ref_raw = mapping.get("transaction_reference_number")
+                    tx_ref = str(tx_ref_raw) if tx_ref_raw is not None else None
+                    pi_status_raw = mapping.get("status")
+                    pi_status = str(pi_status_raw) if pi_status_raw is not None else None
+
+                    tx_refs_by_intent[iid] = tx_ref
+                    intent_statuses_by_intent[iid] = pi_status
+                    if mapping.get("order_id") is not None:
+                        linked_oid = UUID(str(mapping["order_id"]))
+                        tx_refs_by_order[linked_oid] = tx_ref
+                        intent_statuses_by_order[linked_oid] = pi_status
+
+        if "payments" in existing_tables and payment_ids_by_order:
+            missing_status_pids = [
+                pid
+                for oid, pid in payment_ids_by_order.items()
+                if oid not in payment_statuses
+            ]
+            if missing_status_pids:
+                pay_cols = {
+                    col.name
+                    for col in connection.introspection.get_table_description(cursor, "payments")
+                }
+                if "status" in pay_cols:
+                    unique_pids = list(dict.fromkeys(missing_status_pids))
+                    db_pids = [pid.hex if is_sqlite else str(pid) for pid in unique_pids]
+                    pay_placeholders = ", ".join(["%s"] * len(db_pids))
+                    cursor.execute(
+                        f"SELECT id, status FROM payments WHERE id IN ({pay_placeholders})",
+                        db_pids,
+                    )
+                    pay_status_map = {
+                        UUID(str(r[0])): (str(r[1]) if r[1] is not None else None)
+                        for r in cursor.fetchall()
+                    }
+                    for oid, pid in payment_ids_by_order.items():
+                        if oid not in payment_statuses and pid in pay_status_map:
+                            payment_statuses[oid] = pay_status_map[pid]
+
+    for oid in order_ids:
+        linked_iid = intent_ids_by_order.get(oid)
+        p_status = payment_statuses.get(oid)
+        if p_status is None:
+            p_status = (
+                intent_statuses_by_order.get(oid)
+                or (intent_statuses_by_intent.get(linked_iid) if linked_iid else None)
+            )
+        tx_ref = tx_refs_by_order.get(oid)
+        if tx_ref is None and linked_iid is not None:
+            tx_ref = tx_refs_by_intent.get(linked_iid)
+        result[oid] = (p_status, tx_ref)
+
+    return result
+
+
+def _serialize_order(
+    obj: PublicOrder,
+    items: list[PublicOrderItem],
+    *,
+    payment_status: str | None = None,
+    transaction_reference_number: str | None = None,
+) -> dict[str, Any]:
     return {
         "id": obj.id,
         "tenant_id": obj.tenant_id,
         "canteen_id": obj.canteen_id,
         "user_id": obj.user_id,
         "payment_id": obj.payment_id,
+        "payment_status": payment_status,
+        "transaction_reference_number": transaction_reference_number,
         "order_number": obj.order_number,
         "status": obj.status,
         "pickup_time": obj.pickup_time,
@@ -1791,7 +1933,16 @@ class DjangoOrderRepository:
         items_by_order: dict[UUID, list[PublicOrderItem]] = {}
         for it in PublicOrderItem.objects.filter(order_id__in=order_ids):
             items_by_order.setdefault(it.order_id, []).append(it)
-        return [_serialize_order(o, items_by_order.get(o.id, [])) for o in orders]
+        payment_details = fetch_orders_payment_details(order_ids)
+        return [
+            _serialize_order(
+                o,
+                items_by_order.get(o.id, []),
+                payment_status=payment_details.get(o.id, (None, None))[0],
+                transaction_reference_number=payment_details.get(o.id, (None, None))[1],
+            )
+            for o in orders
+        ]
 
     def list_active_orders_for_user(self, *, tenant_id: UUID, user_id: UUID) -> list[dict[str, Any]]:
         return self._list_orders_for_user_by_statuses(
@@ -1827,6 +1978,7 @@ class DjangoOrderRepository:
         orders.sort(key=lambda o: (o.target_ready_by_time or o.created_at, o.created_at))
 
         order_ids = [o.id for o in orders]
+        payment_details = fetch_orders_payment_details(order_ids)
         order_items = list(PublicOrderItem.objects.filter(order_id__in=order_ids))
         items_by_order: dict[UUID, list[PublicOrderItem]] = {}
         menu_item_ids: set[UUID] = set()
@@ -1860,11 +2012,14 @@ class DjangoOrderRepository:
                         "unit_price": str(it.unit_price) if it.unit_price is not None else "0.00",
                     }
                 )
+            p_status, tx_ref = payment_details.get(order.id, (None, None))
             cards.append(
                 {
                     "id": order.id,
                     "order_number": order.order_number,
                     "status": order.status,
+                    "payment_status": p_status,
+                    "transaction_reference_number": tx_ref,
                     "pickup_time": order.pickup_time,
                     "requested_pickup_time": order.requested_pickup_time,
                     "target_ready_by_time": order.target_ready_by_time,
