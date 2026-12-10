@@ -107,7 +107,10 @@ class ProvisionCanteenAdminUseCase:
                     result["temporary_password"] = generated_password
                 return result
         except Exception:
-            self._auth_gateway.delete_user(auth_user_id)
+            try:
+                self._auth_gateway.delete_user(auth_user_id)
+            except Exception:
+                pass
             raise
 
 

@@ -8,7 +8,7 @@ from typing import Any
 from uuid import UUID
 import uuid
 
-from django.db import IntegrityError, connection
+from django.db import IntegrityError, connection, transaction
 from django.db.models import Count, Q
 from django.utils import timezone
 
@@ -38,6 +38,7 @@ from infrastructure.persistence.payment_models import (
 )
 from infrastructure.persistence.models import (
     PublicAdminProvisioningAuditLog,
+    PublicAuthOrphanAuditLog,
     PublicCanteen,
     PublicCanteenTaxConfig,
     PublicInvDailyFood,
@@ -2479,3 +2480,127 @@ class DjangoPaymentIntentRepository:
             cart_snapshot=cart_snapshot,
         )
         return _serialize_payment_intent(V2PaymentIntentModel.objects.get(id=intent_id))
+
+
+def _serialize_auth_orphan(obj: PublicAuthOrphanAuditLog) -> dict[str, Any]:
+    return {
+        "id": str(obj.id),
+        "auth_user_id": str(obj.auth_user_id),
+        "tenant_id": str(obj.tenant_id),
+        "operation": obj.operation,
+        "status": obj.status,
+        "failure_reason": obj.failure_reason,
+        "attempt_count": int(obj.attempt_count),
+        "created_at": obj.created_at.isoformat() if obj.created_at else None,
+        "last_attempted_at": obj.last_attempted_at.isoformat() if obj.last_attempted_at else None,
+        "resolved_at": obj.resolved_at.isoformat() if obj.resolved_at else None,
+    }
+
+
+class DjangoAuthOrphanAuditRepository:
+    def record_orphan(
+        self,
+        *,
+        auth_user_id: UUID,
+        tenant_id: UUID,
+        operation: str,
+        failure_reason: str,
+        attempted_at: datetime,
+    ) -> dict[str, Any]:
+        with transaction.atomic():
+            existing = _lock_qs(
+                PublicAuthOrphanAuditLog.objects.filter(
+                    auth_user_id=auth_user_id,
+                    operation=operation,
+                ).exclude(status="RESOLVED"),
+                True,
+            ).first()
+            if existing is not None:
+                existing.status = "FAILED"
+                existing.failure_reason = failure_reason
+                existing.attempt_count = int(existing.attempt_count) + 1
+                existing.last_attempted_at = attempted_at
+                existing.save(
+                    update_fields=[
+                        "status",
+                        "failure_reason",
+                        "attempt_count",
+                        "last_attempted_at",
+                    ]
+                )
+                return _serialize_auth_orphan(existing)
+
+            created = PublicAuthOrphanAuditLog.objects.create(
+                auth_user_id=auth_user_id,
+                tenant_id=tenant_id,
+                operation=operation,
+                status="FAILED",
+                failure_reason=failure_reason,
+                attempt_count=1,
+                created_at=attempted_at,
+                last_attempted_at=attempted_at,
+            )
+            return _serialize_auth_orphan(created)
+
+    def list_orphans(
+        self,
+        *,
+        tenant_id: UUID | None = None,
+        status: str | None = None,
+        page: int = 1,
+        page_size: int = 25,
+    ) -> dict[str, Any]:
+        qs = PublicAuthOrphanAuditLog.objects.all().order_by("-last_attempted_at", "-created_at")
+        if tenant_id is not None:
+            qs = qs.filter(tenant_id=tenant_id)
+        if status:
+            qs = qs.filter(status=status)
+        total, items = _paginate_queryset(qs, page, page_size)
+        return {
+            "count": total,
+            "page": page,
+            "page_size": page_size,
+            "results": [_serialize_auth_orphan(obj) for obj in items],
+        }
+
+    def get_for_update(self, orphan_id: UUID) -> dict[str, Any] | None:
+        obj = _lock_qs(
+            PublicAuthOrphanAuditLog.objects.filter(id=orphan_id),
+            True,
+        ).first()
+        return _serialize_auth_orphan(obj) if obj is not None else None
+
+    def claim_for_retry(self, orphan_id: UUID) -> dict[str, Any]:
+        obj = PublicAuthOrphanAuditLog.objects.get(id=orphan_id)
+        obj.status = "PENDING"
+        obj.save(update_fields=["status"])
+        return _serialize_auth_orphan(obj)
+
+    def mark_resolved(
+        self,
+        *,
+        orphan_id: UUID,
+        resolved_at: datetime,
+    ) -> dict[str, Any]:
+        obj = PublicAuthOrphanAuditLog.objects.get(id=orphan_id)
+        obj.status = "RESOLVED"
+        obj.resolved_at = resolved_at
+        obj.last_attempted_at = resolved_at
+        obj.attempt_count = int(obj.attempt_count) + 1
+        obj.save(update_fields=["status", "resolved_at", "last_attempted_at", "attempt_count"])
+        return _serialize_auth_orphan(obj)
+
+    def mark_retry_failed(
+        self,
+        *,
+        orphan_id: UUID,
+        failure_reason: str,
+        attempted_at: datetime,
+    ) -> dict[str, Any]:
+        obj = PublicAuthOrphanAuditLog.objects.get(id=orphan_id)
+        obj.status = "FAILED"
+        obj.failure_reason = failure_reason
+        obj.last_attempted_at = attempted_at
+        obj.attempt_count = int(obj.attempt_count) + 1
+        obj.save(update_fields=["status", "failure_reason", "last_attempted_at", "attempt_count"])
+        return _serialize_auth_orphan(obj)

@@ -70,10 +70,12 @@ from interface.v1.views import (
     ProvisionUniAdminView,
     ReorderExecuteView,
     ReorderPreviewView,
+    RetryAuthOrphanView,
     ReviewReplyView,
     ReviewsView,
     SecurityAuditLogView,
     StrikeAuditLogView,
+    AuthOrphanAuditLogView,
     SuperAdminOverviewView,
     SuperAdminTenantDetailView,
     SuperAdminTenantsView,
@@ -94,6 +96,7 @@ _REVIEW_UUID = r"(?P<review_id>[0-9a-fA-F-]{36})"
 _ORDER_UUID = r"(?P<order_id>[0-9a-fA-F-]{36})"
 _USER_UUID = r"(?P<user_id>[0-9a-fA-F-]{36})"
 _FAV_UUID = r"(?P<favorite_id>[0-9a-fA-F-]{36})"
+_ORPHAN_UUID = r"(?P<orphan_id>[0-9a-fA-F-]{36})"
 
 
 @csrf_exempt
@@ -116,6 +119,8 @@ urlpatterns = [
     re_path(r"^platform/audit/provisioning/?$", ProvisioningAuditLogView.as_view(), name="platform-audit-provisioning"),
     re_path(r"^platform/audit/strikes/?$", StrikeAuditLogView.as_view(), name="platform-audit-strikes"),
     re_path(r"^platform/audit/security/?$", SecurityAuditLogView.as_view(), name="platform-audit-security"),
+    re_path(r"^platform/audit/auth-orphans/?$", AuthOrphanAuditLogView.as_view(), name="platform-audit-auth-orphans"),
+    re_path(rf"^platform/audit/auth-orphans/{_ORPHAN_UUID}/retry/?$", RetryAuthOrphanView.as_view(), name="platform-audit-auth-orphan-retry"),
     re_path(r"^tenants/?$", TenantListCreateView.as_view(), name="tenants-list-create"),
     re_path(rf"^tenants/{_UUID}/settings/?$", TenantSettingsUpdateView.as_view(), name="tenant-settings"),
     re_path(rf"^tenants/{_UUID}/status/?$", TenantStatusToggleView.as_view(), name="tenant-status"),

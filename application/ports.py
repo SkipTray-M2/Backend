@@ -743,3 +743,43 @@ class PaymentIntentRepository(Protocol):
         cart_snapshot: dict[str, Any],
         updated_at: datetime,
     ) -> dict[str, Any]: ...
+
+
+class AuthOrphanAuditRepository(Protocol):
+    def record_orphan(
+        self,
+        *,
+        auth_user_id: UUID,
+        tenant_id: UUID,
+        operation: str,
+        failure_reason: str,
+        attempted_at: datetime,
+    ) -> dict[str, Any]: ...
+
+    def list_orphans(
+        self,
+        *,
+        tenant_id: UUID | None = None,
+        status: str | None = None,
+        page: int = 1,
+        page_size: int = 25,
+    ) -> dict[str, Any]: ...
+
+    def get_for_update(self, orphan_id: UUID) -> dict[str, Any] | None: ...
+
+    def claim_for_retry(self, orphan_id: UUID) -> dict[str, Any]: ...
+
+    def mark_resolved(
+        self,
+        *,
+        orphan_id: UUID,
+        resolved_at: datetime,
+    ) -> dict[str, Any]: ...
+
+    def mark_retry_failed(
+        self,
+        *,
+        orphan_id: UUID,
+        failure_reason: str,
+        attempted_at: datetime,
+    ) -> dict[str, Any]: ...
