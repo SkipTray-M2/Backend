@@ -203,7 +203,7 @@ class ZohoWebhookView(APIView):
     def post(self, request):
         raw_body = bytes(request.body)
         signature_header = request.headers.get("X-Zoho-Webhook-Signature") or ""
-        webhook_secret = getattr(settings, "PAYMENT_WEBHOOK_SECRET", None) or ""
+        webhook_secret = getattr(settings, "ZOHO_PAY_WEBHOOK_SECRET", None) or ""
         use_cases = build_payment_use_cases()
         with DjangoUnitOfWork():
             verified = use_cases["verify_zoho_webhook"].execute(

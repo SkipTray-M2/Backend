@@ -601,7 +601,7 @@ class ZohoOAuthAndCachingTests(unittest.TestCase):
 
         body = b'{"event_type":"payment_succeeded","reference_id":"pi_1"}'
         secret = "zoho_configured_webhook_secret"
-        ts = str(int(time.time()))
+        ts = str(time.time_ns() // 1_000_000)
         digest = hmac.new(
             secret.encode("utf-8"),
             f"{ts}.".encode("utf-8") + body,
