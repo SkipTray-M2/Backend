@@ -460,17 +460,20 @@ class ZohoWebhookPostgresConcurrencyTests(TransactionTestCase):
 
     @classmethod
     def tearDownClass(cls) -> None:
+        cascade = " CASCADE" if connection.vendor == "postgresql" else ""
         with connection.cursor() as cursor:
             for table in (
                 "payment_webhook_events",
                 "payment_intents",
+                "order_items",
                 "orders",
+                "canteen_daily_sequences",
                 "menu_items",
                 "canteens",
                 "profiles",
                 "tenants",
             ):
-                cursor.execute(f"DROP TABLE IF EXISTS {table}")
+                cursor.execute(f"DROP TABLE IF EXISTS {table}{cascade}")
         super().tearDownClass()
 
     def setUp(self) -> None:
@@ -492,6 +495,13 @@ class ZohoWebhookPostgresConcurrencyTests(TransactionTestCase):
             role="STUDENT",
             tenant_id=self.tenant.id,
         )
+        self.menu_item = PublicMenuItem.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant.id,
+            canteen_id=self.canteen.id,
+            name="PG Webhook Meal",
+            price="75.00",
+        )
         self.intent = PaymentIntentModel.objects.create(
             id=uuid.uuid4(),
             tenant_id=self.tenant.id,
@@ -499,8 +509,21 @@ class ZohoWebhookPostgresConcurrencyTests(TransactionTestCase):
             user_id=self.student.id,
             idempotency_key=str(uuid.uuid4()),
             request_hash="b" * 64,
-            cart_snapshot=[],
+            cart_snapshot={
+                "items": [
+                    {
+                        "menu_item_id": str(self.menu_item.id),
+                        "quantity": 1,
+                        "unit_price_paise": 7500,
+                        "line_amount_paise": 7500,
+                    }
+                ],
+                "slot_label": "12:30",
+                "target_date": _FIXED_UTC.date().isoformat(),
+            },
             pickup_slot=_FIXED_UTC + timedelta(minutes=30),
+            subtotal_paise=7500,
+            gst_amount_paise=0,
             amount_paise=7500,
             currency="INR",
             provider="ZOHO_PAY",
@@ -515,6 +538,9 @@ class ZohoWebhookPostgresConcurrencyTests(TransactionTestCase):
         )
 
     def tearDown(self) -> None:
+        PublicOrderItem.objects.all().delete()
+        PublicOrder.objects.all().delete()
+        PublicMenuItem.objects.all().delete()
         PaymentWebhookEventModel.objects.all().delete()
         PaymentIntentModel.objects.all().delete()
         PublicProfile.objects.all().delete()

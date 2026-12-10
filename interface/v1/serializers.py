@@ -4,6 +4,26 @@ from __future__ import annotations
 
 from rest_framework import serializers
 
+from domain.canteens.entities import SHORT_DESCRIPTION_MAX_LENGTH
+
+
+class StrictOptionalCharField(serializers.CharField):
+    """CharField that rejects non-string values rather than coercing scalars."""
+
+    def to_internal_value(self, data):
+        if not isinstance(data, str):
+            self.fail("invalid")
+        return super().to_internal_value(data)
+
+
+class StrictPositiveIntField(serializers.IntegerField):
+    """IntegerField that rejects booleans and floats."""
+
+    def to_internal_value(self, data):
+        if isinstance(data, (bool, float)):
+            self.fail("invalid")
+        return super().to_internal_value(data)
+
 
 # --- PRD 5B ---
 
@@ -182,6 +202,12 @@ class RegisterDeviceSerializer(serializers.Serializer):
 
 class MenuItemSerializer(serializers.Serializer):
     name = serializers.CharField(max_length=100)
+    short_description = StrictOptionalCharField(
+        max_length=SHORT_DESCRIPTION_MAX_LENGTH,
+        required=False,
+        allow_null=True,
+        allow_blank=True,
+    )
     description = serializers.CharField(required=False, allow_blank=True, default="")
     price = serializers.DecimalField(max_digits=10, decimal_places=2)
     veg_non_veg = serializers.ChoiceField(choices=["VEG", "NON_VEG", "EGG"])
@@ -245,6 +271,7 @@ class LunchSlotConfigSerializer(serializers.Serializer):
     min_notice_minutes = serializers.IntegerField(min_value=0, default=10)
     order_cutoff_minutes = serializers.IntegerField(min_value=0, default=5)
     kitchen_parallelism = serializers.IntegerField(min_value=1, default=3)
+    max_items_per_order = StrictPositiveIntField(min_value=1, required=False)
 
 
 class CanteenTaxConfigSerializer(serializers.Serializer):

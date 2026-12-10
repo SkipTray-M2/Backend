@@ -14,6 +14,7 @@ from domain.common.exceptions import (
     SundayClosedException,
     ValidationDomainException,
 )
+from domain.orders.policies import DEFAULT_MAX_ORDER_ITEMS
 
 IST = ZoneInfo("Asia/Kolkata")
 VALID_FIXED_DURATIONS: frozenset[int] = frozenset({5, 10, 15, 20, 30})
@@ -69,6 +70,7 @@ class LunchSlotConfigEntity:
     min_notice_minutes: int = 10
     order_cutoff_minutes: int = 5
     kitchen_parallelism: int = 3
+    max_items_per_order: int = DEFAULT_MAX_ORDER_ITEMS
 
     def __post_init__(self) -> None:
         mode = (self.slot_mode or "FIXED").strip().upper()
@@ -102,6 +104,15 @@ class LunchSlotConfigEntity:
             raise ValidationDomainException("order_cutoff_minutes must be >= 0.", code="INVALID_CUTOFF_MINUTES")
         if self.kitchen_parallelism <= 0:
             raise ValidationDomainException("kitchen_parallelism must be > 0.", code="INVALID_PARALLELISM")
+        if (
+            isinstance(self.max_items_per_order, bool)
+            or not isinstance(self.max_items_per_order, int)
+            or self.max_items_per_order <= 0
+        ):
+            raise ValidationDomainException(
+                "max_items_per_order must be > 0.",
+                code="INVALID_MAX_ITEMS_PER_ORDER",
+            )
 
         if mode == "CUSTOM":
             if not self.custom_slots:

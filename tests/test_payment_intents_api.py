@@ -2146,6 +2146,276 @@ class PaymentIntentsAPITests(APITestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(str(rows[0]["id"]), r2.data["intent_id"])
 
+    def test_configurable_max_items_per_order_across_canteens_and_no_side_effects(self) -> None:
+        canteen_admin_id = uuid.uuid4()
+        canteen_b_id = uuid.uuid4()
+        canteen_b_admin_id = uuid.uuid4()
+        PublicProfile.objects.create(
+            id=canteen_admin_id,
+            name="Main Canteen Admin",
+            role="CANTEEN_ADMIN",
+            tenant_id=self.tenant_id,
+            canteen_id=self.canteen_id,
+            must_change_password=False,
+        )
+        PublicCanteen.objects.create(
+            id=canteen_b_id,
+            tenant_id=self.tenant_id,
+            name="South Canteen",
+            code="SOUTH",
+            is_active=True,
+        )
+        PublicProfile.objects.create(
+            id=canteen_b_admin_id,
+            name="South Canteen Admin",
+            role="CANTEEN_ADMIN",
+            tenant_id=self.tenant_id,
+            canteen_id=canteen_b_id,
+            must_change_password=False,
+        )
+        PublicLunchSlotConfig.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant_id,
+            canteen_id=canteen_b_id,
+            service_start_time="11:30",
+            service_end_time="14:00",
+            slot_duration_minutes=15,
+            default_slot_capacity=10,
+            max_concurrent_orders=10,
+            max_items_per_order=2,
+        )
+        PublicCanteenTaxConfig.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant_id,
+            canteen_id=canteen_b_id,
+            gst_rate_percent=Decimal("5.00"),
+            is_tax_inclusive=True,
+            gstin="",
+        )
+        prod_b = PublicInvProduct.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant_id,
+            canteen_id=canteen_b_id,
+            product_name="Samosa Stock",
+            product_type="PREPARED",
+            selling_price=Decimal("20.00"),
+            current_stock=10,
+        )
+        item_b = PublicMenuItem.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant_id,
+            canteen_id=canteen_b_id,
+            name="Samosa",
+            veg_non_veg="VEG",
+            is_sold_out=False,
+            price=Decimal("20.00"),
+            prep_time_minutes=5,
+            category="Snacks",
+            inv_product_id=prod_b.id,
+        )
+
+        admin_a_headers = {
+            "HTTP_AUTHORIZATION": f"Bearer {_make_jwt(canteen_admin_id, 'admin_a@alpha.edu')}",
+            "HTTP_X_TENANT_SLUG": "alpha",
+        }
+        admin_b_headers = {
+            "HTTP_AUTHORIZATION": f"Bearer {_make_jwt(canteen_b_admin_id, 'admin_b@alpha.edu')}",
+            "HTTP_X_TENANT_SLUG": "alpha",
+        }
+
+        # Admin A sets max_items_per_order = 8 (and open slot capacity)
+        r_cfg_a = self.client.patch(
+            f"/api/v1/canteens/{self.canteen_id}/schedule",
+            {"max_items_per_order": 8, "slot_capacities": {"12:00": 10}},
+            format="json",
+            **admin_a_headers,
+        )
+        self.assertEqual(r_cfg_a.status_code, status.HTTP_200_OK)
+        self.assertEqual(r_cfg_a.data["max_items_per_order"], 8)
+
+        # Cross-canteen admin cannot update Canteen A
+        r_cross = self.client.patch(
+            f"/api/v1/canteens/{self.canteen_id}/schedule",
+            {"max_items_per_order": 1},
+            format="json",
+            **admin_b_headers,
+        )
+        self.assertEqual(r_cross.status_code, status.HTTP_403_FORBIDDEN)
+
+        PublicInvProduct.objects.filter(id=self.product.id).update(current_stock=12)
+        fake_gateway = _FakePaymentGateway()
+        with (
+            patch("application.payments.use_cases.datetime") as mock_dt,
+            patch("interface.v1.payments.views.build_payment_use_cases") as mock_build,
+        ):
+            mock_dt.now.return_value = self.fixed_utc
+            mock_dt.fromisoformat = datetime.fromisoformat
+            mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+            mock_build.side_effect = lambda **kw: real_build_payment_use_cases(
+                gateway=fake_gateway, **kw
+            )
+
+            # Create an active hold first to verify rejected over-limit request does NOT expire it
+            r_active = self.client.post(
+                "/api/v1/payments/intents",
+                self._checkout_payload(qty=1, slot="12:00"),
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()),
+                **self.student_headers,
+            )
+            self.assertEqual(r_active.status_code, status.HTTP_201_CREATED)
+            self.assertEqual(PublicInvProduct.objects.get(id=self.product.id).current_stock, 11)
+            self.assertEqual(len(fake_gateway.create_calls), 1)
+
+            # Submitting 9 units (>8) rejects with 400 MAX_ITEMS_EXCEEDED before expiring hold, reserving stock, or calling gateway
+            r_over_a = self.client.post(
+                "/api/v1/payments/intents",
+                {
+                    "canteen_id": str(self.canteen_id),
+                    "pickup_slot": "12:00",
+                    "items": [
+                        {"menu_item_id": str(self.menu_item.id), "quantity": 6},
+                        {"menu_item_id": str(self.second_item.id), "quantity": 3},
+                    ],
+                },
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()),
+                **self.student_headers,
+            )
+            self.assertEqual(r_over_a.status_code, status.HTTP_400_BAD_REQUEST)
+            self.assertEqual(r_over_a.data["code"], "MAX_ITEMS_EXCEEDED")
+            self.assertEqual(r_over_a.data["max_items_per_order"], 8)
+            self.assertEqual(PaymentIntentModel.objects.count(), 1)
+            self.assertEqual(
+                PaymentIntentModel.objects.get(id=r_active.data["intent_id"]).status,
+                "PENDING",
+            )
+            self.assertEqual(PublicInvProduct.objects.get(id=self.product.id).current_stock, 11)
+            self.assertEqual(len(fake_gateway.create_calls), 1)
+
+            # Submitting exactly 8 units succeeds (expires the 1-unit hold -> net 12 - 5 = 7)
+            idem_a8 = str(uuid.uuid4())
+            payload_a8 = {
+                "canteen_id": str(self.canteen_id),
+                "pickup_slot": "12:00",
+                "items": [
+                    {"menu_item_id": str(self.menu_item.id), "quantity": 5},
+                    {"menu_item_id": str(self.second_item.id), "quantity": 3},
+                ],
+            }
+            r_ok_a = self.client.post(
+                "/api/v1/payments/intents",
+                payload_a8,
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=idem_a8,
+                **self.student_headers,
+            )
+            self.assertEqual(r_ok_a.status_code, status.HTTP_201_CREATED)
+            self.assertEqual(PublicInvProduct.objects.get(id=self.product.id).current_stock, 7)
+            self.assertEqual(len(fake_gateway.create_calls), 2)
+
+            # Lower Canteen A limit to 2: idempotent replay STILL succeeds, new 3-unit request fails
+            r_lower_a = self.client.patch(
+                f"/api/v1/canteens/{self.canteen_id}/schedule",
+                {"max_items_per_order": 2},
+                format="json",
+                **admin_a_headers,
+            )
+            self.assertEqual(r_lower_a.status_code, status.HTTP_200_OK)
+
+            r_replay_a8 = self.client.post(
+                "/api/v1/payments/intents",
+                payload_a8,
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=idem_a8,
+                **self.student_headers,
+            )
+            self.assertEqual(r_replay_a8.status_code, status.HTTP_200_OK)
+            self.assertEqual(r_replay_a8.data["intent_id"], r_ok_a.data["intent_id"])
+            self.assertEqual(len(fake_gateway.create_calls), 2)
+
+            r_now_over_a = self.client.post(
+                "/api/v1/payments/intents",
+                {
+                    "canteen_id": str(self.canteen_id),
+                    "pickup_slot": "12:00",
+                    "items": [{"menu_item_id": str(self.menu_item.id), "quantity": 3}],
+                },
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()),
+                **self.student_headers,
+            )
+            self.assertEqual(r_now_over_a.status_code, status.HTTP_400_BAD_REQUEST)
+            self.assertEqual(r_now_over_a.data["code"], "MAX_ITEMS_EXCEEDED")
+            self.assertEqual(r_now_over_a.data["max_items_per_order"], 2)
+            self.assertEqual(PublicInvProduct.objects.get(id=self.product.id).current_stock, 7)
+            self.assertEqual(len(fake_gateway.create_calls), 2)
+
+            # Canteen B (configured=2): 3 rejected, 2 succeeds
+            r_over_b = self.client.post(
+                "/api/v1/payments/intents",
+                {
+                    "canteen_id": str(canteen_b_id),
+                    "pickup_slot": "12:00",
+                    "items": [{"menu_item_id": str(item_b.id), "quantity": 3}],
+                },
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()),
+                **self.student_headers,
+            )
+            self.assertEqual(r_over_b.status_code, status.HTTP_400_BAD_REQUEST)
+            self.assertEqual(r_over_b.data["code"], "MAX_ITEMS_EXCEEDED")
+            self.assertEqual(r_over_b.data["max_items_per_order"], 2)
+            self.assertEqual(PublicInvProduct.objects.get(id=prod_b.id).current_stock, 10)
+            self.assertEqual(len(fake_gateway.create_calls), 2)
+
+            r_ok_b = self.client.post(
+                "/api/v1/payments/intents",
+                {
+                    "canteen_id": str(canteen_b_id),
+                    "pickup_slot": "12:00",
+                    "items": [{"menu_item_id": str(item_b.id), "quantity": 2}],
+                },
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()),
+                **self.student_headers,
+            )
+            self.assertEqual(r_ok_b.status_code, status.HTTP_201_CREATED)
+            self.assertEqual(PublicInvProduct.objects.get(id=prod_b.id).current_stock, 8)
+            self.assertEqual(len(fake_gateway.create_calls), 3)
+
+            # Missing lunch_slot_configs falls back safely to default 5
+            PublicLunchSlotConfig.objects.filter(canteen_id=canteen_b_id).delete()
+            r_missing_over = self.client.post(
+                "/api/v1/payments/intents",
+                {
+                    "canteen_id": str(canteen_b_id),
+                    "pickup_slot": "12:00",
+                    "items": [{"menu_item_id": str(item_b.id), "quantity": 6}],
+                },
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()),
+                **self.other_student_headers,
+            )
+            self.assertEqual(r_missing_over.status_code, status.HTTP_400_BAD_REQUEST)
+            self.assertEqual(r_missing_over.data["code"], "MAX_ITEMS_EXCEEDED")
+            self.assertEqual(r_missing_over.data["max_items_per_order"], 5)
+            self.assertEqual(PublicInvProduct.objects.get(id=prod_b.id).current_stock, 8)
+
+            r_missing_ok = self.client.post(
+                "/api/v1/payments/intents",
+                {
+                    "canteen_id": str(canteen_b_id),
+                    "pickup_slot": "12:00",
+                    "items": [{"menu_item_id": str(item_b.id), "quantity": 5}],
+                },
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()),
+                **self.other_student_headers,
+            )
+            self.assertEqual(r_missing_ok.status_code, status.HTTP_201_CREATED)
+            self.assertEqual(PublicInvProduct.objects.get(id=prod_b.id).current_stock, 3)
+
 
 @unittest.skipUnless(
     connection.vendor == "postgresql",

@@ -871,6 +871,7 @@ class DjangoCanteenRepository:
             tenant_id=tenant_id,
             canteen_id=canteen.id,
             slot_mode="FIXED",
+            max_items_per_order=5,
         )
         PublicCanteenTaxConfig.objects.create(
             id=uuid.uuid4(),
@@ -1009,6 +1010,7 @@ class DjangoCanteenRepository:
                 "min_notice_minutes": config.min_notice_minutes,
                 "order_cutoff_minutes": config.order_cutoff_minutes,
                 "kitchen_parallelism": config.kitchen_parallelism,
+                "max_items_per_order": config.max_items_per_order,
                 "updated_at": timezone.now(),
             },
         )
@@ -1340,6 +1342,7 @@ def _serialize_lunch_config(obj: PublicLunchSlotConfig) -> dict[str, Any]:
         "min_notice_minutes": obj.min_notice_minutes,
         "order_cutoff_minutes": obj.order_cutoff_minutes,
         "kitchen_parallelism": obj.kitchen_parallelism,
+        "max_items_per_order": obj.max_items_per_order,
     }
 
 
@@ -1355,6 +1358,7 @@ def _serialize_menu_item(obj: PublicMenuItem) -> dict[str, Any]:
         "tenant_id": obj.tenant_id,
         "canteen_id": obj.canteen_id,
         "name": obj.name,
+        "short_description": obj.short_description,
         "price": str(obj.price),
         "veg_non_veg": obj.veg_non_veg,
         "category": obj.category,
@@ -1585,6 +1589,7 @@ class DjangoMenuRepository:
             "tenant_id": tenant_id,
             "canteen_id": canteen_id,
             "name": entity.name,
+            "short_description": entity.short_description,
             "price": entity.price,
             "veg_non_veg": entity.veg_non_veg,
             "category": entity.category,
