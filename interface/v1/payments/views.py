@@ -37,11 +37,6 @@ from infrastructure.persistence.repositories import DjangoOrderRepository
 from infrastructure.persistence.uow import DjangoUnitOfWork
 from interface.v1.exceptions import v1_exception_handler
 from interface.v1.payments.serializers import CreatePaymentIntentSerializer
-from interface.v1.payments.throttles import (
-    PaymentIntentIPThrottle,
-    PaymentIntentUserThrottle,
-    ZohoWebhookIPThrottle,
-)
 
 
 def build_payment_use_cases(
@@ -118,8 +113,6 @@ class _BasePaymentConsumerAPIView(APIView):
 class PaymentIntentCreateView(_BasePaymentConsumerAPIView):
     """POST /api/v1/payments/intents: idempotent stock/slot hold & gateway session."""
 
-    throttle_classes = (PaymentIntentUserThrottle, PaymentIntentIPThrottle)
-
     def post(self, request):
         idempotency_key = validate_idempotency_key(request.headers.get("Idempotency-Key"))
         serializer = CreatePaymentIntentSerializer(data=request.data)
@@ -193,7 +186,7 @@ class ZohoWebhookView(APIView):
 
     authentication_classes: tuple = ()
     permission_classes = (AllowAny,)
-    throttle_classes = (ZohoWebhookIPThrottle,)
+    throttle_classes: tuple = ()
 
     def get_exception_handler(self):
         return v1_exception_handler
@@ -207,7 +200,7 @@ class ZohoWebhookView(APIView):
     def post(self, request):
         raw_body = bytes(request.body)
         signature_header = request.headers.get("X-Zoho-Webhook-Signature") or ""
-        webhook_secret = getattr(settings, "ZOHO_PAY_WEBHOOK_SECRET", None) or ""
+        webhook_secret = getattr(settings, "PAYMENT_WEBHOOK_SECRET", None) or ""
         use_case = build_payment_use_cases()["process_payment_webhook"]
         result = use_case.execute(
             raw_body=raw_body,

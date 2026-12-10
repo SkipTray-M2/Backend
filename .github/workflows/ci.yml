@@ -30,7 +30,6 @@ jobs:
       ALLOWED_HOSTS: localhost,127.0.0.1,testserver
       SECRET_KEY: ci-only-secret-key-not-for-production
       PAYMENT_WEBHOOK_SECRET: ci-only-webhook-secret
-      ZOHO_PAY_WEBHOOK_SECRET: ci-only-zoho-webhook-secret
 
     steps:
       - name: Checkout repository

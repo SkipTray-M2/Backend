@@ -261,7 +261,7 @@ _ZOHO_OAUTH_ENV = {
     "ZOHO_PAY_REFRESH_TOKEN": "super_secret_refresh_token_abc",
     "ZOHO_PAY_ACCOUNT_ID": "org_acc_in_1",
     "ZOHO_PAY_BASE_URL": "https://payments.zoho.in/api/v1",
-    "ZOHO_PAY_WEBHOOK_SECRET": "wh_secret_in_999",
+    "PAYMENT_WEBHOOK_SECRET": "wh_secret_in_999",
 }
 
 
@@ -283,7 +283,7 @@ class ZohoOAuthAndCachingTests(unittest.TestCase):
             "ZOHO_PAY_CLIENT_SECRET": "csec_env",
             "ZOHO_PAY_REFRESH_TOKEN": "rtok_env",
             "ZOHO_PAY_ACCOUNT_ID": "acc_env",
-            "ZOHO_PAY_WEBHOOK_SECRET": "wh_env",
+            "PAYMENT_WEBHOOK_SECRET": "wh_env",
         }
         try:
             with patch.dict(os.environ, env_subset, clear=True):
@@ -292,7 +292,7 @@ class ZohoOAuthAndCachingTests(unittest.TestCase):
                 self.assertEqual(reloaded.ZOHO_PAY_CLIENT_SECRET, "csec_env")
                 self.assertEqual(reloaded.ZOHO_PAY_REFRESH_TOKEN, "rtok_env")
                 self.assertEqual(reloaded.ZOHO_PAY_ACCOUNT_ID, "acc_env")
-                self.assertEqual(reloaded.ZOHO_PAY_WEBHOOK_SECRET, "wh_env")
+                self.assertEqual(reloaded.PAYMENT_WEBHOOK_SECRET, "wh_env")
                 self.assertEqual(reloaded.ZOHO_PAY_BASE_URL, "https://payments.zoho.in/api/v1")
                 self.assertEqual(reloaded.PAYMENT_HOLD_TTL_SECONDS, 300)
         finally:

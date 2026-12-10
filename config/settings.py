@@ -9,11 +9,6 @@ from django.core.exceptions import ImproperlyConfigured
 from django.core.management.utils import get_random_secret_key
 from dotenv import load_dotenv
 
-from config.startup_validation import (
-    _validate_redis_url,
-    parse_and_validate_rate,
-)
-
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env.local")
 load_dotenv(BASE_DIR / ".env")
@@ -153,22 +148,6 @@ def _build_database_config() -> dict:
 
 
 def _build_caches_config() -> dict:
-    redis_url = (os.getenv("REDIS_URL") or os.getenv("CACHE_URL") or "").strip()
-    if redis_url:
-        err = _validate_redis_url(redis_url, var_name="REDIS_URL")
-        if err:
-            raise ImproperlyConfigured(err)
-        return {
-            "default": {
-                "BACKEND": "django.core.cache.backends.redis.RedisCache",
-                "LOCATION": redis_url,
-                "KEY_PREFIX": "skiptray",
-                "OPTIONS": {
-                    "socket_connect_timeout": 2,
-                    "socket_timeout": 2,
-                },
-            }
-        }
     db_cache_table = os.getenv("DATABASE_CACHE_TABLE", "").strip()
     if db_cache_table:
         return {
@@ -185,19 +164,6 @@ def _build_caches_config() -> dict:
             "KEY_PREFIX": "skiptray",
         }
     }
-
-
-def _resolve_num_proxies() -> int:
-    raw = os.getenv("NUM_PROXIES", "").strip()
-    if not raw:
-        return 0 if DEBUG else 1
-    try:
-        value = int(raw)
-    except ValueError as exc:
-        raise ImproperlyConfigured("NUM_PROXIES must be a valid non-negative integer.") from exc
-    if value < 0:
-        raise ImproperlyConfigured("NUM_PROXIES must be a non-negative integer.")
-    return value
 
 
 DATABASES = {
@@ -223,20 +189,6 @@ TIME_ZONE = "Asia/Kolkata"
 USE_I18N = True
 USE_TZ = True
 
-PAYMENT_INTENT_USER_RATE = parse_and_validate_rate(
-    os.getenv("PAYMENT_INTENT_USER_RATE", "").strip() or "10/minute",
-    var_name="PAYMENT_INTENT_USER_RATE",
-)
-PAYMENT_INTENT_IP_RATE = parse_and_validate_rate(
-    os.getenv("PAYMENT_INTENT_IP_RATE", "").strip() or "60/minute",
-    var_name="PAYMENT_INTENT_IP_RATE",
-)
-ZOHO_WEBHOOK_IP_RATE = parse_and_validate_rate(
-    os.getenv("ZOHO_WEBHOOK_IP_RATE", "").strip() or "120/minute",
-    var_name="ZOHO_WEBHOOK_IP_RATE",
-)
-THROTTLE_FAIL_OPEN = os.getenv("THROTTLE_FAIL_OPEN", "True").strip().lower() != "false"
-
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": (
         "rest_framework_simplejwt.authentication.JWTAuthentication",
@@ -256,11 +208,7 @@ REST_FRAMEWORK = {
         "register": "5/minute",
         "payment": "10/minute",
         "pickup_verify": "10/minute",
-        "payment_intent_user": PAYMENT_INTENT_USER_RATE,
-        "payment_intent_ip": PAYMENT_INTENT_IP_RATE,
-        "zoho_webhook_ip": ZOHO_WEBHOOK_IP_RATE,
     },
-    "NUM_PROXIES": _resolve_num_proxies(),
     "EXCEPTION_HANDLER": "config.security.global_exception_handler",
 }
 
@@ -292,11 +240,10 @@ ZOHO_PAY_CLIENT_ID = os.getenv("ZOHO_PAY_CLIENT_ID", "").strip()
 ZOHO_PAY_CLIENT_SECRET = os.getenv("ZOHO_PAY_CLIENT_SECRET", "").strip()
 ZOHO_PAY_REFRESH_TOKEN = os.getenv("ZOHO_PAY_REFRESH_TOKEN", "").strip()
 ZOHO_PAY_ACCOUNT_ID = os.getenv("ZOHO_PAY_ACCOUNT_ID", "").strip()
-ZOHO_PAY_WEBHOOK_SECRET = os.getenv("ZOHO_PAY_WEBHOOK_SECRET", "").strip()
-PAYMENT_WEBHOOK_SECRET = (os.getenv("PAYMENT_WEBHOOK_SECRET") or "").strip() or ZOHO_PAY_WEBHOOK_SECRET
+PAYMENT_WEBHOOK_SECRET = (os.getenv("PAYMENT_WEBHOOK_SECRET") or "").strip()
 if not PAYMENT_WEBHOOK_SECRET and not DEBUG:
     raise ImproperlyConfigured(
-        "PAYMENT_WEBHOOK_SECRET or ZOHO_PAY_WEBHOOK_SECRET environment variable is required when DEBUG is False."
+        "PAYMENT_WEBHOOK_SECRET environment variable is required when DEBUG is False."
     )
 ZOHO_PAY_BASE_URL = (
     os.getenv("ZOHO_PAY_BASE_URL", "").strip() or "https://payments.zoho.in/api/v1"
