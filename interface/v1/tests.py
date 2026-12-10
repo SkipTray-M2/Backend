@@ -87,6 +87,8 @@ def _build_ddl_statements(is_postgres: bool) -> list[str]:
             canteen_id {uuid_type} NOT NULL,
             user_id {uuid_type} NOT NULL,
             payment_id {uuid_type} NULL,
+            payment_intent_id {uuid_type} NULL,
+            payment_status TEXT NOT NULL DEFAULT 'PENDING',
             status TEXT NOT NULL DEFAULT 'PLACED',
             order_number INTEGER NOT NULL DEFAULT 1,
             pickup_time TEXT NOT NULL DEFAULT '12:00',

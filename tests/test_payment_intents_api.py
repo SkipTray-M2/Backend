@@ -1030,7 +1030,7 @@ class PaymentIntentsAPITests(APITestCase):
                 gateway=fake_gateway, **kw
             )
 
-            # Requesting qty=10 when current_stock=5 returns 409 and leaves stock untouched
+            # Requests above the server-side five-unit cap fail before touching stock.
             r_over = self.client.post(
                 "/api/v1/payments/intents",
                 self._checkout_payload(qty=10, slot="12:00"),
@@ -1038,10 +1038,25 @@ class PaymentIntentsAPITests(APITestCase):
                 HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()),
                 **self.student_headers,
             )
-            self.assertEqual(r_over.status_code, status.HTTP_409_CONFLICT)
-            self.assertEqual(r_over.data["code"], "INSUFFICIENT_STOCK")
+            self.assertEqual(r_over.status_code, status.HTTP_400_BAD_REQUEST)
+            self.assertEqual(r_over.data["code"], "MAX_ITEMS_EXCEEDED")
             self.assertEqual(PublicInvProduct.objects.get(id=self.product.id).current_stock, 5)
             self.assertEqual(PaymentIntentModel.objects.count(), 0)
+
+            # A request within the item cap still enforces the stock check.
+            PublicInvProduct.objects.filter(id=self.product.id).update(current_stock=4)
+            r_insufficient = self.client.post(
+                "/api/v1/payments/intents",
+                self._checkout_payload(qty=5, slot="12:00"),
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()),
+                **self.student_headers,
+            )
+            self.assertEqual(r_insufficient.status_code, status.HTTP_409_CONFLICT)
+            self.assertEqual(r_insufficient.data["code"], "INSUFFICIENT_STOCK")
+            self.assertEqual(PublicInvProduct.objects.get(id=self.product.id).current_stock, 4)
+            self.assertEqual(PaymentIntentModel.objects.count(), 0)
+            PublicInvProduct.objects.filter(id=self.product.id).update(current_stock=5)
 
             # Create valid intent (qty=2), then expire during gateway.fetch_status (Scenario G)
             r_ok = self.client.post(
@@ -1580,6 +1595,9 @@ class PaymentIntentsAPITests(APITestCase):
             )
             self.assertEqual(res_cm.status_code, status.HTTP_200_OK)
             self.assertEqual(res_cm.data["status"], "REFUND_REQUIRED")
+            self.assertFalse(
+                PublicOrder.objects.filter(payment_intent_id=intent_b.id).exists()
+            )
             self.assertEqual(PaymentWebhookEventModel.objects.count(), 4)
 
     def _seed_intent_row(

@@ -542,6 +542,12 @@ class DjangoPaymentIntentRepository:
         processed_at: datetime | None = None,
     ) -> bool:
         with transaction.atomic():
+            existing = PaymentWebhookEventModel.objects.select_for_update().filter(
+                provider=provider,
+                provider_event_id=provider_event_id,
+            ).first()
+            if existing is not None:
+                return False
             try:
                 with transaction.atomic():
                     PaymentWebhookEventModel.objects.create(
@@ -555,11 +561,11 @@ class DjangoPaymentIntentRepository:
                     )
                     return True
             except IntegrityError:
-                locked_event = PaymentWebhookEventModel.objects.select_for_update().get(
+                PaymentWebhookEventModel.objects.select_for_update().get(
                     provider=provider,
                     provider_event_id=provider_event_id,
                 )
-                return locked_event.processed_at is None
+                return False
 
     def mark_webhook_event_processed(
         self,

@@ -44,6 +44,7 @@ from domain.orders.otp import (
     create_otp_challenge,
     ensure_otp_request_allowed,
 )
+from domain.orders.policies import MaxOrderItemsExceeded, ensure_max_order_items
 from domain.orders.state_machine import ensure_consumer_can_cancel
 
 
@@ -107,9 +108,21 @@ class PlaceOrderUseCase:
 
         aggregated_qty: dict[UUID, int] = {}
         for entry in cmd.items:
-            if entry.quantity <= 0:
+            if (
+                isinstance(entry.quantity, bool)
+                or not isinstance(entry.quantity, int)
+                or entry.quantity <= 0
+            ):
                 raise ValidationDomainException("Item quantity must be >= 1.", code="INVALID_QUANTITY")
             aggregated_qty[entry.menu_item_id] = aggregated_qty.get(entry.menu_item_id, 0) + entry.quantity
+
+        try:
+            ensure_max_order_items(entry.quantity for entry in cmd.items)
+        except MaxOrderItemsExceeded as exc:
+            raise ValidationDomainException(
+                str(exc),
+                code="MAX_ITEMS_EXCEEDED",
+            ) from exc
 
         sorted_item_ids = sorted(aggregated_qty.keys(), key=lambda x: str(x))
         idem_uuid = _normalize_idempotency_uuid(cmd.idempotency_key)

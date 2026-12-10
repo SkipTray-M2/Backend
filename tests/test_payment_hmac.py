@@ -31,9 +31,9 @@ class ZohoWebhookHMACTests(unittest.TestCase):
         self.secret = "zoho_test_secret_key_002"
         self.valid_header = _zoho_header(self.raw_body, self.timestamp, self.secret)
 
-    def test_default_timestamp_windows_are_300000ms_and_60000ms(self):
+    def test_default_timestamp_windows_are_300000ms_in_both_directions(self):
         self.assertEqual(DEFAULT_MAX_AGE_MS, 300_000)
-        self.assertEqual(DEFAULT_MAX_FUTURE_SKEW_MS, 60_000)
+        self.assertEqual(DEFAULT_MAX_FUTURE_SKEW_MS, 300_000)
 
     def test_valid_signature_returns_true(self):
         self.assertTrue(
@@ -98,7 +98,7 @@ class ZohoWebhookHMACTests(unittest.TestCase):
     def test_timestamp_within_age_and_future_skew_accepted(self):
         fixed_now_ms = 1_733_550_123_000
         with patch("domain.payments.webhook_security.time.time_ns", return_value=fixed_now_ms * 1_000_000):
-            for offset_ms in (-300_000, -150_000, 0, 30_000, 60_000):
+            for offset_ms in (-300_000, -150_000, 0, 30_000, 300_000):
                 ts = str(fixed_now_ms + offset_ms)
                 header = _zoho_header(self.raw_body, ts, self.secret)
                 self.assertTrue(
@@ -109,7 +109,7 @@ class ZohoWebhookHMACTests(unittest.TestCase):
     def test_stale_and_excessively_future_timestamps_rejected_even_with_valid_hmac(self):
         fixed_now_ms = 1_733_550_123_000
         with patch("domain.payments.webhook_security.time.time_ns", return_value=fixed_now_ms * 1_000_000):
-            for offset_ms in (-300_001, -3_600_000, 60_001, 3_600_000):
+            for offset_ms in (-300_001, -3_600_000, 300_001, 3_600_000):
                 ts = str(fixed_now_ms + offset_ms)
                 header = _zoho_header(self.raw_body, ts, self.secret)
                 self.assertFalse(

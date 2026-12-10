@@ -30,6 +30,9 @@ from infrastructure.payments.repositories import (
 from infrastructure.persistence.uow import DjangoUnitOfWork
 from infrastructure.persistence.models import (
     PublicCanteen,
+    PublicMenuItem,
+    PublicOrder,
+    PublicOrderItem,
     PublicProfile,
     PublicTenant,
 )
@@ -103,6 +106,13 @@ class ZohoWebhookEndpointTests(APITestCase):
             role="STUDENT",
             tenant_id=self.tenant.id,
         )
+        self.menu_item = PublicMenuItem.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant.id,
+            canteen_id=self.canteen.id,
+            name="Webhook Test Meal",
+            price="75.00",
+        )
         self.intent = PaymentIntentModel.objects.create(
             id=uuid.uuid4(),
             tenant_id=self.tenant.id,
@@ -110,8 +120,21 @@ class ZohoWebhookEndpointTests(APITestCase):
             user_id=self.student.id,
             idempotency_key=str(uuid.uuid4()),
             request_hash="a" * 64,
-            cart_snapshot=[],
+            cart_snapshot={
+                "items": [
+                    {
+                        "menu_item_id": str(self.menu_item.id),
+                        "quantity": 1,
+                        "unit_price_paise": 7500,
+                        "line_amount_paise": 7500,
+                    }
+                ],
+                "slot_label": "12:30",
+                "target_date": _FIXED_UTC.date().isoformat(),
+            },
             pickup_slot=_FIXED_UTC + timedelta(minutes=30),
+            subtotal_paise=7500,
+            gst_amount_paise=0,
             amount_paise=7500,
             currency="INR",
             provider="ZOHO_PAY",
@@ -126,6 +149,9 @@ class ZohoWebhookEndpointTests(APITestCase):
         )
 
     def tearDown(self) -> None:
+        PublicOrderItem.objects.all().delete()
+        PublicOrder.objects.all().delete()
+        PublicMenuItem.objects.all().delete()
         PaymentWebhookEventModel.objects.all().delete()
         PaymentIntentModel.objects.all().delete()
         PublicProfile.objects.all().delete()
@@ -182,6 +208,9 @@ class ZohoWebhookEndpointTests(APITestCase):
         )
         self.assertTrue(stored.signature_valid)
         self.assertIsNotNone(stored.processed_at)
+        order = PublicOrder.objects.get(payment_intent_id=self.intent.id)
+        self.assertEqual(order.payment_status, "PAID")
+        self.assertEqual(PublicOrderItem.objects.filter(order_id=order.id).count(), 1)
 
     def test_missing_or_invalid_signatures_and_modified_body_return_401(self) -> None:
         raw_body = self._valid_payload()
@@ -212,7 +241,7 @@ class ZohoWebhookEndpointTests(APITestCase):
             ),
         ):
             r_stale = self._post_raw(raw_body, _sign_zoho(raw_body, _FIXED_NOW_MS - 300_001))
-            r_future = self._post_raw(raw_body, _sign_zoho(raw_body, _FIXED_NOW_MS + 60_001))
+            r_future = self._post_raw(raw_body, _sign_zoho(raw_body, _FIXED_NOW_MS + 300_001))
 
         self.assertEqual(r_stale.status_code, status.HTTP_401_UNAUTHORIZED)
         self.assertEqual(r_future.status_code, status.HTTP_401_UNAUTHORIZED)
@@ -288,6 +317,7 @@ class ZohoWebhookEndpointTests(APITestCase):
         self.assertEqual(second.data["status"], "duplicate")
         self.assertTrue(second.data["duplicate"])
         self.assertEqual(PaymentWebhookEventModel.objects.count(), 1)
+        self.assertEqual(PublicOrder.objects.filter(payment_intent_id=self.intent.id).count(), 1)
 
     def test_concurrent_duplicate_insert_returns_200_without_500(self) -> None:
         raw_body = self._valid_payload(event_id="evt_concurrent_1")
@@ -340,6 +370,7 @@ class ZohoWebhookEndpointTests(APITestCase):
 
             self.assertEqual(failed.status_code, status.HTTP_500_INTERNAL_SERVER_ERROR)
             self.assertEqual(PaymentWebhookEventModel.objects.count(), 0)
+            self.assertEqual(PublicOrder.objects.filter(payment_intent_id=self.intent.id).count(), 0)
             self.intent.refresh_from_db()
             self.assertEqual(self.intent.status, "PENDING")
 
@@ -356,7 +387,7 @@ class ZohoWebhookEndpointTests(APITestCase):
         )
         self.assertIsNotNone(stored.processed_at)
 
-    def test_unprocessed_existing_event_retries_and_sets_processed_at(self) -> None:
+    def test_duplicate_unprocessed_event_is_an_idempotent_no_op(self) -> None:
         raw_body = self._valid_payload(event_id="evt_unprocessed_existing")
         sig = _sign_zoho(raw_body, _FIXED_NOW_MS)
         PaymentWebhookEventModel.objects.create(
@@ -378,15 +409,15 @@ class ZohoWebhookEndpointTests(APITestCase):
             resp = self._post_raw(raw_body, sig)
 
         self.assertEqual(resp.status_code, status.HTTP_200_OK)
-        self.assertEqual(resp.data["status"], "PAID")
-        self.assertFalse(resp.data["duplicate"])
+        self.assertEqual(resp.data["status"], "duplicate")
+        self.assertTrue(resp.data["duplicate"])
         self.intent.refresh_from_db()
-        self.assertEqual(self.intent.status, "PAID")
+        self.assertEqual(self.intent.status, "PENDING")
         stored = PaymentWebhookEventModel.objects.get(
             provider="ZOHO_PAY",
             provider_event_id="evt_unprocessed_existing",
         )
-        self.assertIsNotNone(stored.processed_at)
+        self.assertIsNone(stored.processed_at)
 
     def test_verify_use_case_does_not_require_provider_order_id_or_set_processed_at(self) -> None:
         repo = DjangoPaymentWebhookEventRepository()
@@ -576,7 +607,7 @@ class ZohoWebhookPostgresConcurrencyTests(TransactionTestCase):
         self.assertTrue(first_completed)
         self.assertFalse(second_completed)
 
-        # 2) Unprocessed event (processed_at=None): second call outside any outer transaction returns True for retry
+        # 2) An existing unprocessed provider event is still a duplicate.
         first_unprocessed = repo.record_webhook_event_if_new(
             provider="ZOHO_PAY",
             provider_event_id="evt_no_outer_tx_unprocessed",
@@ -596,7 +627,7 @@ class ZohoWebhookPostgresConcurrencyTests(TransactionTestCase):
             processed_at=None,
         )
         self.assertTrue(first_unprocessed)
-        self.assertTrue(second_unprocessed)
+        self.assertFalse(second_unprocessed)
 
     def test_concurrent_process_payment_webhook_execute_serializes_and_reconciles_once(self) -> None:
         raw_body = json.dumps(
@@ -622,6 +653,7 @@ class ZohoWebhookPostgresConcurrencyTests(TransactionTestCase):
                 use_case = ProcessPaymentWebhookUseCase(
                     DjangoUnitOfWork,
                     DjangoPaymentIntentRepository(),
+                    settlement_handler=lambda *_args: uuid.uuid4(),
                 )
                 barrier.wait(timeout=5)
                 return use_case.execute(
@@ -638,7 +670,7 @@ class ZohoWebhookPostgresConcurrencyTests(TransactionTestCase):
             f2 = pool.submit(run_execute)
             results = [f1.result(timeout=15), f2.result(timeout=15)]
 
-        self.assertEqual([r["status"] for r in results], ["PAID", "PAID"])
+        self.assertEqual(sorted(r["status"] for r in results), ["PAID", "duplicate"])
         self.assertEqual(sorted(r["duplicate"] for r in results), [False, True])
         self.assertEqual(PaymentWebhookEventModel.objects.count(), 1)
         stored = PaymentWebhookEventModel.objects.get(

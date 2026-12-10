@@ -6,7 +6,7 @@ import time
 
 _HEX_CHARS = frozenset("0123456789abcdefABCDEF")
 DEFAULT_MAX_AGE_MS = 300_000
-DEFAULT_MAX_FUTURE_SKEW_MS = 60_000
+DEFAULT_MAX_FUTURE_SKEW_MS = 300_000
 
 
 def verify_zoho_signature(

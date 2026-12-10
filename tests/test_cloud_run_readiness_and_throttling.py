@@ -697,7 +697,7 @@ class PaymentAndWebhookRateLimitingTests(APITestCase):
         webhook_secret = "wh_throttle_test_secret"
         fake_gateway = _MockGateway()
 
-        def sign(body: bytes, ts: str = "1733550999") -> str:
+        def sign(body: bytes, ts: str = "1733550999000") -> str:
             digest = hmac.new(
                 webhook_secret.encode("utf-8"),
                 f"{ts}.".encode() + body,
@@ -707,7 +707,7 @@ class PaymentAndWebhookRateLimitingTests(APITestCase):
 
         with (
             override_settings(
-                PAYMENT_WEBHOOK_SECRET=webhook_secret,
+                ZOHO_PAY_WEBHOOK_SECRET=webhook_secret,
                 REST_FRAMEWORK={
                     "DEFAULT_THROTTLE_RATES": {
                         "payment_intent_user": "10/minute",
@@ -717,7 +717,10 @@ class PaymentAndWebhookRateLimitingTests(APITestCase):
                     "NUM_PROXIES": 0,
                 },
             ),
-            patch("domain.payments.webhook_security.time.time", return_value=1733550999.0),
+            patch(
+                "domain.payments.webhook_security.time.time_ns",
+                return_value=1733550999000 * 1_000_000,
+            ),
             patch("application.payments.use_cases.datetime") as mock_dt,
             patch("interface.v1.payments.views.build_payment_use_cases") as mock_build,
         ):
@@ -757,7 +760,7 @@ class PaymentAndWebhookRateLimitingTests(APITestCase):
                 "/api/v1/payments/webhooks/zoho",
                 data=valid_body,
                 content_type="application/json",
-                HTTP_X_ZOHO_WEBHOOK_SIGNATURE="t=1733550999,v=" + ("0" * 64),
+                HTTP_X_ZOHO_WEBHOOK_SIGNATURE="t=1733550999000,v=" + ("0" * 64),
                 REMOTE_ADDR="198.51.100.80",
             )
             self.assertEqual(r_bad_sig.status_code, status.HTTP_401_UNAUTHORIZED)
@@ -799,7 +802,7 @@ class PaymentAndWebhookRateLimitingTests(APITestCase):
         cache.clear()
         with (
             override_settings(
-                PAYMENT_WEBHOOK_SECRET=webhook_secret,
+                ZOHO_PAY_WEBHOOK_SECRET=webhook_secret,
                 REST_FRAMEWORK={
                     "DEFAULT_THROTTLE_RATES": {
                         "payment_intent_user": "10/minute",
@@ -809,7 +812,10 @@ class PaymentAndWebhookRateLimitingTests(APITestCase):
                     "NUM_PROXIES": 0,
                 },
             ),
-            patch("domain.payments.webhook_security.time.time", return_value=1733550999.0),
+            patch(
+                "domain.payments.webhook_security.time.time_ns",
+                return_value=1733550999000 * 1_000_000,
+            ),
         ):
             for _ in range(10):
                 r_retry = self.client.post(
@@ -930,12 +936,12 @@ class PaymentAndWebhookRateLimitingTests(APITestCase):
                 },
             }
         ).encode("utf-8")
-        sig = hmac.new(webhook_secret.encode(), b"1733550999." + payload, hashlib.sha256).hexdigest()
-        header = f"t=1733550999,v={sig}"
+        sig = hmac.new(webhook_secret.encode(), b"1733550999000." + payload, hashlib.sha256).hexdigest()
+        header = f"t=1733550999000,v={sig}"
 
         with (
             override_settings(
-                PAYMENT_WEBHOOK_SECRET=webhook_secret,
+                ZOHO_PAY_WEBHOOK_SECRET=webhook_secret,
                 REST_FRAMEWORK={
                     "DEFAULT_THROTTLE_RATES": {
                         "payment_intent_user": "10/minute",
@@ -945,7 +951,10 @@ class PaymentAndWebhookRateLimitingTests(APITestCase):
                     "NUM_PROXIES": 0,
                 },
             ),
-            patch("domain.payments.webhook_security.time.time", return_value=1733550999.0),
+            patch(
+                "domain.payments.webhook_security.time.time_ns",
+                return_value=1733550999000 * 1_000_000,
+            ),
         ):
             # Instance A handles request 1 -> 200
             with patch("interface.v1.payments.throttles.caches", {"default": instance_a_cache}):

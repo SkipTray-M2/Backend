@@ -33,6 +33,7 @@ from domain.common.exceptions import (
     NotFoundDomainException,
     ValidationDomainException,
 )
+from domain.orders.policies import MaxOrderItemsExceeded, ensure_max_order_items
 from domain.payments.entities import (
     PaymentStatus,
     calculate_gst_breakdown,
@@ -338,6 +339,26 @@ class PaymentWebhookEventRepository(Protocol):
     ) -> None: ...
 
 
+@runtime_checkable
+class PaymentIntentOrderPromotionRepository(Protocol):
+    """Persistence port for converting a paid intent into its order."""
+
+    def create_order_for_payment_intent(
+        self,
+        *,
+        intent_id: UUID,
+        tenant_id: UUID,
+        canteen_id: UUID,
+        user_id: UUID,
+        pickup_slot: datetime,
+        pickup_time: str,
+        subtotal_amount: Decimal,
+        total_tax_amount: Decimal,
+        total_amount: Decimal,
+        items: list[dict[str, Any]],
+    ) -> dict[str, Any]: ...
+
+
 def _ensure_utc(dt: datetime) -> datetime:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=UTC)
@@ -522,7 +543,11 @@ class CreatePaymentIntentUseCase:
 
         aggregated_qty: dict[UUID, int] = {}
         for entry in cmd.items:
-            if entry.quantity <= 0:
+            if (
+                isinstance(entry.quantity, bool)
+                or not isinstance(entry.quantity, int)
+                or entry.quantity <= 0
+            ):
                 raise ValidationDomainException(
                     "Item quantity must be >= 1.",
                     code="INVALID_QUANTITY",
@@ -530,6 +555,14 @@ class CreatePaymentIntentUseCase:
             aggregated_qty[entry.menu_item_id] = (
                 aggregated_qty.get(entry.menu_item_id, 0) + entry.quantity
             )
+
+        try:
+            ensure_max_order_items(entry.quantity for entry in cmd.items)
+        except MaxOrderItemsExceeded as exc:
+            raise ValidationDomainException(
+                str(exc),
+                code="MAX_ITEMS_EXCEEDED",
+            ) from exc
 
         sorted_item_ids = sorted(aggregated_qty.keys(), key=lambda x: str(x))
         sorted_items = [(item_id, aggregated_qty[item_id]) for item_id in sorted_item_ids]
@@ -901,6 +934,16 @@ def _reconcile_locked_intent(
 
         if current_status == INTENT_STATUS_PAID:
             if amount_matches and currency_matches:
+                if locked.get("order_id") is None and settlement_handler is not None:
+                    settled_order_id = settlement_handler(locked, settlement_context)
+                    return (
+                        intent_repo.update_intent_reconciliation(
+                            intent_id=locked["id"],
+                            status=INTENT_STATUS_PAID,
+                            order_id=settled_order_id,
+                        )
+                        or locked
+                    )
                 return locked
             raise ValidationDomainException(
                 "Mismatched payment details received for already settled intent.",
@@ -1232,6 +1275,114 @@ class VerifyZohoWebhookUseCase:
         }
 
 
+class PromotePaymentIntentToOrderUseCase:
+    """Create one paid order from a verified, amount-matched payment intent."""
+
+    def __init__(self, order_repo: PaymentIntentOrderPromotionRepository) -> None:
+        self._order_repo = order_repo
+
+    def execute(
+        self,
+        intent: dict[str, Any],
+        payment_event: dict[str, Any],
+    ) -> UUID:
+        paid_amount_paise = _parse_optional_amount_paise(payment_event)
+        expected_currency = str(intent.get("currency") or "INR").strip().upper()
+        actual_currency = str(payment_event.get("currency") or "").strip().upper()
+        if (
+            paid_amount_paise != int(intent["amount_paise"])
+            or actual_currency != expected_currency
+        ):
+            raise ValidationDomainException(
+                "Payment amount or currency does not match the payment intent.",
+                code="PAYMENT_MISMATCH",
+            )
+
+        snapshot = intent.get("cart_snapshot")
+        if isinstance(snapshot, dict):
+            raw_items = snapshot.get("items")
+            pickup_time = str(snapshot.get("slot_label") or "")
+        elif isinstance(snapshot, list):
+            raw_items = snapshot
+            pickup_time = ""
+        else:
+            raw_items = None
+            pickup_time = ""
+        if not isinstance(raw_items, list) or not raw_items:
+            raise ValidationDomainException(
+                "Payment intent has no order items to promote.",
+                code="INVALID_PAYMENT_INTENT_SNAPSHOT",
+            )
+
+        order_items: list[dict[str, Any]] = []
+        for item in raw_items:
+            if not isinstance(item, dict):
+                raise ValidationDomainException(
+                    "Payment intent contains an invalid order item.",
+                    code="INVALID_PAYMENT_INTENT_SNAPSHOT",
+                )
+            try:
+                menu_item_id = UUID(str(item["menu_item_id"]))
+                quantity = item["quantity"]
+                unit_price_paise = item["unit_price_paise"]
+                if (
+                    isinstance(quantity, bool)
+                    or not isinstance(quantity, int)
+                    or isinstance(unit_price_paise, bool)
+                    or not isinstance(unit_price_paise, int)
+                ):
+                    raise ValueError
+                unit_price = Decimal(unit_price_paise) / Decimal(100)
+                if quantity < 1 or unit_price < 0:
+                    raise ValueError
+            except (KeyError, TypeError, ValueError, ArithmeticError) as exc:
+                raise ValidationDomainException(
+                    "Payment intent contains an invalid order item.",
+                    code="INVALID_PAYMENT_INTENT_SNAPSHOT",
+                ) from exc
+            order_items.append(
+                {
+                    "menu_item_id": menu_item_id,
+                    "quantity": quantity,
+                    "unit_price": unit_price,
+                }
+            )
+
+        pickup_slot = intent.get("pickup_slot")
+        if isinstance(pickup_slot, str):
+            try:
+                pickup_slot = datetime.fromisoformat(
+                    str(pickup_slot).replace("Z", "+00:00")
+                )
+            except ValueError as exc:
+                raise ValidationDomainException(
+                    "Payment intent has an invalid pickup time.",
+                    code="INVALID_PAYMENT_INTENT_SNAPSHOT",
+                ) from exc
+        elif not callable(getattr(pickup_slot, "astimezone", None)):
+            raise ValidationDomainException(
+                "Payment intent has an invalid pickup time.",
+                code="INVALID_PAYMENT_INTENT_SNAPSHOT",
+            )
+        pickup_slot = _ensure_utc(pickup_slot)
+        if not pickup_time:
+            pickup_time = pickup_slot.astimezone(IST).strftime("%H:%M")
+
+        created = self._order_repo.create_order_for_payment_intent(
+            intent_id=UUID(str(intent["id"])),
+            tenant_id=UUID(str(intent["tenant_id"])),
+            canteen_id=UUID(str(intent["canteen_id"])),
+            user_id=UUID(str(intent["user_id"])),
+            pickup_slot=pickup_slot,
+            pickup_time=pickup_time,
+            subtotal_amount=Decimal(int(intent["subtotal_paise"])) / Decimal(100),
+            total_tax_amount=Decimal(int(intent["gst_amount_paise"])) / Decimal(100),
+            total_amount=Decimal(int(intent["amount_paise"])) / Decimal(100),
+            items=order_items,
+        )
+        return UUID(str(created["id"]))
+
+
 class ProcessPaymentWebhookUseCase:
     """Reconcile verified Zoho webhook events against payment intents."""
 
@@ -1277,6 +1428,17 @@ class ProcessPaymentWebhookUseCase:
                 raise NotFoundDomainException(
                     "Payment intent not found.",
                     code="PAYMENT_INTENT_NOT_FOUND",
+                )
+
+            if (
+                event_kind == "PAID"
+                and self._settlement_handler is None
+                and locked.get("order_id") is None
+            ):
+                raise DomainException(
+                    "Payment intent order promotion is not configured.",
+                    code="PAYMENT_PROMOTION_UNAVAILABLE",
+                    http_status=500,
                 )
 
             updated = _reconcile_locked_intent(
@@ -1330,7 +1492,7 @@ class ProcessPaymentWebhookUseCase:
                     else None
                 )
                 return {
-                    "status": intent["status"] if intent else "duplicate",
+                    "status": "duplicate",
                     "order_id": (
                         str(intent["order_id"])
                         if intent and intent.get("order_id")

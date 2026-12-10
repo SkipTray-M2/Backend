@@ -1913,6 +1913,8 @@ class DjangoOrderRepository:
         total_amount: Decimal,
         items: list[dict[str, Any]],
         payment_id: UUID | None = None,
+        payment_intent_id: UUID | None = None,
+        payment_status: str = "PENDING",
     ) -> dict[str, Any]:
         now = timezone.now()
         order = PublicOrder.objects.create(
@@ -1921,6 +1923,8 @@ class DjangoOrderRepository:
             canteen_id=canteen_id,
             user_id=user_id,
             payment_id=payment_id,
+            payment_intent_id=payment_intent_id,
+            payment_status=payment_status,
             order_number=order_number,
             status="PLACED",
             pickup_time=pickup_time,
@@ -1946,6 +1950,49 @@ class DjangoOrderRepository:
         result["subtotal_amount"] = str(subtotal_amount)
         result["total_amount"] = str(total_amount)
         return result
+
+    def create_order_for_payment_intent(
+        self,
+        *,
+        intent_id: UUID,
+        tenant_id: UUID,
+        canteen_id: UUID,
+        user_id: UUID,
+        pickup_slot: datetime,
+        pickup_time: str,
+        subtotal_amount: Decimal,
+        total_tax_amount: Decimal,
+        total_amount: Decimal,
+        items: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        existing = PublicOrder.objects.filter(payment_intent_id=intent_id).first()
+        if existing is not None:
+            order_items = list(PublicOrderItem.objects.filter(order_id=existing.id))
+            return _serialize_order(existing, order_items)
+
+        pickup_time_ist = pickup_slot.astimezone(IST)
+        order_number = self.next_daily_order_number(
+            canteen_id=canteen_id,
+            order_date=pickup_time_ist.date(),
+        )
+        return self.create_order_with_items(
+            tenant_id=tenant_id,
+            canteen_id=canteen_id,
+            user_id=user_id,
+            order_number=order_number,
+            pickup_time=pickup_time,
+            requested_pickup_time=pickup_slot.isoformat(),
+            target_ready_by_time=pickup_slot,
+            prep_time_minutes=10,
+            is_takeaway=False,
+            idempotency_key=str(intent_id),
+            subtotal_amount=subtotal_amount,
+            total_tax_amount=total_tax_amount,
+            total_amount=total_amount,
+            items=items,
+            payment_intent_id=intent_id,
+            payment_status="PAID",
+        )
 
     def update_order_status(
         self,

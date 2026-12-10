@@ -211,6 +211,8 @@ class PublicOrder(models.Model):
     canteen_id = models.UUIDField()
     user_id = models.UUIDField()
     payment_id = models.UUIDField(null=True, blank=True)
+    payment_intent_id = models.UUIDField(null=True, blank=True)
+    payment_status = models.CharField(max_length=32, default="PENDING")
     status = models.CharField(max_length=32, default="PLACED")
     order_number = models.IntegerField(default=1)
     pickup_time = models.CharField(max_length=32, default="12:00")
