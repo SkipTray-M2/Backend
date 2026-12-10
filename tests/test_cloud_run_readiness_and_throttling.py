@@ -66,7 +66,7 @@ def _valid_prod_env(**overrides: str) -> dict[str, str]:
         "ZOHO_PAY_CLIENT_SECRET": "zoho_client_secret_sentinel",
         "ZOHO_PAY_REFRESH_TOKEN": "zoho_refresh_token_sentinel",
         "ZOHO_PAY_ACCOUNT_ID": "zoho_account_id_sentinel",
-        "ZOHO_PAY_WEBHOOK_SECRET": "zoho_webhook_secret_sentinel",
+        "PAYMENT_WEBHOOK_SECRET": "zoho_webhook_secret_sentinel",
         "ZOHO_PAY_BASE_URL": "https://payments.zoho.in/api/v1",
     }
     env.update(overrides)
@@ -229,7 +229,7 @@ class CloudRunReadinessTests(SimpleTestCase):
             "ZOHO_PAY_CLIENT_SECRET",
             "ZOHO_PAY_REFRESH_TOKEN",
             "ZOHO_PAY_ACCOUNT_ID",
-            "ZOHO_PAY_WEBHOOK_SECRET",
+            "PAYMENT_WEBHOOK_SECRET",
         )
         for var_name in required_vars:
             missing_env = _valid_prod_env()
@@ -697,7 +697,7 @@ class PaymentAndWebhookRateLimitingTests(APITestCase):
         webhook_secret = "wh_throttle_test_secret"
         fake_gateway = _MockGateway()
 
-        def sign(body: bytes, ts: str = "1733550999") -> str:
+        def sign(body: bytes, ts: str = "1733550999000") -> str:
             digest = hmac.new(
                 webhook_secret.encode("utf-8"),
                 f"{ts}.".encode() + body,
@@ -717,7 +717,10 @@ class PaymentAndWebhookRateLimitingTests(APITestCase):
                     "NUM_PROXIES": 0,
                 },
             ),
-            patch("domain.payments.webhook_security.time.time", return_value=1733550999.0),
+            patch(
+                "domain.payments.webhook_security.time.time_ns",
+                return_value=1733550999000 * 1_000_000,
+            ),
             patch("application.payments.use_cases.datetime") as mock_dt,
             patch("interface.v1.payments.views.build_payment_use_cases") as mock_build,
         ):
@@ -930,8 +933,10 @@ class PaymentAndWebhookRateLimitingTests(APITestCase):
                 },
             }
         ).encode("utf-8")
-        sig = hmac.new(webhook_secret.encode(), b"1733550999." + payload, hashlib.sha256).hexdigest()
-        header = f"t=1733550999,v={sig}"
+        sig = hmac.new(
+            webhook_secret.encode(), b"1733550999000." + payload, hashlib.sha256
+        ).hexdigest()
+        header = f"t=1733550999000,v={sig}"
 
         with (
             override_settings(
@@ -945,7 +950,10 @@ class PaymentAndWebhookRateLimitingTests(APITestCase):
                     "NUM_PROXIES": 0,
                 },
             ),
-            patch("domain.payments.webhook_security.time.time", return_value=1733550999.0),
+            patch(
+                "domain.payments.webhook_security.time.time_ns",
+                return_value=1733550999000 * 1_000_000,
+            ),
         ):
             # Instance A handles request 1 -> 200
             with patch("interface.v1.payments.throttles.caches", {"default": instance_a_cache}):

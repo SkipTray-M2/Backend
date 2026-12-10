@@ -165,7 +165,7 @@ class ZohoWebhookEndpointTests(APITestCase):
         self.assertEqual(ZohoWebhookView.permission_classes, (AllowAny,))
         raw_body = self._valid_payload()
         with (
-            override_settings(ZOHO_PAY_WEBHOOK_SECRET=_WEBHOOK_SECRET),
+            override_settings(PAYMENT_WEBHOOK_SECRET=_WEBHOOK_SECRET),
             patch(
                 "domain.payments.webhook_security.time.time_ns",
                 return_value=_FIXED_NOW_MS * 1_000_000,
@@ -187,7 +187,7 @@ class ZohoWebhookEndpointTests(APITestCase):
         raw_body = self._valid_payload()
         valid_sig = _sign_zoho(raw_body, _FIXED_NOW_MS)
         with (
-            override_settings(ZOHO_PAY_WEBHOOK_SECRET=_WEBHOOK_SECRET),
+            override_settings(PAYMENT_WEBHOOK_SECRET=_WEBHOOK_SECRET),
             patch(
                 "domain.payments.webhook_security.time.time_ns",
                 return_value=_FIXED_NOW_MS * 1_000_000,
@@ -205,7 +205,7 @@ class ZohoWebhookEndpointTests(APITestCase):
     def test_expired_and_excessively_future_timestamps_return_401(self) -> None:
         raw_body = self._valid_payload()
         with (
-            override_settings(ZOHO_PAY_WEBHOOK_SECRET=_WEBHOOK_SECRET),
+            override_settings(PAYMENT_WEBHOOK_SECRET=_WEBHOOK_SECRET),
             patch(
                 "domain.payments.webhook_security.time.time_ns",
                 return_value=_FIXED_NOW_MS * 1_000_000,
@@ -218,20 +218,16 @@ class ZohoWebhookEndpointTests(APITestCase):
         self.assertEqual(r_future.status_code, status.HTTP_401_UNAUTHORIZED)
         self.assertEqual(PaymentWebhookEventModel.objects.count(), 0)
 
-    def test_missing_zoho_secret_fails_closed_even_if_generic_secret_set(self) -> None:
+    def test_missing_webhook_secret_fails_closed(self) -> None:
         raw_body = self._valid_payload()
-        generic_secret = "generic_secret_must_not_be_used"
         with (
-            override_settings(
-                ZOHO_PAY_WEBHOOK_SECRET="",
-                PAYMENT_WEBHOOK_SECRET=generic_secret,
-            ),
+            override_settings(PAYMENT_WEBHOOK_SECRET=""),
             patch(
                 "domain.payments.webhook_security.time.time_ns",
                 return_value=_FIXED_NOW_MS * 1_000_000,
             ),
         ):
-            resp = self._post_raw(raw_body, _sign_zoho(raw_body, _FIXED_NOW_MS, generic_secret))
+            resp = self._post_raw(raw_body, _sign_zoho(raw_body, _FIXED_NOW_MS, "any_secret"))
 
         self.assertEqual(resp.status_code, status.HTTP_401_UNAUTHORIZED)
         self.assertEqual(PaymentWebhookEventModel.objects.count(), 0)
@@ -248,7 +244,7 @@ class ZohoWebhookEndpointTests(APITestCase):
             json.dumps({"event_id": "evt_1", "event_type": ""}).encode("utf-8"),
         ]
         with (
-            override_settings(ZOHO_PAY_WEBHOOK_SECRET=_WEBHOOK_SECRET),
+            override_settings(PAYMENT_WEBHOOK_SECRET=_WEBHOOK_SECRET),
             patch(
                 "domain.payments.webhook_security.time.time_ns",
                 return_value=_FIXED_NOW_MS * 1_000_000,
@@ -268,7 +264,7 @@ class ZohoWebhookEndpointTests(APITestCase):
         raw_body = self._valid_payload(event_id="evt_replay_1")
         sig = _sign_zoho(raw_body, _FIXED_NOW_MS)
         with (
-            override_settings(ZOHO_PAY_WEBHOOK_SECRET=_WEBHOOK_SECRET),
+            override_settings(PAYMENT_WEBHOOK_SECRET=_WEBHOOK_SECRET),
             patch(
                 "domain.payments.webhook_security.time.time_ns",
                 return_value=_FIXED_NOW_MS * 1_000_000,
@@ -302,7 +298,7 @@ class ZohoWebhookEndpointTests(APITestCase):
             processed_at=_FIXED_UTC,
         )
         with (
-            override_settings(ZOHO_PAY_WEBHOOK_SECRET=_WEBHOOK_SECRET),
+            override_settings(PAYMENT_WEBHOOK_SECRET=_WEBHOOK_SECRET),
             patch(
                 "domain.payments.webhook_security.time.time_ns",
                 return_value=_FIXED_NOW_MS * 1_000_000,
@@ -326,7 +322,7 @@ class ZohoWebhookEndpointTests(APITestCase):
         raw_body = self._valid_payload(event_id="evt_retry_after_fail")
         sig = _sign_zoho(raw_body, _FIXED_NOW_MS)
         with (
-            override_settings(ZOHO_PAY_WEBHOOK_SECRET=_WEBHOOK_SECRET),
+            override_settings(PAYMENT_WEBHOOK_SECRET=_WEBHOOK_SECRET),
             patch(
                 "domain.payments.webhook_security.time.time_ns",
                 return_value=_FIXED_NOW_MS * 1_000_000,
@@ -369,7 +365,7 @@ class ZohoWebhookEndpointTests(APITestCase):
             processed_at=None,
         )
         with (
-            override_settings(ZOHO_PAY_WEBHOOK_SECRET=_WEBHOOK_SECRET),
+            override_settings(PAYMENT_WEBHOOK_SECRET=_WEBHOOK_SECRET),
             patch(
                 "domain.payments.webhook_security.time.time_ns",
                 return_value=_FIXED_NOW_MS * 1_000_000,
@@ -528,7 +524,7 @@ class ZohoWebhookPostgresConcurrencyTests(TransactionTestCase):
                 close_old_connections()
 
         with (
-            override_settings(ZOHO_PAY_WEBHOOK_SECRET=_WEBHOOK_SECRET),
+            override_settings(PAYMENT_WEBHOOK_SECRET=_WEBHOOK_SECRET),
             patch(
                 "domain.payments.webhook_security.time.time_ns",
                 return_value=_FIXED_NOW_MS * 1_000_000,

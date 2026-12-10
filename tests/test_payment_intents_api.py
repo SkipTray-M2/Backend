@@ -1388,7 +1388,7 @@ class PaymentIntentsAPITests(APITestCase):
             return f"t={ts},v={digest}"
 
         with (
-            override_settings(ZOHO_PAY_WEBHOOK_SECRET=webhook_secret),
+            override_settings(PAYMENT_WEBHOOK_SECRET=webhook_secret),
             patch("domain.payments.webhook_security.time.time_ns", return_value=1733550999000 * 1_000_000),
             patch("application.payments.use_cases.datetime") as mock_dt,
             patch("interface.v1.payments.views.build_payment_use_cases") as mock_build,

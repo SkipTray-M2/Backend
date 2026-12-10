@@ -292,11 +292,10 @@ ZOHO_PAY_CLIENT_ID = os.getenv("ZOHO_PAY_CLIENT_ID", "").strip()
 ZOHO_PAY_CLIENT_SECRET = os.getenv("ZOHO_PAY_CLIENT_SECRET", "").strip()
 ZOHO_PAY_REFRESH_TOKEN = os.getenv("ZOHO_PAY_REFRESH_TOKEN", "").strip()
 ZOHO_PAY_ACCOUNT_ID = os.getenv("ZOHO_PAY_ACCOUNT_ID", "").strip()
-ZOHO_PAY_WEBHOOK_SECRET = os.getenv("ZOHO_PAY_WEBHOOK_SECRET", "").strip()
-PAYMENT_WEBHOOK_SECRET = (os.getenv("PAYMENT_WEBHOOK_SECRET") or "").strip() or ZOHO_PAY_WEBHOOK_SECRET
+PAYMENT_WEBHOOK_SECRET = (os.getenv("PAYMENT_WEBHOOK_SECRET") or "").strip()
 if not PAYMENT_WEBHOOK_SECRET and not DEBUG:
     raise ImproperlyConfigured(
-        "PAYMENT_WEBHOOK_SECRET or ZOHO_PAY_WEBHOOK_SECRET environment variable is required when DEBUG is False."
+        "PAYMENT_WEBHOOK_SECRET environment variable is required when DEBUG is False."
     )
 ZOHO_PAY_BASE_URL = (
     os.getenv("ZOHO_PAY_BASE_URL", "").strip() or "https://payments.zoho.in/api/v1"
