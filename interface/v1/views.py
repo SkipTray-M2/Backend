@@ -431,6 +431,36 @@ class StrikeAuditLogView(BaseSuperAdminAPIView):
         return Response(data, status=status.HTTP_200_OK)
 
 
+class AuthOrphanAuditLogView(BaseSuperAdminAPIView):
+    def get(self, request):
+        uc = build_use_cases()["list_auth_orphans"]
+        data = uc.execute(
+            actor_role=request.user.role,
+            tenant_id=_parse_optional_uuid(request.GET.get("tenant_id"), "tenant_id"),
+            status=request.GET.get("status"),
+            page=_parse_int(request.GET.get("page"), 1, "page"),
+            page_size=_parse_int(request.GET.get("page_size"), 25, "page_size"),
+            actor_must_change_password=_actor_must_change_password(request),
+        )
+        return Response(data, status=status.HTTP_200_OK)
+
+
+class RetryAuthOrphanView(BaseSuperAdminAPIView):
+    def post(self, request, orphan_id: str):
+        uc = build_use_cases()["retry_auth_orphan"]
+        data = uc.execute(
+            actor_role=request.user.role,
+            orphan_id=_parse_uuid(orphan_id, "orphan_id"),
+            actor_must_change_password=_actor_must_change_password(request),
+        )
+        http_status = (
+            status.HTTP_200_OK
+            if data.get("status") == "RESOLVED"
+            else status.HTTP_502_BAD_GATEWAY
+        )
+        return Response(data, status=http_status)
+
+
 # --- PRD 1B (Consumer) Views ---
 
 

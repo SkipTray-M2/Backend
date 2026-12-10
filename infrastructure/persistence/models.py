@@ -472,3 +472,20 @@ class PublicOrderDelayLog(models.Model):
     class Meta:
         managed = False
         db_table = "order_delay_logs"
+
+
+class PublicAuthOrphanAuditLog(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4)
+    auth_user_id = models.UUIDField()
+    tenant_id = models.UUIDField()
+    operation = models.CharField(max_length=64, default="TENANT_DELETE_AUTH_CLEANUP")
+    status = models.CharField(max_length=24, default="FAILED")
+    failure_reason = models.TextField(default="", blank=True)
+    attempt_count = models.IntegerField(default=1)
+    created_at = models.DateTimeField(auto_now_add=True)
+    last_attempted_at = models.DateTimeField(auto_now=True)
+    resolved_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        managed = False
+        db_table = "auth_orphan_audit_log"

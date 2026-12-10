@@ -92,6 +92,8 @@ from application.reviews.use_cases import (
 from application.tenants.use_cases import (
     CreateTenantUseCase,
     DeleteTenantCascadeUseCase,
+    ListAuthOrphanAuditsUseCase,
+    RetryAuthOrphanCleanupUseCase,
     GetPlatformMetricsUseCase,
     GetPlatformOverviewUseCase,
     GetTenantDetailUseCase,
@@ -116,6 +118,7 @@ from infrastructure.persistence.repositories import (
     DjangoOrderRepository,
     DjangoPaymentIntentRepository,
     DjangoReviewRepository,
+    DjangoAuthOrphanAuditRepository,
     DjangoTenantRepository,
 )
 from infrastructure.persistence.uow import DjangoUnitOfWork
@@ -124,6 +127,7 @@ from infrastructure.supabase.client import SupabaseAdminClient
 
 def build_use_cases(auth_gateway=None, push_gateway=None):
     tenant_repo = DjangoTenantRepository()
+    auth_orphan_repo = DjangoAuthOrphanAuditRepository()
     canteen_repo = DjangoCanteenRepository()
     account_repo = DjangoAccountRepository()
     audit_repo = DjangoAuditLogRepository()
@@ -167,7 +171,18 @@ def build_use_cases(auth_gateway=None, push_gateway=None):
         "update_tenant": UpdateTenantUseCase(DjangoUnitOfWork, tenant_repo, audit_repo, gateway),
         "update_tenant_settings": UpdateTenantSettingsUseCase(DjangoUnitOfWork, tenant_repo, audit_repo),
         "toggle_tenant_status": ToggleTenantStatusUseCase(DjangoUnitOfWork, tenant_repo, audit_repo, gateway),
-        "delete_tenant_cascade": DeleteTenantCascadeUseCase(DjangoUnitOfWork, tenant_repo, gateway),
+        "delete_tenant_cascade": DeleteTenantCascadeUseCase(
+            DjangoUnitOfWork,
+            tenant_repo,
+            gateway,
+            auth_orphan_repo,
+        ),
+        "list_auth_orphans": ListAuthOrphanAuditsUseCase(auth_orphan_repo),
+        "retry_auth_orphan": RetryAuthOrphanCleanupUseCase(
+            DjangoUnitOfWork,
+            auth_orphan_repo,
+            gateway,
+        ),
         "list_uni_admins": ListUniAdminsUseCase(account_repo, tenant_repo=tenant_repo),
         "provision_uni_admin": ProvisionTenantAdminUseCase(
             DjangoUnitOfWork,
