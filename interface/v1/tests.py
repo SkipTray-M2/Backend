@@ -128,6 +128,7 @@ def _build_ddl_statements(is_postgres: bool) -> list[str]:
             max_concurrent_orders INTEGER DEFAULT 15,
             order_cutoff_minutes INTEGER DEFAULT 15,
             kitchen_parallelism INTEGER NOT NULL DEFAULT 3,
+            max_items_per_order INTEGER NOT NULL DEFAULT 5,
             slot_mode TEXT NOT NULL DEFAULT 'FIXED',
             created_at {dt_type} NULL,
             updated_at {dt_type} NULL
@@ -205,6 +206,7 @@ def _build_ddl_statements(is_postgres: bool) -> list[str]:
             tenant_id {uuid_type} NOT NULL,
             canteen_id {uuid_type} NOT NULL,
             name TEXT NOT NULL,
+            short_description TEXT NULL,
             veg_non_veg TEXT NOT NULL DEFAULT 'VEG',
             is_sold_out BOOLEAN NOT NULL DEFAULT FALSE,
             price {num_type} NOT NULL DEFAULT 0,

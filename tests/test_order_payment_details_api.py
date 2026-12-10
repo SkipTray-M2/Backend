@@ -111,6 +111,7 @@ def _ddl_statements(is_postgres: bool) -> list[str]:
             min_notice_minutes INTEGER NOT NULL DEFAULT 15,
             order_cutoff_minutes INTEGER NOT NULL DEFAULT 5,
             kitchen_parallelism INTEGER NOT NULL DEFAULT 2,
+            max_items_per_order INTEGER NOT NULL DEFAULT 5,
             created_at {dt_type} NOT NULL,
             updated_at {dt_type} NOT NULL
         )
@@ -121,6 +122,7 @@ def _ddl_statements(is_postgres: bool) -> list[str]:
             tenant_id {uuid_type} NOT NULL,
             canteen_id {uuid_type} NOT NULL,
             name TEXT NOT NULL,
+            short_description TEXT NULL,
             veg_non_veg TEXT NOT NULL DEFAULT 'VEG',
             is_sold_out BOOLEAN NOT NULL DEFAULT FALSE,
             price NUMERIC(10, 2) NOT NULL DEFAULT 50.00,

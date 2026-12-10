@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from datetime import date, datetime
 from typing import Any
 from uuid import UUID
@@ -14,6 +15,30 @@ from domain.canteens.scheduling import (
     list_slot_availability,
 )
 from domain.common.exceptions import ForbiddenDomainException, NotFoundDomainException, ValidationDomainException
+from domain.orders.policies import (
+    MaxOrderItemsExceeded,
+    ensure_max_order_items,
+    resolve_max_items_per_order,
+)
+
+
+def enforce_canteen_max_order_items(
+    quantities: Iterable[int],
+    *,
+    config_row: Mapping[str, Any] | None,
+) -> int:
+    """Enforce a canteen's configured max_items_per_order using shared unit counting."""
+    limit = resolve_max_items_per_order(
+        config_row.get("max_items_per_order") if config_row else None
+    )
+    try:
+        return ensure_max_order_items(quantities, max_items=limit)
+    except MaxOrderItemsExceeded as exc:
+        raise ValidationDomainException(
+            str(exc),
+            code="MAX_ITEMS_EXCEEDED",
+            extra={"max_items_per_order": exc.max_items},
+        ) from exc
 
 
 def config_entity_from_row(row: dict[str, Any] | None) -> LunchSlotConfigEntity:
@@ -35,6 +60,7 @@ def config_entity_from_row(row: dict[str, Any] | None) -> LunchSlotConfigEntity:
         min_notice_minutes=int(row.get("min_notice_minutes", 10)),
         order_cutoff_minutes=int(row.get("order_cutoff_minutes", 5)),
         kitchen_parallelism=int(row.get("kitchen_parallelism", 3)),
+        max_items_per_order=resolve_max_items_per_order(row.get("max_items_per_order")),
     )
 
 

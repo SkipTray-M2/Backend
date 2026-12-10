@@ -114,6 +114,7 @@ def _build_dev4_ddl(is_postgres: bool) -> list[str]:
             tenant_id {uuid_type} NOT NULL,
             canteen_id {uuid_type} NOT NULL,
             name TEXT NOT NULL,
+            short_description TEXT NULL,
             is_special BOOLEAN NOT NULL DEFAULT FALSE,
             special_tag TEXT NULL,
             special_expires_at {dt_type} NULL,

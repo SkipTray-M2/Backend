@@ -15,6 +15,7 @@ from application.ports import CanteenRepository, InventoryRepository, MenuReposi
 from domain.canteens.entities import CanteenTaxConfigEntity, MenuItemEntity
 from domain.canteens.scheduling import LunchSlotConfigEntity
 from domain.common.exceptions import NotFoundDomainException, ValidationDomainException
+from domain.orders.policies import resolve_max_items_per_order
 
 
 class ListMenuItemsUseCase:
@@ -85,6 +86,13 @@ class UpsertMenuItemUseCase:
                         code="INVALID_INV_PRODUCT",
                     )
 
+            raw_short_desc = merged.get("short_description")
+            if raw_short_desc is not None and not isinstance(raw_short_desc, str):
+                raise ValidationDomainException(
+                    "short_description must be a string.",
+                    code="INVALID_SHORT_DESCRIPTION",
+                )
+
             entity = MenuItemEntity(
                 name=str(merged.get("name", "")),
                 price=Decimal(str(merged.get("price", "0.00"))),
@@ -92,6 +100,7 @@ class UpsertMenuItemUseCase:
                 category=str(merged.get("category", "")),
                 prep_time_minutes=int(merged.get("prep_time_minutes", 10)),
                 description=str(merged.get("description") or ""),
+                short_description=raw_short_desc,
                 gst_rate_percent=(
                     Decimal(str(merged["gst_rate_percent"]))
                     if merged.get("gst_rate_percent") is not None
@@ -127,7 +136,10 @@ class GetCanteenScheduleUseCase:
     def execute(self, *, canteen_id: UUID) -> dict[str, Any]:
         row = self._canteen_repo.get_lunch_slot_config(canteen_id)
         if row is not None:
-            return row
+            return {
+                **row,
+                "max_items_per_order": resolve_max_items_per_order(row.get("max_items_per_order")),
+            }
         default_cfg = config_entity_from_row(None)
         return {
             "canteen_id": canteen_id,
@@ -145,6 +157,7 @@ class GetCanteenScheduleUseCase:
             "min_notice_minutes": default_cfg.min_notice_minutes,
             "order_cutoff_minutes": default_cfg.order_cutoff_minutes,
             "kitchen_parallelism": default_cfg.kitchen_parallelism,
+            "max_items_per_order": default_cfg.max_items_per_order,
         }
 
 
@@ -163,24 +176,46 @@ class UpdateCanteenScheduleUseCase:
         tenant_id: UUID,
         canteen_id: UUID,
         payload: dict[str, Any],
+        partial: bool = False,
     ) -> dict[str, Any]:
-        config = LunchSlotConfigEntity(
-            is_lunch_enabled=bool(payload.get("is_lunch_enabled", True)),
-            is_sunday_closed=bool(payload.get("is_sunday_closed", True)),
-            slot_mode=str(payload.get("slot_mode", "FIXED")),
-            service_start_time=str(payload.get("service_start_time", "11:30")),
-            service_end_time=str(payload.get("service_end_time", "15:00")),
-            slot_duration_minutes=int(payload.get("slot_duration_minutes", 15)),
-            custom_slots=tuple(payload.get("custom_slots") or ()),
-            disabled_slots=tuple(payload.get("disabled_slots") or ()),
-            slot_capacities={str(k): int(v) for k, v in (payload.get("slot_capacities") or {}).items()},
-            default_slot_capacity=int(payload.get("default_slot_capacity", 20)),
-            max_concurrent_orders=int(payload.get("max_concurrent_orders", 30)),
-            min_notice_minutes=int(payload.get("min_notice_minutes", 10)),
-            order_cutoff_minutes=int(payload.get("order_cutoff_minutes", 5)),
-            kitchen_parallelism=int(payload.get("kitchen_parallelism", 3)),
-        )
         with self._uow_factory():
+            existing: dict[str, Any] | None = None
+            if partial or "max_items_per_order" not in payload:
+                existing = self._canteen_repo.get_lunch_slot_config(canteen_id, for_update=True)
+            merged = {**(existing or {}), **payload} if partial else payload
+
+            if "max_items_per_order" in merged:
+                raw_max_items = merged["max_items_per_order"]
+                if isinstance(raw_max_items, bool) or not isinstance(raw_max_items, int):
+                    raise ValidationDomainException(
+                        "max_items_per_order must be a positive integer.",
+                        code="INVALID_MAX_ITEMS_PER_ORDER",
+                    )
+                max_items_per_order = raw_max_items
+            else:
+                max_items_per_order = resolve_max_items_per_order(
+                    (existing or {}).get("max_items_per_order")
+                )
+
+            config = LunchSlotConfigEntity(
+                is_lunch_enabled=bool(merged.get("is_lunch_enabled", True)),
+                is_sunday_closed=bool(merged.get("is_sunday_closed", True)),
+                slot_mode=str(merged.get("slot_mode", "FIXED")),
+                service_start_time=str(merged.get("service_start_time", "11:30")),
+                service_end_time=str(merged.get("service_end_time", "15:00")),
+                slot_duration_minutes=int(merged.get("slot_duration_minutes", 15)),
+                custom_slots=tuple(merged.get("custom_slots") or ()),
+                disabled_slots=tuple(merged.get("disabled_slots") or ()),
+                slot_capacities={
+                    str(k): int(v) for k, v in (merged.get("slot_capacities") or {}).items()
+                },
+                default_slot_capacity=int(merged.get("default_slot_capacity", 20)),
+                max_concurrent_orders=int(merged.get("max_concurrent_orders", 30)),
+                min_notice_minutes=int(merged.get("min_notice_minutes", 10)),
+                order_cutoff_minutes=int(merged.get("order_cutoff_minutes", 5)),
+                kitchen_parallelism=int(merged.get("kitchen_parallelism", 3)),
+                max_items_per_order=max_items_per_order,
+            )
             return self._canteen_repo.upsert_lunch_slot_config(
                 tenant_id=tenant_id,
                 canteen_id=canteen_id,

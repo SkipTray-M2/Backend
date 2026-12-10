@@ -749,13 +749,20 @@ class CanteenScheduleView(BaseCanteenAdminAPIView):
         return Response(data, status=status.HTTP_200_OK)
 
     def put(self, request, canteen_id: str):
-        serializer = LunchSlotConfigSerializer(data=request.data)
+        return self._update(request, canteen_id, partial=False)
+
+    def patch(self, request, canteen_id: str):
+        return self._update(request, canteen_id, partial=True)
+
+    def _update(self, request, canteen_id: str, *, partial: bool):
+        serializer = LunchSlotConfigSerializer(data=request.data, partial=partial)
         serializer.is_valid(raise_exception=True)
         uc = build_use_cases()["update_canteen_schedule"]
         updated = uc.execute(
             tenant_id=request.tenant.id,
             canteen_id=_parse_uuid(canteen_id, "canteen_id"),
             payload=serializer.validated_data,
+            partial=partial,
         )
         return Response(updated, status=status.HTTP_200_OK)
 

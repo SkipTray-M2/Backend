@@ -72,6 +72,7 @@ def _create_tables() -> None:
             tenant_id {uuid_t} NOT NULL,
             canteen_id {uuid_t} NOT NULL,
             name TEXT NOT NULL,
+            short_description TEXT NULL,
             veg_non_veg TEXT NOT NULL DEFAULT 'VEG',
             is_sold_out BOOLEAN NOT NULL DEFAULT FALSE,
             price NUMERIC(10, 2) NOT NULL,

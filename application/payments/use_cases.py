@@ -13,6 +13,7 @@ from uuid import UUID, uuid4
 
 from application.canteens.consumer_use_cases import (
     config_entity_from_row,
+    enforce_canteen_max_order_items,
     verify_canteen_in_tenant,
 )
 from application.common.uow import UnitOfWork
@@ -33,7 +34,6 @@ from domain.common.exceptions import (
     NotFoundDomainException,
     ValidationDomainException,
 )
-from domain.orders.policies import MaxOrderItemsExceeded, ensure_max_order_items
 from domain.payments.entities import (
     PaymentStatus,
     calculate_gst_breakdown,
@@ -557,14 +557,6 @@ class CreatePaymentIntentUseCase:
                 aggregated_qty.get(entry.menu_item_id, 0) + entry.quantity
             )
 
-        try:
-            ensure_max_order_items(entry.quantity for entry in cmd.items)
-        except MaxOrderItemsExceeded as exc:
-            raise ValidationDomainException(
-                str(exc),
-                code="MAX_ITEMS_EXCEEDED",
-            ) from exc
-
         sorted_item_ids = sorted(aggregated_qty.keys(), key=lambda x: str(x))
         sorted_items = [(item_id, aggregated_qty[item_id]) for item_id in sorted_item_ids]
 
@@ -600,21 +592,6 @@ class CreatePaymentIntentUseCase:
                 verify_request_hash(existing["request_hash"], request_hash)
                 return _session_response(existing, is_replay=True)
 
-            # Expire any prior unexpired active hold for this (user, canteen) before
-            # checking slot capacity or reserving replacement stock, within the same UoW.
-            active_intents = self._intent_repo.get_active_intents_for_user_canteen(
-                user_id=cmd.user_id,
-                canteen_id=cmd.canteen_id,
-                now_utc=now_utc,
-                for_update=True,
-            )
-            for active_intent in active_intents:
-                self._intent_repo.expire_intent_and_release_stock(
-                    intent_id=active_intent["id"],
-                    now_utc=now_utc,
-                    target_status=INTENT_STATUS_EXPIRED,
-                )
-
             StrikePolicy.ensure_not_suspended(
                 strike_count=int(profile.get("strike_count", 0)),
                 suspended_until=profile.get("suspended_until"),
@@ -637,6 +614,25 @@ class CreatePaymentIntentUseCase:
                 for_update=True,
             )
             config = config_entity_from_row(config_row)
+            enforce_canteen_max_order_items(
+                (entry.quantity for entry in cmd.items),
+                config_row=config_row,
+            )
+
+            # Expire any prior unexpired active hold for this (user, canteen) before
+            # checking slot capacity or reserving replacement stock, within the same UoW.
+            active_intents = self._intent_repo.get_active_intents_for_user_canteen(
+                user_id=cmd.user_id,
+                canteen_id=cmd.canteen_id,
+                now_utc=now_utc,
+                for_update=True,
+            )
+            for active_intent in active_intents:
+                self._intent_repo.expire_intent_and_release_stock(
+                    intent_id=active_intent["id"],
+                    now_utc=now_utc,
+                    target_status=INTENT_STATUS_EXPIRED,
+                )
 
             _, target_date, slot_label = _parse_pickup_slot(
                 cmd.pickup_slot,
