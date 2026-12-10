@@ -726,3 +726,20 @@ class CanteenReviewRepository(Protocol):
     def get_review_for_update(self, *, review_id: UUID, tenant_id: UUID, canteen_id: UUID) -> Any | None: ...
 
     def save_reply(self, review: Any, *, admin_reply: str, replied_by: UUID, replied_at: Any) -> Any: ...
+
+
+class PaymentIntentRepository(Protocol):
+    def lock_expired_unpaid_intents(
+        self,
+        *,
+        now_utc: datetime,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]: ...
+
+    def mark_intent_expired(
+        self,
+        *,
+        intent_id: UUID,
+        cart_snapshot: dict[str, Any],
+        updated_at: datetime,
+    ) -> dict[str, Any]: ...

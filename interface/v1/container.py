@@ -83,6 +83,7 @@ from application.orders.request_otp import RequestCollectionOTPUseCase
 from application.orders.reset_otp import ResetOTPAttempts
 from application.orders.transition_status import TransitionOrderStatusUseCase
 from application.orders.verify_pickup import VerifyPickup
+from application.payments.release_expired_stock_holds import ReleaseExpiredStockHoldsUseCase
 from application.reviews.submit_review import SubmitItemReviewsUseCase
 from application.reviews.use_cases import (
     ListCanteenReviewsUseCase,
@@ -113,6 +114,7 @@ from infrastructure.persistence.repositories import (
     DjangoMenuRepository,
     DjangoNotificationRepository,
     DjangoOrderRepository,
+    DjangoPaymentIntentRepository,
     DjangoReviewRepository,
     DjangoTenantRepository,
 )
@@ -132,6 +134,7 @@ def build_use_cases(auth_gateway=None, push_gateway=None):
     favorite_repo = DjangoFavoriteRepository()
     review_repo = DjangoReviewRepository()
     notification_repo = DjangoNotificationRepository()
+    payment_intent_repo = DjangoPaymentIntentRepository()
 
     gateway = auth_gateway or SupabaseAdminClient()
     pusher = push_gateway or ExpoPushAdapter()
@@ -265,6 +268,12 @@ def build_use_cases(auth_gateway=None, push_gateway=None):
             DjangoUnitOfWork,
             order_repo,
             dispatch_notification,
+        ),
+        "release_expired_stock_holds": ReleaseExpiredStockHoldsUseCase(
+            DjangoUnitOfWork,
+            payment_intent_repo,
+            menu_repo,
+            inventory_repo,
         ),
     }
 
