@@ -22,6 +22,7 @@ from infrastructure.auth.permissions import (
     IsCanteenStaffOrAdmin,
     ResolveTenantPermission,
 )
+from infrastructure.persistence.repositories import fetch_orders_payment_details
 from interface.v1.container import build_dev4_use_cases
 from interface.v1.exceptions import v1_exception_handler
 
@@ -224,6 +225,9 @@ class VerifyPickupView(BaseHandoverAPIView):
         order_number, is_takeaway, pickup_time, customer_name, items = (
             _get_order_handover_details(result.order_id)
         )
+        payment_status, transaction_reference_number = fetch_orders_payment_details(
+            [result.order_id]
+        ).get(result.order_id, (None, None))
 
         return Response(
             {
@@ -233,6 +237,8 @@ class VerifyPickupView(BaseHandoverAPIView):
                 "pickup_time": pickup_time,
                 "customer_name": customer_name,
                 "items": items,
+                "payment_status": payment_status,
+                "transaction_reference_number": transaction_reference_number,
                 "status": result.status,
                 "collected_at": result.collected_at.isoformat()
                 if result.collected_at
@@ -284,6 +290,9 @@ class OverrideCollectionView(BaseHandoverAPIView):
         order_number, is_takeaway, pickup_time, customer_name, items = (
             _get_order_handover_details(result.order_id)
         )
+        payment_status, transaction_reference_number = fetch_orders_payment_details(
+            [result.order_id]
+        ).get(result.order_id, (None, None))
 
         return Response(
             {
@@ -293,6 +302,8 @@ class OverrideCollectionView(BaseHandoverAPIView):
                 "pickup_time": pickup_time,
                 "customer_name": customer_name,
                 "items": items,
+                "payment_status": payment_status,
+                "transaction_reference_number": transaction_reference_number,
                 "status": result.status,
                 "collected_at": result.collected_at.isoformat(),
                 "reason": result.reason,
