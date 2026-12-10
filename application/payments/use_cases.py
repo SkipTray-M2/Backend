@@ -1028,7 +1028,7 @@ class GetPaymentIntentStatusUseCase:
             }
 
         expires_at = _ensure_utc(intent["expires_at"])
-        if current_utc > expires_at:
+        if current_utc >= expires_at:
             with self._uow_factory():
                 expired = self._intent_repo.expire_intent_and_release_stock(
                     intent_id=intent_id,
@@ -1069,7 +1069,7 @@ class GetPaymentIntentStatusUseCase:
 
             post_gw_utc = _ensure_utc(now_utc or datetime.now(UTC))
             locked_expires_at = _ensure_utc(locked["expires_at"])
-            if post_gw_utc > locked_expires_at:
+            if post_gw_utc >= locked_expires_at:
                 expired = self._intent_repo.expire_intent_and_release_stock(
                     intent_id=intent_id,
                     now_utc=post_gw_utc,
