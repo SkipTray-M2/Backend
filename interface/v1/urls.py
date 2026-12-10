@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from django.http import JsonResponse
-from django.urls import re_path
+from django.urls import include, re_path
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 
@@ -158,6 +158,7 @@ urlpatterns = [
     re_path(r"^accounts/canteen-admins/?$", CanteenAdminListView.as_view(), name="canteen-admins-list"),
     re_path(r"^accounts/provision-canteen-admin/?$", ProvisionCanteenAdminView.as_view(), name="provision-canteen-admin"),
     re_path(r"^accounts/strikes/?$", StudentStrikeListView.as_view(), name="accounts-strikes"),
+    re_path(r"^payments/", include("interface.v1.payments.urls")),
     re_path(rf"^accounts/{_USER_UUID}/reset-strikes/?$", ResetStudentStrikesView.as_view(), name="reset-strikes"),
     re_path(r"^tenants/current/settings/?$", CurrentTenantSettingsView.as_view(), name="current-tenant-settings"),
     re_path(r"^canteens/?$", CanteenListCreateView.as_view(), name="canteens-list-create"),

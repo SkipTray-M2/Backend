@@ -96,7 +96,8 @@ def _build_dev4_ddl(is_postgres: bool) -> list[str]:
             tenant_id {uuid_type} NULL,
             canteen_id {uuid_type} NULL,
             avatar_url TEXT NULL,
-            must_change_password BOOLEAN NOT NULL DEFAULT FALSE
+            must_change_password BOOLEAN NOT NULL DEFAULT FALSE,
+            phone TEXT NULL
         )
         """,
         f"""

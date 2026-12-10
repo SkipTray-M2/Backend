@@ -140,6 +140,24 @@ class SuperAdminControlPlanePRD5BTests(APITestCase):
     def _auth(self, token: str) -> None:
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
 
+    def test_accounts_me_patch_persists_and_returns_profile_phone(self) -> None:
+        self._auth(self.super_token)
+        patch_response = self.client.patch(
+            "/api/v1/accounts/me/",
+            {"phone": "+14155550123"},
+            format="json",
+        )
+        self.assertEqual(patch_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(patch_response.json()["phone"], "+14155550123")
+
+        get_response = self.client.get("/api/v1/accounts/me/")
+        self.assertEqual(get_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(get_response.json()["phone"], "+14155550123")
+        self.assertEqual(
+            PublicProfile.objects.get(id=self.super_admin_id).phone,
+            "+14155550123",
+        )
+
     def test_super_admin_rbac_and_password_gate_across_roles(self) -> None:
         # Unauthenticated -> 401
         unauth = self.client.get("/api/v1/super-admin/tenants")

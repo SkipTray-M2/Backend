@@ -15,6 +15,7 @@ from rest_framework import status
 from rest_framework.test import APITestCase
 
 from domain.payments.entities import PaymentProvider, PaymentStatus
+from application.orders.consumer_use_cases import PlaceOrderUseCase
 from infrastructure.persistence.models import (
     PublicCanteen,
     PublicCanteenOrder,
@@ -117,6 +118,10 @@ class PaidCanteenGuardAndLedgerApiTests(APITestCase):
                     request_hash TEXT NOT NULL,
                     cart_snapshot TEXT NOT NULL,
                     pickup_slot TIMESTAMP NOT NULL,
+                    subtotal_paise INTEGER NOT NULL DEFAULT 0,
+                    gst_rate_percent DECIMAL NOT NULL DEFAULT 0,
+                    gst_amount_paise INTEGER NOT NULL DEFAULT 0,
+                    is_tax_inclusive BOOLEAN NOT NULL DEFAULT TRUE,
                     amount_paise INTEGER NOT NULL,
                     currency TEXT NOT NULL,
                     provider TEXT NOT NULL,
@@ -338,6 +343,55 @@ class PaidCanteenGuardAndLedgerApiTests(APITestCase):
         self.assertEqual(resp_initiated.json()["code"], "PAYMENT_REQUIRED")
         mock_uc.assert_not_called()
         self.assertEqual(PublicCanteenOrder.objects.count(), 0)
+
+    def test_order_api_rejects_six_total_units(self) -> None:
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {self.student_token}")
+        items = [
+            {"menu_item_id": str(uuid.uuid4()), "quantity": 3},
+            {"menu_item_id": str(uuid.uuid4()), "quantity": 3},
+        ]
+        use_case = PlaceOrderUseCase(
+            MagicMock(),
+            MagicMock(),
+            MagicMock(),
+            MagicMock(),
+            MagicMock(),
+            MagicMock(),
+            MagicMock(),
+            MagicMock(),
+        )
+        with patch(
+            "interface.v1.orders.views.build_use_cases",
+            return_value={"place_order": use_case},
+        ):
+            response = self.client.post(
+                "/api/v1/orders/",
+                self._order_payload(self.free_canteen.id, items=items),
+                format="json",
+            )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["code"], "MAX_ITEMS_EXCEEDED")
+
+    def test_payment_intent_api_rejects_six_total_units(self) -> None:
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {self.student_token}")
+        payload = {
+            "canteen_id": str(self.paid_canteen.id),
+            "pickup_slot": (datetime.now(timezone.utc) + timedelta(minutes=45)).isoformat(),
+            "items": [
+                {"menu_item_id": str(uuid.uuid4()), "quantity": 3},
+                {"menu_item_id": str(uuid.uuid4()), "quantity": 3},
+            ],
+        }
+        response = self.client.post(
+            "/api/v1/payments/intents/",
+            payload,
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="over-limit-payment",
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["code"], "MAX_ITEMS_EXCEEDED")
 
     def test_paid_canteen_allows_order_with_confirmed_intent(self) -> None:
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {self.student_token}")

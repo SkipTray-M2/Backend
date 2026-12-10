@@ -44,6 +44,7 @@ from domain.orders.otp import (
     create_otp_challenge,
     ensure_otp_request_allowed,
 )
+from domain.orders.policies import MAX_ORDER_ITEMS
 from domain.orders.state_machine import ensure_consumer_can_cancel
 
 
@@ -110,6 +111,12 @@ class PlaceOrderUseCase:
             if entry.quantity <= 0:
                 raise ValidationDomainException("Item quantity must be >= 1.", code="INVALID_QUANTITY")
             aggregated_qty[entry.menu_item_id] = aggregated_qty.get(entry.menu_item_id, 0) + entry.quantity
+
+        if sum(aggregated_qty.values()) > MAX_ORDER_ITEMS:
+            raise ValidationDomainException(
+                f"An order cannot contain more than {MAX_ORDER_ITEMS} items.",
+                code="MAX_ITEMS_EXCEEDED",
+            )
 
         sorted_item_ids = sorted(aggregated_qty.keys(), key=lambda x: str(x))
         idem_uuid = _normalize_idempotency_uuid(cmd.idempotency_key)

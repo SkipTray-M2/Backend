@@ -66,3 +66,9 @@ All backend modules must follow the 4-layer Clean Architecture layout already us
    ```
 
 > **Reference:** Previous non-Clean-Architecture implementations are archived on branch `legacy/archive-modules` for domain/business-rule reference.
+
+## Consumer Payment Checkout
+
+- Save a checkout phone number with `PATCH /api/v1/accounts/me/` using `{"phone": "+14155550123"}`. The authenticated profile response includes the saved phone.
+- Create a Zoho payment session with `POST /api/v1/payments/intents/`, an authenticated consumer token, and an `Idempotency-Key` header. The JSON body contains `canteen_id`, `pickup_slot` (an ISO timestamp or local `HH:MM`), and `items` (`menu_item_id` plus `quantity`). The sum of item quantities may not exceed five. Replays return the original session.
+- Configure Zoho OAuth with `ZOHO_PAY_CLIENT_ID`, `ZOHO_PAY_CLIENT_SECRET`, `ZOHO_PAY_REFRESH_TOKEN`, and `ZOHO_PAY_ACCOUNT_ID`; the API and OAuth URLs default to Zoho India endpoints and can be overridden with `ZOHO_PAY_BASE_URL` and `ZOHO_PAY_OAUTH_URL`.

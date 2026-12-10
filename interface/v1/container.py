@@ -15,6 +15,7 @@ from application.accounts.reset_strikes import (
     ListStudentStrikesUseCase,
     ResetStudentStrikesUseCase,
 )
+from application.accounts.update_profile_phone import UpdateProfilePhoneUseCase
 from application.accounts.use_cases import (
     ListCanteenStaffUseCase,
     ListUniAdminsUseCase,
@@ -64,6 +65,7 @@ from application.inventory.use_cases import (
     RecordStockMovementUseCase,
 )
 from application.notifications.dispatch_push import DispatchOrderNotification
+from application.payments.create_intent import CreatePaymentIntentUseCase
 from application.orders.admin_use_cases import MarkOrderNoShowUseCase
 from application.orders.batch_prepare import BatchPrepareOrders
 from application.orders.broadcast_delay import BroadcastPrepDelayAlert
@@ -100,6 +102,8 @@ from application.tenants.use_cases import (
     UpdateTenantUseCase,
 )
 from infrastructure.notifications.expo_push_adapter import ExpoPushAdapter
+from infrastructure.payments.gateways import ZohoPaymentsAdapter
+from infrastructure.payments.repositories import DjangoPaymentIntentCreationRepository
 from infrastructure.persistence.handover_repositories import (
     DjangoMenuItemQuickMenuRepository,
     DjangoOrderHandoverRepository,
@@ -193,6 +197,7 @@ def build_use_cases(auth_gateway=None, push_gateway=None):
             audit_repo,
             gateway,
         ),
+        "update_profile_phone": UpdateProfilePhoneUseCase(account_repo),
         "uni_list_canteen_admins": ListCanteenAdminsUseCase(account_repo),
         "uni_provision_canteen_admin": ProvisionCanteenAdminUseCase(
             DjangoUnitOfWork,
@@ -285,5 +290,14 @@ def build_dev4_use_cases(otp_secret_key: str | bytes | None = None):
         "reset_otp": ResetOTPAttempts(DjangoUnitOfWork, handover_repo),
         "override_collection": ManualCollectionOverride(
             DjangoUnitOfWork, handover_repo
+        ),
+    }
+
+
+def build_payment_use_cases():
+    return {
+        "create_payment_intent": CreatePaymentIntentUseCase(
+            DjangoPaymentIntentCreationRepository(),
+            ZohoPaymentsAdapter(),
         ),
     }

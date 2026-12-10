@@ -12,7 +12,10 @@ from application.accounts.reset_strikes import ResetStudentStrikesCommand
 from application.tenants.resolve_tenant import IGNORED_SUBDOMAINS, verify_tenant_access
 from domain.accounts.policies import SUPER_ADMIN_ROLE
 from domain.common.exceptions import ForbiddenDomainException
-from infrastructure.persistence.repositories import DjangoTenantRepository
+from infrastructure.persistence.repositories import (
+    DjangoAccountRepository,
+    DjangoTenantRepository,
+)
 from interface.api.v1.uni_admin.base import (
     BaseAuthenticatedV1APIView,
     BaseUniAdminAPIView,
@@ -23,6 +26,7 @@ from interface.api.v1.uni_admin.serializers import (
     MeSerializer,
     ProvisionCanteenAdminSerializer,
     ResetStudentStrikesSerializer,
+    UpdateProfilePhoneSerializer,
 )
 from interface.v1.container import build_use_cases
 from interface.v1.views import (
@@ -48,8 +52,24 @@ class AccountMeView(BaseAuthenticatedV1APIView):
             tenant_data = DjangoTenantRepository().get_by_id(user.tenant_id)
             if tenant_data is None:
                 raise ForbiddenDomainException("Tenant not found.")
-        payload = MeSerializer({"user": user, "tenant_data": tenant_data}).data
+        profile_data = DjangoAccountRepository().get_profile(user.id)
+        payload = MeSerializer(
+            {
+                "user": user,
+                "tenant_data": tenant_data,
+                "profile_data": profile_data,
+            }
+        ).data
         return Response(payload, status=status.HTTP_200_OK)
+
+    def patch(self, request):
+        serializer = UpdateProfilePhoneSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        profile = build_use_cases()["update_profile_phone"].execute(
+            user_id=request.user.id,
+            phone=serializer.validated_data["phone"],
+        )
+        return Response({"phone": profile["phone"]}, status=status.HTTP_200_OK)
 
 
 class CompletePasswordSetupView(BaseAuthenticatedV1APIView):

@@ -25,7 +25,11 @@ from domain.canteens.entities import (
     resolve_effective_special,
 )
 from domain.canteens.scheduling import IST, LunchSlotConfigEntity
-from domain.common.exceptions import ConflictDomainException, SlugExistsException
+from domain.common.exceptions import (
+    ConflictDomainException,
+    NotFoundDomainException,
+    SlugExistsException,
+)
 from domain.orders.state_machine import HISTORY_ORDER_STATUSES
 from domain.tenants.entities import (
     ACTIVE_ORDER_STATUSES,
@@ -536,7 +540,14 @@ class DjangoAccountRepository:
             "tenant_id": p.tenant_id,
             "canteen_id": p.canteen_id,
             "must_change_password": p.must_change_password,
+            "phone": p.phone,
         }
+
+    def update_profile_phone(self, *, user_id: UUID, phone: str) -> dict[str, Any]:
+        updated = PublicProfile.objects.filter(id=user_id).update(phone=phone)
+        if not updated:
+            raise NotFoundDomainException("Profile not found.", code="PROFILE_NOT_FOUND")
+        return self.get_profile(user_id)  # type: ignore[return-value]
 
     def update_profile_strikes(
         self,

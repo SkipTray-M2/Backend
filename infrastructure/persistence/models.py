@@ -50,6 +50,7 @@ class PublicProfile(models.Model):
     canteen_id = models.UUIDField(null=True, blank=True)
     avatar_url = models.TextField(null=True, blank=True)
     must_change_password = models.BooleanField(default=False)
+    phone = models.CharField(max_length=32, null=True, blank=True)
 
     class Meta:
         managed = False

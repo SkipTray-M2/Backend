@@ -31,6 +31,9 @@ class MeSerializer(serializers.Serializer):
             "canteen_id": str(user.canteen_id) if getattr(user, "canteen_id", None) else None,
             "must_change_password": user.must_change_password,
         }
+        profile_data = instance.get("profile_data") if isinstance(instance, dict) else None
+        if profile_data is not None:
+            payload["phone"] = profile_data.get("phone")
         if tenant_data is not None:
             payload["tenant"] = tenant_data
         return payload
@@ -38,6 +41,10 @@ class MeSerializer(serializers.Serializer):
 
 class CompletePasswordSetupSerializer(serializers.Serializer):
     new_password = serializers.CharField(min_length=8, write_only=True)
+
+
+class UpdateProfilePhoneSerializer(serializers.Serializer):
+    phone = serializers.CharField(max_length=32, allow_blank=False)
 
 
 class UpdateUniTenantSettingsSerializer(serializers.Serializer):
