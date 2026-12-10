@@ -474,3 +474,20 @@ class PaidCanteenGuardAndLedgerApiTests(APITestCase):
             f"/api/v1/payments/intents?canteen_id={self.free_canteen.id}"
         )
         self.assertEqual(cross_canteen_resp.status_code, status.HTTP_403_FORBIDDEN)
+
+
+@override_settings(
+    ROOT_URLCONF="config.urls",
+    SUPABASE_JWT_SECRET=TEST_JWT_SECRET,
+    SUPABASE_URL="",
+    SECURE_SSL_REDIRECT=False,
+)
+class LiveOrderRoutingPaymentGuardTests(PaidCanteenGuardAndLedgerApiTests):
+    """Verify live POST /api/v1/orders/ routing enforces the 402 payment guard."""
+
+    def test_live_orders_url_resolves_guarded_order_place_view(self) -> None:
+        from django.urls import resolve
+
+        match = resolve("/api/v1/orders/")
+        self.assertIs(match.func.view_class, OrderPlaceView)
+

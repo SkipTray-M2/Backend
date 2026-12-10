@@ -47,6 +47,7 @@ from interface.v1.orders.handover_views import (
     ResetOTPView,
     VerifyPickupView,
 )
+from interface.v1.orders.views import OrderPlaceView
 from interface.v1.views import (
     ActiveOrdersView,
     CancelOrderView,
@@ -63,7 +64,6 @@ from interface.v1.views import (
     CanteenTaxConfigView,
     MarkOrderNoShowView,
     OrderHistoryView,
-    OrderPlaceView,
     PlatformMetricsView,
     ProvisionCanteenStaffView,
     ProvisioningAuditLogView,
