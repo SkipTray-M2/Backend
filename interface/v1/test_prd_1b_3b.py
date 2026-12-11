@@ -552,6 +552,7 @@ class ConsumerAndCanteenAdminAPITests(APITestCase):
             patch("application.canteens.consumer_use_cases.datetime") as mock_c_dt,
             patch("application.orders.consumer_use_cases.datetime") as mock_o_dt,
             patch("interface.v1.views.build_use_cases") as mock_build,
+            patch("interface.v1.orders.views.build_use_cases") as mock_orders_build,
         ):
             mock_c_dt.now.return_value = fixed_ist
             mock_c_dt.combine = datetime.combine
@@ -561,6 +562,7 @@ class ConsumerAndCanteenAdminAPITests(APITestCase):
             from interface.v1.container import build_use_cases as real_build
 
             mock_build.side_effect = lambda **kw: real_build(push_gateway=fake_push, **kw)
+            mock_orders_build.side_effect = lambda **kw: real_build(push_gateway=fake_push, **kw)
 
             # Slots & Queue
             r_slots = self.client.get(
