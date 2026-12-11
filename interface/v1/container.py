@@ -11,6 +11,10 @@ from application.accounts.provision_canteen_admin import (
     ListCanteenAdminsUseCase,
     ProvisionCanteenAdminUseCase,
 )
+from application.accounts.provision_students_csv import (
+    BulkImportStudentsUseCase,
+    GetStudentProvisioningTemplateUseCase,
+)
 from application.accounts.reset_strikes import (
     ListStudentStrikesUseCase,
     ResetStudentStrikesUseCase,
@@ -33,6 +37,7 @@ from application.canteens.create_canteen import (
     ListCanteensUseCase,
 )
 from application.canteens.delete_canteen import DeleteCanteenUseCase
+from application.canteens.update_canteen import UpdateCanteenUseCase
 from application.tenants.resolve_tenant import ResolveTenantUseCase
 from application.tenants.update_settings import UpdateTenantSettingsUseCase as UniUpdateTenantSettingsUseCase
 from application.canteens.admin_use_cases import (
@@ -82,6 +87,7 @@ from application.orders.request_otp import RequestCollectionOTPUseCase
 from application.orders.reset_otp import ResetOTPAttempts
 from application.orders.transition_status import TransitionOrderStatusUseCase
 from application.orders.verify_pickup import VerifyPickup
+from application.payments.release_expired_stock_holds import ReleaseExpiredStockHoldsUseCase
 from application.reviews.submit_review import SubmitItemReviewsUseCase
 from application.reviews.use_cases import (
     ListCanteenReviewsUseCase,
@@ -90,6 +96,8 @@ from application.reviews.use_cases import (
 from application.tenants.use_cases import (
     CreateTenantUseCase,
     DeleteTenantCascadeUseCase,
+    ListAuthOrphanAuditsUseCase,
+    RetryAuthOrphanCleanupUseCase,
     GetPlatformMetricsUseCase,
     GetPlatformOverviewUseCase,
     GetTenantDetailUseCase,
@@ -112,7 +120,9 @@ from infrastructure.persistence.repositories import (
     DjangoMenuRepository,
     DjangoNotificationRepository,
     DjangoOrderRepository,
+    DjangoPaymentIntentRepository,
     DjangoReviewRepository,
+    DjangoAuthOrphanAuditRepository,
     DjangoTenantRepository,
 )
 from infrastructure.persistence.uow import DjangoUnitOfWork
@@ -121,6 +131,7 @@ from infrastructure.supabase.client import SupabaseAdminClient
 
 def build_use_cases(auth_gateway=None, push_gateway=None):
     tenant_repo = DjangoTenantRepository()
+    auth_orphan_repo = DjangoAuthOrphanAuditRepository()
     canteen_repo = DjangoCanteenRepository()
     account_repo = DjangoAccountRepository()
     audit_repo = DjangoAuditLogRepository()
@@ -131,6 +142,7 @@ def build_use_cases(auth_gateway=None, push_gateway=None):
     favorite_repo = DjangoFavoriteRepository()
     review_repo = DjangoReviewRepository()
     notification_repo = DjangoNotificationRepository()
+    payment_intent_repo = DjangoPaymentIntentRepository()
 
     gateway = auth_gateway or SupabaseAdminClient()
     pusher = push_gateway or ExpoPushAdapter()
@@ -163,7 +175,18 @@ def build_use_cases(auth_gateway=None, push_gateway=None):
         "update_tenant": UpdateTenantUseCase(DjangoUnitOfWork, tenant_repo, audit_repo, gateway),
         "update_tenant_settings": UpdateTenantSettingsUseCase(DjangoUnitOfWork, tenant_repo, audit_repo),
         "toggle_tenant_status": ToggleTenantStatusUseCase(DjangoUnitOfWork, tenant_repo, audit_repo, gateway),
-        "delete_tenant_cascade": DeleteTenantCascadeUseCase(DjangoUnitOfWork, tenant_repo, gateway),
+        "delete_tenant_cascade": DeleteTenantCascadeUseCase(
+            DjangoUnitOfWork,
+            tenant_repo,
+            gateway,
+            auth_orphan_repo,
+        ),
+        "list_auth_orphans": ListAuthOrphanAuditsUseCase(auth_orphan_repo),
+        "retry_auth_orphan": RetryAuthOrphanCleanupUseCase(
+            DjangoUnitOfWork,
+            auth_orphan_repo,
+            gateway,
+        ),
         "list_uni_admins": ListUniAdminsUseCase(account_repo, tenant_repo=tenant_repo),
         "provision_uni_admin": ProvisionTenantAdminUseCase(
             DjangoUnitOfWork,
@@ -184,7 +207,8 @@ def build_use_cases(auth_gateway=None, push_gateway=None):
         ),
         "uni_list_canteens": ListCanteensUseCase(canteen_repo),
         "uni_create_canteen": CreateCanteenUseCase(DjangoUnitOfWork, canteen_repo, audit_repo),
-        "uni_delete_canteen": DeleteCanteenUseCase(DjangoUnitOfWork, canteen_repo, audit_repo),
+        "uni_update_canteen": UpdateCanteenUseCase(DjangoUnitOfWork, canteen_repo, audit_repo),
+        "uni_delete_canteen": DeleteCanteenUseCase(DjangoUnitOfWork, canteen_repo, audit_repo, gateway),
         "uni_complete_password_setup": CompleteFirstLoginPasswordSetupUseCase(
             DjangoUnitOfWork,
             account_repo,
@@ -195,6 +219,14 @@ def build_use_cases(auth_gateway=None, push_gateway=None):
         "uni_provision_canteen_admin": ProvisionCanteenAdminUseCase(
             DjangoUnitOfWork,
             canteen_repo,
+            account_repo,
+            audit_repo,
+            gateway,
+        ),
+        "uni_student_provisioning_template": GetStudentProvisioningTemplateUseCase(),
+        "uni_bulk_import_students": BulkImportStudentsUseCase(
+            DjangoUnitOfWork,
+            tenant_repo,
             account_repo,
             audit_repo,
             gateway,
@@ -263,6 +295,12 @@ def build_use_cases(auth_gateway=None, push_gateway=None):
             DjangoUnitOfWork,
             order_repo,
             dispatch_notification,
+        ),
+        "release_expired_stock_holds": ReleaseExpiredStockHoldsUseCase(
+            DjangoUnitOfWork,
+            payment_intent_repo,
+            menu_repo,
+            inventory_repo,
         ),
     }
 

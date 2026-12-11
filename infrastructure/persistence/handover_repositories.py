@@ -131,6 +131,24 @@ class DjangoOrderHandoverRepository:
         )
         return _to_challenge_snapshot(row) if row is not None else None
 
+    def list_ready_challenges_for_canteen(
+        self, *, canteen_id: UUID, tenant_id: UUID
+    ) -> list[OtpChallengeSnapshot]:
+        ready_order_ids = PublicHandoverOrder.objects.filter(
+            canteen_id=canteen_id,
+            tenant_id=tenant_id,
+            status="READY",
+        ).values_list("id", flat=True)
+        rows = PublicOrderOtpChallenge.objects.filter(
+            order_id__in=ready_order_ids,
+            status="ACTIVE",
+        ).order_by("-created_at")
+        latest_by_order: dict[UUID, OtpChallengeSnapshot] = {}
+        for row in rows:
+            if row.order_id not in latest_by_order:
+                latest_by_order[row.order_id] = _to_challenge_snapshot(row)
+        return list(latest_by_order.values())
+
     def mark_order_collected(
         self,
         order_id: UUID,

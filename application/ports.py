@@ -74,7 +74,13 @@ class CanteenRepository(Protocol):
 
     def get_by_id(self, canteen_id: UUID, *, for_update: bool = False) -> dict[str, Any] | None: ...
 
-    def name_exists(self, *, tenant_id: UUID, name: str) -> bool: ...
+    def name_exists(
+        self,
+        *,
+        tenant_id: UUID,
+        name: str,
+        exclude_canteen_id: UUID | None = None,
+    ) -> bool: ...
 
     def create_canteen_with_defaults(
         self,
@@ -84,7 +90,18 @@ class CanteenRepository(Protocol):
         code: str | None = None,
     ) -> dict[str, Any]: ...
 
+    def update_canteen(
+        self,
+        *,
+        canteen_id: UUID,
+        name: str | None = None,
+        code: str | None = None,
+        is_active: bool | None = None,
+    ) -> dict[str, Any]: ...
+
     def count_active_orders(self, canteen_id: UUID) -> int: ...
+
+    def list_canteen_user_ids(self, canteen_id: UUID) -> list[UUID]: ...
 
     def delete_canteen(self, canteen_id: UUID) -> None: ...
 
@@ -157,6 +174,19 @@ class AccountRepository(Protocol):
         id_number: str | None,
         tenant_id: UUID,
         canteen_id: UUID,
+    ) -> dict[str, Any]: ...
+
+    def list_student_id_numbers(self, *, tenant_id: UUID) -> set[str]: ...
+
+    def create_student_profile(
+        self,
+        *,
+        user_id: UUID,
+        name: str,
+        tenant_id: UUID,
+        id_number: str | None = None,
+        department: str | None = None,
+        phone_number: str | None = None,
     ) -> dict[str, Any]: ...
 
     def complete_password_setup(self, *, user_id: UUID) -> None: ...
@@ -239,6 +269,8 @@ class AuditLogRepository(Protocol):
         student_id: UUID | None,
         page: int,
         page_size: int,
+        query: str | None = None,
+        action: str | None = None,
     ) -> dict[str, Any]: ...
 
     def list_security_logs(
@@ -302,9 +334,16 @@ class MenuRepository(Protocol):
         canteen_id: UUID,
         item_id: UUID,
         updates: dict[str, Any],
+        tenant_id: UUID | None = None,
     ) -> dict[str, Any] | None: ...
 
-    def delete_menu_item(self, *, canteen_id: UUID, item_id: UUID) -> bool: ...
+    def delete_menu_item(
+        self,
+        *,
+        canteen_id: UUID,
+        item_id: UUID,
+        tenant_id: UUID | None = None,
+    ) -> bool: ...
 
     def sync_sold_out_for_product(self, *, product_id: UUID, is_sold_out: bool) -> None: ...
 
@@ -334,6 +373,7 @@ class InventoryRepository(Protocol):
         quantity: int,
         notes: str,
         created_by: UUID,
+        reference_id: UUID | None = None,
     ) -> dict[str, Any]: ...
 
     def list_ledger(
@@ -443,6 +483,7 @@ class OrderRepository(Protocol):
         total_tax_amount: Decimal,
         total_amount: Decimal,
         items: list[dict[str, Any]],
+        payment_id: UUID | None = None,
     ) -> dict[str, Any]: ...
 
     def update_order_status(
@@ -705,3 +746,60 @@ class CanteenReviewRepository(Protocol):
     def get_review_for_update(self, *, review_id: UUID, tenant_id: UUID, canteen_id: UUID) -> Any | None: ...
 
     def save_reply(self, review: Any, *, admin_reply: str, replied_by: UUID, replied_at: Any) -> Any: ...
+
+
+class PaymentIntentRepository(Protocol):
+    def lock_expired_unpaid_intents(
+        self,
+        *,
+        now_utc: datetime,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]: ...
+
+    def mark_intent_expired(
+        self,
+        *,
+        intent_id: UUID,
+        cart_snapshot: dict[str, Any],
+        updated_at: datetime,
+    ) -> dict[str, Any]: ...
+
+
+class AuthOrphanAuditRepository(Protocol):
+    def record_orphan(
+        self,
+        *,
+        auth_user_id: UUID,
+        tenant_id: UUID,
+        operation: str,
+        failure_reason: str,
+        attempted_at: datetime,
+    ) -> dict[str, Any]: ...
+
+    def list_orphans(
+        self,
+        *,
+        tenant_id: UUID | None = None,
+        status: str | None = None,
+        page: int = 1,
+        page_size: int = 25,
+    ) -> dict[str, Any]: ...
+
+    def get_for_update(self, orphan_id: UUID) -> dict[str, Any] | None: ...
+
+    def claim_for_retry(self, orphan_id: UUID) -> dict[str, Any]: ...
+
+    def mark_resolved(
+        self,
+        *,
+        orphan_id: UUID,
+        resolved_at: datetime,
+    ) -> dict[str, Any]: ...
+
+    def mark_retry_failed(
+        self,
+        *,
+        orphan_id: UUID,
+        failure_reason: str,
+        attempted_at: datetime,
+    ) -> dict[str, Any]: ...

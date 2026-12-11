@@ -42,7 +42,7 @@ class CompletePasswordSetupSerializer(serializers.Serializer):
 
 class UpdateUniTenantSettingsSerializer(serializers.Serializer):
     display_name = serializers.CharField(max_length=120)
-    logo_url = serializers.CharField(required=False, allow_blank=True, default="")
+    logo_url = serializers.CharField(required=False, allow_blank=True, allow_null=True, default="")
     primary_color = serializers.CharField(required=False, default="#1B365D")
     timezone = serializers.CharField(required=False, default="Asia/Kolkata")
 
@@ -52,10 +52,30 @@ class CreateCanteenSerializer(serializers.Serializer):
     code = serializers.CharField(max_length=32, required=False, allow_blank=True, default="")
 
 
+class UpdateCanteenSerializer(serializers.Serializer):
+    name = serializers.CharField(max_length=150, required=False)
+    code = serializers.CharField(max_length=32, required=False, allow_blank=True, allow_null=True)
+    is_active = serializers.BooleanField(required=False)
+
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        if not attrs:
+            raise serializers.ValidationError("Provide at least one canteen field to update.")
+        if "code" in attrs and attrs["code"] is None:
+            attrs["code"] = ""
+        return attrs
+
+
 class ProvisionCanteenAdminSerializer(serializers.Serializer):
     name = serializers.CharField(max_length=150)
     email = serializers.EmailField(max_length=254)
-    password = serializers.CharField(min_length=8, write_only=True)
+    password = serializers.CharField(
+        min_length=8,
+        write_only=True,
+        required=False,
+        allow_blank=True,
+        allow_null=True,
+        default=None,
+    )
     canteen_id = serializers.UUIDField()
 
 

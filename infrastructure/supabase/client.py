@@ -117,8 +117,14 @@ class SupabaseAdminClient:
         try:
             with urllib_request.urlopen(req, timeout=10):
                 return
+        except urllib_error.HTTPError as exc:
+            if exc.code == 404:
+                return
+            logger.warning("Supabase Admin delete_user failed for %s with HTTP %s", user_id, exc.code)
+            raise UpstreamAuthException("Failed to delete user in Supabase Auth.") from exc
         except Exception as exc:
             logger.warning("Supabase Admin delete_user failed for %s: %s", user_id, type(exc).__name__)
+            raise UpstreamAuthException("Failed to delete user in Supabase Auth.") from exc
 
     def revoke_sessions_for_users(self, user_ids: list[UUID]) -> None:
         """Delete active refresh tokens and sessions in Supabase auth schema on PostgreSQL."""

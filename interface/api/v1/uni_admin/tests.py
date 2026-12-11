@@ -71,6 +71,7 @@ def _uni_ddl_statements(is_postgres: bool) -> list[str]:
             max_concurrent_orders INTEGER NULL DEFAULT 15,
             order_cutoff_minutes INTEGER NULL DEFAULT 15,
             kitchen_parallelism INTEGER NOT NULL DEFAULT 3,
+            max_items_per_order INTEGER NOT NULL DEFAULT 5,
             slot_mode TEXT NOT NULL DEFAULT 'FIXED',
             created_at {dt_type} NOT NULL,
             updated_at {dt_type} NOT NULL
@@ -295,6 +296,34 @@ class UniversityGovernancePRD4BTests(APITestCase):
             tenant_id=self.tenant.id,
             canteen_id=canteen_id,
         )
+        staff_id = uuid.uuid4()
+        PublicProfile.objects.create(
+            id=staff_id,
+            name="Counter Staff",
+            role="STAFF",
+            tenant_id=self.tenant.id,
+            canteen_id=canteen_id,
+        )
+        unrelated_staff_id = uuid.uuid4()
+        PublicProfile.objects.create(
+            id=unrelated_staff_id,
+            name="Other Canteen Staff",
+            role="STAFF",
+            tenant_id=self.tenant.id,
+            canteen_id=uuid.uuid4(),
+        )
+        staff_prov_log_id = uuid.uuid4()
+        PublicAdminProvisioningAuditLog.objects.create(
+            id=staff_prov_log_id,
+            tenant_id=self.tenant.id,
+            actor_id=canteen_admin_id,
+            target_user_id=staff_id,
+            canteen_id=canteen_id,
+            action="STAFF_PROVISIONED",
+            target_role="STAFF",
+            metadata={"staff_name": "Counter Staff"},
+            created_at=datetime.now(dt_timezone.utc),
+        )
         ca_token = _make_jwt(canteen_admin_id, "mgr@anna.edu")
         PublicOrder.objects.filter(id=order_id).update(status="COLLECTED")
 
@@ -306,13 +335,26 @@ class UniversityGovernancePRD4BTests(APITestCase):
         self.assertEqual(blocked_item_del.status_code, status.HTTP_409_CONFLICT)
         self.assertEqual(blocked_item_del.data["code"], "MENU_ITEM_IN_USE")
 
-        ok_del = self.client.delete(
-            f"/api/v1/canteens/{canteen_id}",
-            **self._auth(self.uni_token),
-        )
+        with patch("infrastructure.supabase.client.SupabaseAdminClient.delete_user") as mock_del_user:
+            ok_del = self.client.delete(
+                f"/api/v1/canteens/{canteen_id}",
+                **self._auth(self.uni_token),
+            )
         self.assertEqual(ok_del.status_code, status.HTTP_204_NO_CONTENT)
         self.assertFalse(PublicCanteen.objects.filter(id=canteen_id).exists())
         self.assertFalse(PublicMenuItem.objects.filter(id=menu_item.id).exists())
+        self.assertFalse(PublicProfile.objects.filter(id=canteen_admin_id).exists())
+        self.assertFalse(PublicProfile.objects.filter(id=staff_id).exists())
+        self.assertTrue(PublicProfile.objects.filter(id=unrelated_staff_id).exists())
+        self.assertTrue(PublicProfile.objects.filter(id=self.student_id).exists())
+        self.assertEqual(
+            {call.args[0] for call in mock_del_user.call_args_list},
+            {canteen_admin_id, staff_id},
+        )
+        preserved_log = PublicAdminProvisioningAuditLog.objects.get(id=staff_prov_log_id)
+        self.assertIsNone(preserved_log.actor_id)
+        self.assertIsNone(preserved_log.target_user_id)
+        self.assertIsNone(preserved_log.canteen_id)
 
     def test_first_login_password_setup_and_provision_canteen_admin(self):
         # Set must_change_password=True on uni_admin
@@ -478,3 +520,74 @@ class UniversityGovernancePRD4BTests(APITestCase):
         sec_audit = self.client.get("/api/v1/audit/security", **self._auth(self.uni_token))
         self.assertEqual(sec_audit.status_code, status.HTTP_200_OK)
         self.assertEqual(sec_audit.data["count"], 1)
+
+    def test_canteen_update_and_enriched_list_with_cross_tenant_guard(self):
+        c1 = PublicCanteen.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant.id,
+            name="North Canteen",
+            code="NC-01",
+            is_active=True,
+        )
+        c2 = PublicCanteen.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant.id,
+            name="South Canteen",
+            code="SC-01",
+            is_active=True,
+        )
+        foreign_canteen = PublicCanteen.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.other_tenant.id,
+            name="Foreign Canteen",
+            code="FC-01",
+            is_active=True,
+        )
+        cadmin_id = uuid.uuid4()
+        PublicProfile.objects.create(
+            id=cadmin_id,
+            name="North Canteen Admin",
+            role="CANTEEN_ADMIN",
+            tenant_id=self.tenant.id,
+            canteen_id=c1.id,
+            must_change_password=False,
+        )
+
+        # GET /api/v1/canteens/ returns assigned_canteen_admin and active_orders_count
+        list_resp = self.client.get("/api/v1/canteens/", **self._auth(self.uni_token))
+        self.assertEqual(list_resp.status_code, status.HTTP_200_OK)
+        north_row = next(r for r in list_resp.data["results"] if str(r["id"]) == str(c1.id))
+        self.assertEqual(north_row["assigned_canteen_admin"]["name"], "North Canteen Admin")
+        self.assertEqual(north_row["active_orders_count"], 0)
+        self.assertIn("created_at", north_row)
+
+        # PATCH /api/v1/canteens/<canteen_id>/ updates name, code, is_active
+        patch_resp = self.client.patch(
+            f"/api/v1/canteens/{c1.id}/",
+            {"name": "North Main Canteen", "code": "NMC-01", "is_active": False},
+            format="json",
+            **self._auth(self.uni_token),
+        )
+        self.assertEqual(patch_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(patch_resp.data["name"], "North Main Canteen")
+        self.assertEqual(patch_resp.data["code"], "NMC-01")
+        self.assertFalse(patch_resp.data["is_active"])
+        self.assertEqual(patch_resp.data["assigned_canteen_admin"]["name"], "North Canteen Admin")
+
+        # Duplicate name within same tenant -> 400
+        dup_resp = self.client.patch(
+            f"/api/v1/canteens/{c1.id}/",
+            {"name": c2.name},
+            format="json",
+            **self._auth(self.uni_token),
+        )
+        self.assertEqual(dup_resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Cross-tenant PATCH -> 403
+        cross_resp = self.client.patch(
+            f"/api/v1/canteens/{foreign_canteen.id}/",
+            {"name": "Hijacked"},
+            format="json",
+            **self._auth(self.uni_token),
+        )
+        self.assertEqual(cross_resp.status_code, status.HTTP_403_FORBIDDEN)

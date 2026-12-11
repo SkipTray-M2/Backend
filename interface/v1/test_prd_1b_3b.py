@@ -100,8 +100,9 @@ class _FakePushGateway:
 class DomainSchedulingAndOtpTests(SimpleTestCase):
     def test_prep_minutes_clamp_and_slot_generation(self) -> None:
         self.assertEqual(compute_prep_minutes([4], 1), 8)
-        self.assertEqual(compute_prep_minutes([30], 10), 35)
-        self.assertEqual(compute_prep_minutes([12], 4), 15)
+        self.assertEqual(compute_prep_minutes([30], 10), 30)
+        self.assertEqual(compute_prep_minutes([12], 4), 12)
+        self.assertEqual(compute_prep_minutes([40], 1), 35)
 
         fixed_cfg = LunchSlotConfigEntity(
             slot_mode="FIXED",
@@ -551,6 +552,7 @@ class ConsumerAndCanteenAdminAPITests(APITestCase):
             patch("application.canteens.consumer_use_cases.datetime") as mock_c_dt,
             patch("application.orders.consumer_use_cases.datetime") as mock_o_dt,
             patch("interface.v1.views.build_use_cases") as mock_build,
+            patch("interface.v1.orders.views.build_use_cases") as mock_orders_build,
         ):
             mock_c_dt.now.return_value = fixed_ist
             mock_c_dt.combine = datetime.combine
@@ -560,6 +562,7 @@ class ConsumerAndCanteenAdminAPITests(APITestCase):
             from interface.v1.container import build_use_cases as real_build
 
             mock_build.side_effect = lambda **kw: real_build(push_gateway=fake_push, **kw)
+            mock_orders_build.side_effect = lambda **kw: real_build(push_gateway=fake_push, **kw)
 
             # Slots & Queue
             r_slots = self.client.get(
@@ -1009,3 +1012,441 @@ class ConsumerAndCanteenAdminAPITests(APITestCase):
             HTTP_X_TENANT_SLUG="beta-uni",
         )
         self.assertEqual(r_cross_tenant.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_menu_item_short_description_crud_validation_and_backwards_compatibility(self) -> None:
+        legacy_item = PublicMenuItem.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant_id,
+            canteen_id=self.canteen_id,
+            name="Legacy Plain Tea",
+            veg_non_veg="VEG",
+            price=Decimal("15.00"),
+            prep_time_minutes=5,
+            category="Beverages",
+        )
+
+        # Create with short_description (verifies leading/trailing whitespace trimming)
+        r_with_desc = self.client.post(
+            f"/api/v1/canteens/{self.canteen_id}/items",
+            {
+                "name": "Idli Vada",
+                "short_description": "  Steamed rice cakes with crispy vada  ",
+                "price": "45.00",
+                "veg_non_veg": "VEG",
+                "category": "Breakfast",
+            },
+            format="json",
+            **self.admin_headers,
+        )
+        self.assertEqual(r_with_desc.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(r_with_desc.data["short_description"], "Steamed rice cakes with crispy vada")
+        created_id = r_with_desc.data["id"]
+
+        # Create without short_description, with null, and with blank string
+        for idx, extra in enumerate([{}, {"short_description": None}, {"short_description": ""}]):
+            r_no_desc = self.client.post(
+                f"/api/v1/canteens/{self.canteen_id}/items",
+                {
+                    "name": f"Plain Item {idx}",
+                    "price": "20.00",
+                    "veg_non_veg": "VEG",
+                    "category": "Snacks",
+                    **extra,
+                },
+                format="json",
+                **self.admin_headers,
+            )
+            self.assertEqual(r_no_desc.status_code, status.HTTP_201_CREATED)
+            self.assertIsNone(r_no_desc.data["short_description"])
+
+        # Retrieve list and verify existing NULL row + described row
+        r_list = self.client.get(f"/api/v1/canteens/{self.canteen_id}/items", **self.student_headers)
+        self.assertEqual(r_list.status_code, status.HTTP_200_OK)
+        by_id = {row["id"]: row for row in r_list.data["results"]}
+        self.assertEqual(by_id[created_id]["short_description"], "Steamed rice cakes with crispy vada")
+        self.assertIsNone(by_id[legacy_item.id]["short_description"])
+
+        # Partial update of short_description, unrelated price update preserves it, then clear
+        r_upd = self.client.patch(
+            f"/api/v1/canteens/{self.canteen_id}/items/{created_id}",
+            {"short_description": "  Served hot with sambar  "},
+            format="json",
+            **self.admin_headers,
+        )
+        self.assertEqual(r_upd.status_code, status.HTTP_200_OK)
+        self.assertEqual(r_upd.data["short_description"], "Served hot with sambar")
+
+        r_price = self.client.patch(
+            f"/api/v1/canteens/{self.canteen_id}/items/{created_id}",
+            {"price": "50.00"},
+            format="json",
+            **self.admin_headers,
+        )
+        self.assertEqual(r_price.status_code, status.HTTP_200_OK)
+        self.assertEqual(r_price.data["short_description"], "Served hot with sambar")
+
+        r_clear = self.client.patch(
+            f"/api/v1/canteens/{self.canteen_id}/items/{created_id}",
+            {"short_description": ""},
+            format="json",
+            **self.admin_headers,
+        )
+        self.assertEqual(r_clear.status_code, status.HTTP_200_OK)
+        self.assertIsNone(r_clear.data["short_description"])
+
+        # Legacy item without description remains editable
+        r_legacy_upd = self.client.patch(
+            f"/api/v1/canteens/{self.canteen_id}/items/{legacy_item.id}",
+            {"price": "18.00"},
+            format="json",
+            **self.admin_headers,
+        )
+        self.assertEqual(r_legacy_upd.status_code, status.HTTP_200_OK)
+        self.assertIsNone(r_legacy_upd.data["short_description"])
+
+        # Invalid data types and exceeding max length (200) must fail with HTTP 400
+        for bad_value in (12345, True, ["not", "a", "string"], {"text": "bad"}, "x" * 201):
+            r_bad = self.client.post(
+                f"/api/v1/canteens/{self.canteen_id}/items",
+                {
+                    "name": "Bad Desc Item",
+                    "short_description": bad_value,
+                    "price": "25.00",
+                    "veg_non_veg": "VEG",
+                    "category": "Snacks",
+                },
+                format="json",
+                **self.admin_headers,
+            )
+            self.assertEqual(r_bad.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Boundary: exactly 200 characters is allowed
+        r_exact_200 = self.client.post(
+            f"/api/v1/canteens/{self.canteen_id}/items",
+            {
+                "name": "Exact 200 Item",
+                "short_description": "a" * 200,
+                "price": "25.00",
+                "veg_non_veg": "VEG",
+                "category": "Snacks",
+            },
+            format="json",
+            **self.admin_headers,
+        )
+        self.assertEqual(r_exact_200.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(len(r_exact_200.data["short_description"]), 200)
+
+    def test_configurable_max_items_per_order_admin_api_and_order_placement(self) -> None:
+        from infrastructure.persistence.repositories import DjangoCanteenRepository
+
+        # Newly provisioned canteens receive default max_items_per_order = 5
+        created_canteen = DjangoCanteenRepository().create_canteen_with_defaults(
+            tenant_id=self.tenant_id,
+            name="West Canteen",
+            code="WEST",
+        )
+        self.assertEqual(
+            PublicLunchSlotConfig.objects.get(canteen_id=created_canteen["id"]).max_items_per_order,
+            5,
+        )
+
+        # Missing lunch_slot_configs row returns safe default 5
+        r_default_sched = self.client.get(
+            f"/api/v1/canteens/{self.canteen_id}/schedule",
+            **self.admin_headers,
+        )
+        self.assertEqual(r_default_sched.status_code, status.HTTP_200_OK)
+        self.assertEqual(r_default_sched.data["max_items_per_order"], 5)
+
+        # Unauthorized users cannot update max_items_per_order
+        r_anon = self.client.patch(
+            f"/api/v1/canteens/{self.canteen_id}/schedule",
+            {"max_items_per_order": 9},
+            format="json",
+            HTTP_X_TENANT_SLUG="alpha-uni",
+        )
+        self.assertEqual(r_anon.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        r_student_forbidden = self.client.patch(
+            f"/api/v1/canteens/{self.canteen_id}/schedule",
+            {"max_items_per_order": 9},
+            format="json",
+            **self.student_headers,
+        )
+        self.assertEqual(r_student_forbidden.status_code, status.HTTP_403_FORBIDDEN)
+
+        r_cross_canteen = self.client.patch(
+            f"/api/v1/canteens/{self.canteen_id}/schedule",
+            {"max_items_per_order": 9},
+            format="json",
+            **self.other_admin_headers,
+        )
+        self.assertEqual(r_cross_canteen.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Invalid max_items_per_order payloads rejected with HTTP 400
+        for bad_limit in (0, -3, True, 3.5, "eight", None):
+            r_bad_limit = self.client.patch(
+                f"/api/v1/canteens/{self.canteen_id}/schedule",
+                {"max_items_per_order": bad_limit},
+                format="json",
+                **self.admin_headers,
+            )
+            self.assertEqual(r_bad_limit.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Create menu items on Canteen A and Canteen B
+        item_a1 = PublicMenuItem.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant_id,
+            canteen_id=self.canteen_id,
+            name="Poha",
+            price=Decimal("30.00"),
+            veg_non_veg="VEG",
+            category="Breakfast",
+        )
+        item_a2 = PublicMenuItem.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant_id,
+            canteen_id=self.canteen_id,
+            name="Chai",
+            price=Decimal("15.00"),
+            veg_non_veg="VEG",
+            category="Beverages",
+        )
+        item_b1 = PublicMenuItem.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant_id,
+            canteen_id=self.other_canteen_id,
+            name="South Meals",
+            price=Decimal("70.00"),
+            veg_non_veg="VEG",
+            category="Meals",
+        )
+        item_b2 = PublicMenuItem.objects.create(
+            id=uuid.uuid4(),
+            tenant_id=self.tenant_id,
+            canteen_id=self.other_canteen_id,
+            name="Buttermilk",
+            price=Decimal("20.00"),
+            veg_non_veg="VEG",
+            category="Beverages",
+        )
+
+        fixed_ist = datetime(2026, 12, 3, 10, 30, tzinfo=IST)
+        fake_push = _FakePushGateway()
+        with (
+            patch("application.canteens.consumer_use_cases.datetime") as mock_c_dt,
+            patch("application.orders.consumer_use_cases.datetime") as mock_o_dt,
+            patch("interface.v1.views.build_use_cases") as mock_build,
+        ):
+            mock_c_dt.now.return_value = fixed_ist
+            mock_c_dt.combine = datetime.combine
+            mock_o_dt.now.return_value = fixed_ist
+            mock_o_dt.combine = datetime.combine
+
+            from interface.v1.container import build_use_cases as real_build
+
+            mock_build.side_effect = lambda **kw: real_build(push_gateway=fake_push, **kw)
+
+            # Missing lunch_slot_configs row uses default 5: 5 allowed, 6 rejected
+            r_default_over = self.client.post(
+                "/api/v1/orders/",
+                {
+                    "canteen_id": str(self.canteen_id),
+                    "pickup_time": "12:00",
+                    "requested_pickup_time": "12:00",
+                    "is_takeaway": False,
+                    "idempotency_key": str(uuid.uuid4()),
+                    "items": [
+                        {"menu_item_id": str(item_a1.id), "quantity": 4},
+                        {"menu_item_id": str(item_a2.id), "quantity": 2},
+                    ],
+                },
+                format="json",
+                **self.student_headers,
+            )
+            self.assertEqual(r_default_over.status_code, status.HTTP_400_BAD_REQUEST)
+            self.assertEqual(r_default_over.data["code"], "MAX_ITEMS_EXCEEDED")
+            self.assertEqual(r_default_over.data["max_items_per_order"], 5)
+            self.assertEqual(PublicOrder.objects.count(), 0)
+
+            r_default_ok = self.client.post(
+                "/api/v1/orders/",
+                {
+                    "canteen_id": str(self.canteen_id),
+                    "pickup_time": "12:00",
+                    "requested_pickup_time": "12:00",
+                    "is_takeaway": False,
+                    "idempotency_key": str(uuid.uuid4()),
+                    "items": [
+                        {"menu_item_id": str(item_a1.id), "quantity": 3},
+                        {"menu_item_id": str(item_a2.id), "quantity": 2},
+                    ],
+                },
+                format="json",
+                **self.student_headers,
+            )
+            self.assertEqual(r_default_ok.status_code, status.HTTP_201_CREATED)
+
+            # Configure Canteen A = 3 and Canteen B = 8 (preserving Canteen B's custom capacity)
+            r_set_a = self.client.patch(
+                f"/api/v1/canteens/{self.canteen_id}/schedule",
+                {"max_items_per_order": 3},
+                format="json",
+                **self.admin_headers,
+            )
+            self.assertEqual(r_set_a.status_code, status.HTTP_200_OK)
+            self.assertEqual(r_set_a.data["max_items_per_order"], 3)
+
+            r_put_b = self.client.put(
+                f"/api/v1/canteens/{self.other_canteen_id}/schedule",
+                {
+                    "is_lunch_enabled": True,
+                    "is_sunday_closed": True,
+                    "slot_mode": "FIXED",
+                    "service_start_time": "11:30",
+                    "service_end_time": "15:00",
+                    "slot_duration_minutes": 15,
+                    "default_slot_capacity": 12,
+                },
+                format="json",
+                **self.other_admin_headers,
+            )
+            self.assertEqual(r_put_b.status_code, status.HTTP_200_OK)
+            self.assertEqual(r_put_b.data["max_items_per_order"], 5)
+
+            r_patch_b = self.client.patch(
+                f"/api/v1/canteens/{self.other_canteen_id}/schedule",
+                {"max_items_per_order": 8},
+                format="json",
+                **self.other_admin_headers,
+            )
+            self.assertEqual(r_patch_b.status_code, status.HTTP_200_OK)
+            self.assertEqual(r_patch_b.data["max_items_per_order"], 8)
+            self.assertEqual(r_patch_b.data["default_slot_capacity"], 12)
+
+            # Canteen A (limit=3): 3 allowed, 4 rejected
+            orders_before = PublicOrder.objects.count()
+            r_a_over = self.client.post(
+                "/api/v1/orders/",
+                {
+                    "canteen_id": str(self.canteen_id),
+                    "pickup_time": "12:15",
+                    "requested_pickup_time": "12:15",
+                    "is_takeaway": False,
+                    "idempotency_key": str(uuid.uuid4()),
+                    "items": [
+                        {"menu_item_id": str(item_a1.id), "quantity": 2},
+                        {"menu_item_id": str(item_a2.id), "quantity": 2},
+                    ],
+                },
+                format="json",
+                **self.student_headers,
+            )
+            self.assertEqual(r_a_over.status_code, status.HTTP_400_BAD_REQUEST)
+            self.assertEqual(r_a_over.data["code"], "MAX_ITEMS_EXCEEDED")
+            self.assertEqual(r_a_over.data["max_items_per_order"], 3)
+            self.assertEqual(PublicOrder.objects.count(), orders_before)
+
+            r_a_ok = self.client.post(
+                "/api/v1/orders/",
+                {
+                    "canteen_id": str(self.canteen_id),
+                    "pickup_time": "12:15",
+                    "requested_pickup_time": "12:15",
+                    "is_takeaway": False,
+                    "idempotency_key": str(uuid.uuid4()),
+                    "items": [
+                        {"menu_item_id": str(item_a1.id), "quantity": 2},
+                        {"menu_item_id": str(item_a2.id), "quantity": 1},
+                    ],
+                },
+                format="json",
+                **self.student_headers,
+            )
+            self.assertEqual(r_a_ok.status_code, status.HTTP_201_CREATED)
+
+            # Canteen B (limit=8): 8 allowed (replayed via idem key later), 9 rejected
+            idem_b8 = str(uuid.uuid4())
+            r_b_ok = self.client.post(
+                "/api/v1/orders/",
+                {
+                    "canteen_id": str(self.other_canteen_id),
+                    "pickup_time": "12:00",
+                    "requested_pickup_time": "12:00",
+                    "is_takeaway": False,
+                    "idempotency_key": idem_b8,
+                    "items": [
+                        {"menu_item_id": str(item_b1.id), "quantity": 5},
+                        {"menu_item_id": str(item_b2.id), "quantity": 3},
+                    ],
+                },
+                format="json",
+                **self.student_headers,
+            )
+            self.assertEqual(r_b_ok.status_code, status.HTTP_201_CREATED)
+
+            r_b_over = self.client.post(
+                "/api/v1/orders/",
+                {
+                    "canteen_id": str(self.other_canteen_id),
+                    "pickup_time": "12:15",
+                    "requested_pickup_time": "12:15",
+                    "is_takeaway": False,
+                    "idempotency_key": str(uuid.uuid4()),
+                    "items": [
+                        {"menu_item_id": str(item_b1.id), "quantity": 5},
+                        {"menu_item_id": str(item_b2.id), "quantity": 4},
+                    ],
+                },
+                format="json",
+                **self.student_headers,
+            )
+            self.assertEqual(r_b_over.status_code, status.HTTP_400_BAD_REQUEST)
+            self.assertEqual(r_b_over.data["code"], "MAX_ITEMS_EXCEEDED")
+            self.assertEqual(r_b_over.data["max_items_per_order"], 8)
+
+            # Lower Canteen B limit to 2 -> new 3-unit order rejected, idem replay still works
+            r_lower_b = self.client.patch(
+                f"/api/v1/canteens/{self.other_canteen_id}/schedule",
+                {"max_items_per_order": 2},
+                format="json",
+                **self.other_admin_headers,
+            )
+            self.assertEqual(r_lower_b.status_code, status.HTTP_200_OK)
+            self.assertEqual(r_lower_b.data["max_items_per_order"], 2)
+
+            r_b_replay = self.client.post(
+                "/api/v1/orders/",
+                {
+                    "canteen_id": str(self.other_canteen_id),
+                    "pickup_time": "12:00",
+                    "requested_pickup_time": "12:00",
+                    "is_takeaway": False,
+                    "idempotency_key": idem_b8,
+                    "items": [
+                        {"menu_item_id": str(item_b1.id), "quantity": 5},
+                        {"menu_item_id": str(item_b2.id), "quantity": 3},
+                    ],
+                },
+                format="json",
+                **self.student_headers,
+            )
+            self.assertEqual(r_b_replay.status_code, status.HTTP_201_CREATED)
+            self.assertEqual(r_b_replay.data["id"], r_b_ok.data["id"])
+
+            r_b_now_over = self.client.post(
+                "/api/v1/orders/",
+                {
+                    "canteen_id": str(self.other_canteen_id),
+                    "pickup_time": "12:30",
+                    "requested_pickup_time": "12:30",
+                    "is_takeaway": False,
+                    "idempotency_key": str(uuid.uuid4()),
+                    "items": [{"menu_item_id": str(item_b1.id), "quantity": 3}],
+                },
+                format="json",
+                **self.student_headers,
+            )
+            self.assertEqual(r_b_now_over.status_code, status.HTTP_400_BAD_REQUEST)
+            self.assertEqual(r_b_now_over.data["code"], "MAX_ITEMS_EXCEEDED")
+            self.assertEqual(r_b_now_over.data["max_items_per_order"], 2)

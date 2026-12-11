@@ -1,8 +1,9 @@
 # config/settings.py
-from datetime import timedelta
 import os
+from datetime import timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
+
 from corsheaders.defaults import default_headers
 from django.core.exceptions import ImproperlyConfigured
 from django.core.management.utils import get_random_secret_key
@@ -47,10 +48,14 @@ CORS_ALLOWED_ORIGINS = [
 ]
 if DEBUG and "http://localhost:5173" not in CORS_ALLOWED_ORIGINS:
     CORS_ALLOWED_ORIGINS.append("http://localhost:5173")
+if "https://skiptray.com" not in CORS_ALLOWED_ORIGINS:
+    CORS_ALLOWED_ORIGINS.append("https://skiptray.com")
 CORS_ALLOWED_ORIGIN_REGEXES = [
     r"^https://[a-z0-9-]+\.skiptray\.com$",
     r"^https://[a-z0-9-]+\.vercel\.app$",
 ]
+if DEBUG:
+    CORS_ALLOWED_ORIGIN_REGEXES.append(r"^http://[a-z0-9-]+\.localhost:5173$")
 CORS_ALLOW_ALL_ORIGINS = False
 CORS_ALLOW_HEADERS = [
     *default_headers,
@@ -115,6 +120,16 @@ def _build_database_config() -> dict:
     parsed = urlparse(database_url)
     if parsed.scheme not in {"postgres", "postgresql"}:
         raise ImproperlyConfigured("DATABASE_URL must use postgres:// or postgresql:// scheme.")
+    raw_conn_max_age = os.getenv("DB_CONN_MAX_AGE", "").strip()
+    if raw_conn_max_age:
+        try:
+            conn_max_age = int(raw_conn_max_age)
+        except ValueError as exc:
+            raise ImproperlyConfigured("DB_CONN_MAX_AGE must be a valid integer (0 for pooler).") from exc
+        if conn_max_age != 0:
+            raise ImproperlyConfigured(
+                "DB_CONN_MAX_AGE must be 0 when using Supabase PostgreSQL connection pooler."
+            )
     query = parse_qs(parsed.query)
     options = {k: v[-1] for k, v in query.items() if v}
     if "sslmode" not in options and parsed.hostname not in {"localhost", "127.0.0.1"}:
@@ -126,15 +141,36 @@ def _build_database_config() -> dict:
         "PASSWORD": unquote(parsed.password or ""),
         "HOST": parsed.hostname or "",
         "PORT": str(parsed.port or 5432),
-        "CONN_MAX_AGE": int(os.getenv("DB_CONN_MAX_AGE") or "0"),
+        "CONN_MAX_AGE": 0,
         "DISABLE_SERVER_SIDE_CURSORS": True,
         "OPTIONS": options,
+    }
+
+
+def _build_caches_config() -> dict:
+    db_cache_table = os.getenv("DATABASE_CACHE_TABLE", "").strip()
+    if db_cache_table:
+        return {
+            "default": {
+                "BACKEND": "django.core.cache.backends.db.DatabaseCache",
+                "LOCATION": db_cache_table,
+                "KEY_PREFIX": "skiptray",
+            }
+        }
+    return {
+        "default": {
+            "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+            "LOCATION": "skiptray-local-cache",
+            "KEY_PREFIX": "skiptray",
+        }
     }
 
 
 DATABASES = {
     "default": _build_database_config(),
 }
+
+CACHES = _build_caches_config()
 
 SUPABASE_URL = os.getenv("SUPABASE_URL", "").rstrip("/")
 SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
@@ -173,7 +209,6 @@ REST_FRAMEWORK = {
         "payment": "10/minute",
         "pickup_verify": "10/minute",
     },
-    "NUM_PROXIES": int(os.getenv("NUM_PROXIES") or "0"),
     "EXCEPTION_HANDLER": "config.security.global_exception_handler",
 }
 
@@ -201,12 +236,30 @@ STORAGES = {
 }
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
-PAYMENT_WEBHOOK_SECRET = os.getenv("PAYMENT_WEBHOOK_SECRET")
+ZOHO_PAY_CLIENT_ID = os.getenv("ZOHO_PAY_CLIENT_ID", "").strip()
+ZOHO_PAY_CLIENT_SECRET = os.getenv("ZOHO_PAY_CLIENT_SECRET", "").strip()
+ZOHO_PAY_REFRESH_TOKEN = os.getenv("ZOHO_PAY_REFRESH_TOKEN", "").strip()
+ZOHO_PAY_ACCOUNT_ID = os.getenv("ZOHO_PAY_ACCOUNT_ID", "").strip()
+PAYMENT_WEBHOOK_SECRET = (os.getenv("PAYMENT_WEBHOOK_SECRET") or "").strip()
 if not PAYMENT_WEBHOOK_SECRET and not DEBUG:
-    raise ImproperlyConfigured("PAYMENT_WEBHOOK_SECRET environment variable is required when DEBUG is False.")
+    raise ImproperlyConfigured(
+        "PAYMENT_WEBHOOK_SECRET environment variable is required when DEBUG is False."
+    )
+ZOHO_PAY_BASE_URL = (
+    os.getenv("ZOHO_PAY_BASE_URL", "").strip() or "https://payments.zoho.in/api/v1"
+).rstrip("/")
+
+_raw_hold_ttl_seconds = os.getenv("PAYMENT_HOLD_TTL_SECONDS", "").strip()
+try:
+    PAYMENT_HOLD_TTL_SECONDS = int(_raw_hold_ttl_seconds) if _raw_hold_ttl_seconds else 300
+except ValueError as exc:
+    raise ImproperlyConfigured("PAYMENT_HOLD_TTL_SECONDS must be a valid integer.") from exc
+if PAYMENT_HOLD_TTL_SECONDS <= 0:
+    raise ImproperlyConfigured("PAYMENT_HOLD_TTL_SECONDS must be greater than zero.")
 
 if not DEBUG:
     SECURE_SSL_REDIRECT = True
+    SECURE_REDIRECT_EXEMPT = [r"^healthz/?$", r"^api/v1/health/?$"]
     SESSION_COOKIE_SECURE = True
     CSRF_COOKIE_SECURE = True
     SECURE_HSTS_SECONDS = 31536000

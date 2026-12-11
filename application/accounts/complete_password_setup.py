@@ -9,15 +9,16 @@ from uuid import UUID
 from application.common.uow import UnitOfWork
 from application.ports import AccountRepository, AuditLogRepository, SupabaseAuthGateway
 from application.tenants.resolve_tenant import verify_tenant_access
-from domain.accounts.policies import validate_password_strength
+from domain.accounts.policies import SUPER_ADMIN_ROLE, validate_password_strength
 
 
 @dataclass(frozen=True)
 class CompletePasswordSetupCommand:
     actor_id: UUID
     actor_tenant_id: UUID | None
-    resolved_tenant_id: UUID
+    resolved_tenant_id: UUID | None
     new_password: str
+    actor_role: str | None = None
     ip_address: str | None = None
 
 
@@ -37,10 +38,17 @@ class CompleteFirstLoginPasswordSetupUseCase:
         self._auth_gateway = auth_gateway
 
     def execute(self, cmd: CompletePasswordSetupCommand) -> dict[str, Any]:
-        verify_tenant_access(
-            actor_tenant_id=cmd.actor_tenant_id,
-            resolved_tenant_id=cmd.resolved_tenant_id,
-        )
+        if cmd.actor_role != SUPER_ADMIN_ROLE:
+            if cmd.resolved_tenant_id is None:
+                verify_tenant_access(
+                    actor_tenant_id=cmd.actor_tenant_id,
+                    resolved_tenant_id=cmd.actor_tenant_id,
+                )
+            else:
+                verify_tenant_access(
+                    actor_tenant_id=cmd.actor_tenant_id,
+                    resolved_tenant_id=cmd.resolved_tenant_id,
+                )
         cleaned_password = validate_password_strength(cmd.new_password)
 
         self._auth_gateway.update_user_password(
@@ -50,12 +58,13 @@ class CompleteFirstLoginPasswordSetupUseCase:
 
         with self._uow_factory():
             self._account_repo.complete_password_setup(user_id=cmd.actor_id)
-            self._audit_repo.record_provisioning_event(
-                tenant_id=cmd.resolved_tenant_id,
-                actor_id=cmd.actor_id,
-                target_user_id=cmd.actor_id,
-                action="PASSWORD_ROTATED",
-                ip_address=cmd.ip_address,
-            )
+            if cmd.resolved_tenant_id is not None:
+                self._audit_repo.record_provisioning_event(
+                    tenant_id=cmd.resolved_tenant_id,
+                    actor_id=cmd.actor_id,
+                    target_user_id=cmd.actor_id,
+                    action="PASSWORD_ROTATED",
+                    ip_address=cmd.ip_address,
+                )
 
         return {"must_change_password": False}

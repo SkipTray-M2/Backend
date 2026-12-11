@@ -8,13 +8,14 @@ from typing import Any
 from uuid import UUID
 import uuid
 
-from django.db import IntegrityError, connection
+from django.db import IntegrityError, connection, transaction
 from django.db.models import Count, Q
 from django.utils import timezone
 
 from domain.accounts.policies import (
     CANTEEN_ADMIN_ROLE,
     STAFF_ROLE,
+    STUDENT_ROLE,
     SUPER_ADMIN_ROLE,
     UNI_ADMIN_ROLE,
 )
@@ -25,7 +26,11 @@ from domain.canteens.entities import (
     resolve_effective_special,
 )
 from domain.canteens.scheduling import IST, LunchSlotConfigEntity
-from domain.common.exceptions import ConflictDomainException, SlugExistsException
+from domain.common.exceptions import (
+    ConflictDomainException,
+    NotFoundDomainException,
+    SlugExistsException,
+)
 from domain.orders.state_machine import HISTORY_ORDER_STATUSES
 from domain.tenants.entities import (
     ACTIVE_ORDER_STATUSES,
@@ -33,8 +38,12 @@ from domain.tenants.entities import (
     TenantSettingsEntity,
 )
 from domain.tenants.settings_vo import TenantSettingsVO
+from infrastructure.persistence.payment_models import (
+    PaymentIntentModel as V2PaymentIntentModel,
+)
 from infrastructure.persistence.models import (
     PublicAdminProvisioningAuditLog,
+    PublicAuthOrphanAuditLog,
     PublicCanteen,
     PublicCanteenTaxConfig,
     PublicInvDailyFood,
@@ -64,7 +73,20 @@ def _lock_qs(queryset, for_update: bool):
     return queryset
 
 
-def _serialize_tenant_row(tenant: PublicTenant, settings: PublicTenantSettings | None, *, canteens_count: int = 0, profiles_count: int = 0) -> dict[str, Any]:
+def _lock_qs_skip_locked(queryset, for_update: bool):
+    if for_update and connection.vendor != "sqlite":
+        return queryset.select_for_update(skip_locked=True)
+    return queryset
+
+
+def _serialize_tenant_row(
+    tenant: PublicTenant,
+    settings: PublicTenantSettings | None,
+    *,
+    canteens_count: int = 0,
+    active_canteens_count: int = 0,
+    profiles_count: int = 0,
+) -> dict[str, Any]:
     return {
         "id": tenant.id,
         "name": tenant.name,
@@ -73,6 +95,8 @@ def _serialize_tenant_row(tenant: PublicTenant, settings: PublicTenantSettings |
         "created_at": tenant.created_at,
         "updated_at": tenant.updated_at,
         "canteens_count": canteens_count,
+        "canteen_count": canteens_count,
+        "active_canteen_count": active_canteens_count,
         "profiles_count": profiles_count,
         "settings": {
             "display_name": settings.display_name if settings else tenant.name,
@@ -152,6 +176,12 @@ class DjangoTenantRepository:
             .values("tenant_id")
             .annotate(total=Count("id"))
         }
+        active_canteen_counts = {
+            row["tenant_id"]: row["total"]
+            for row in PublicCanteen.objects.filter(tenant_id__in=tenant_ids, is_active=True)
+            .values("tenant_id")
+            .annotate(total=Count("id"))
+        }
         profile_counts = {
             row["tenant_id"]: row["total"]
             for row in PublicProfile.objects.filter(tenant_id__in=tenant_ids)
@@ -170,6 +200,7 @@ class DjangoTenantRepository:
                     tenant,
                     settings_obj,
                     canteens_count=canteen_counts.get(tenant.id, 0),
+                    active_canteens_count=active_canteen_counts.get(tenant.id, 0),
                     profiles_count=profile_counts.get(tenant.id, 0),
                 )
             )
@@ -609,6 +640,48 @@ class DjangoAccountRepository:
             "must_change_password": profile.must_change_password,
         }
 
+    def list_student_id_numbers(self, *, tenant_id: UUID) -> set[str]:
+        rows = (
+            PublicProfile.objects.filter(tenant_id=tenant_id, role=STUDENT_ROLE)
+            .exclude(id_number__isnull=True)
+            .exclude(id_number="")
+            .values_list("id_number", flat=True)
+        )
+        return {str(val).strip().lower() for val in rows if val and str(val).strip()}
+
+    def create_student_profile(
+        self,
+        *,
+        user_id: UUID,
+        name: str,
+        tenant_id: UUID,
+        id_number: str | None = None,
+        department: str | None = None,
+        phone_number: str | None = None,
+    ) -> dict[str, Any]:
+        profile = PublicProfile.objects.create(
+            id=user_id,
+            name=name,
+            id_number=id_number,
+            department=department,
+            phone_number=phone_number,
+            role=STUDENT_ROLE,
+            tenant_id=tenant_id,
+            canteen_id=None,
+            must_change_password=True,
+        )
+        return {
+            "id": profile.id,
+            "name": profile.name,
+            "id_number": profile.id_number,
+            "department": profile.department,
+            "phone_number": profile.phone_number,
+            "role": profile.role,
+            "tenant_id": profile.tenant_id,
+            "canteen_id": profile.canteen_id,
+            "must_change_password": profile.must_change_password,
+        }
+
     def complete_password_setup(self, *, user_id: UUID) -> None:
         PublicProfile.objects.filter(id=user_id).update(must_change_password=False)
 
@@ -632,6 +705,20 @@ class DjangoAccountRepository:
             qs = qs.filter(suspended_until__gt=timezone.now())
 
         total, profiles = _paginate_queryset(qs, page, page_size)
+        profile_ids = [p.id for p in profiles]
+        auth_emails = _fetch_auth_emails([str(pid) for pid in profile_ids])
+        last_strike_by_student: dict[UUID, datetime] = {}
+        if profile_ids and "strike_audit" in set(connection.introspection.table_names()):
+            for audit in (
+                PublicStrikeAudit.objects.filter(
+                    tenant_id=tenant_id,
+                    student_id__in=profile_ids,
+                )
+                .order_by("-created_at")
+            ):
+                if audit.student_id not in last_strike_by_student:
+                    last_strike_by_student[audit.student_id] = audit.created_at
+
         return {
             "count": total,
             "page": page,
@@ -639,11 +726,15 @@ class DjangoAccountRepository:
             "results": [
                 {
                     "id": p.id,
+                    "user_id": p.id,
                     "name": p.name,
                     "id_number": p.id_number,
+                    "email": auth_emails.get(str(p.id), ""),
                     "role": p.role,
                     "strike_count": p.strike_count,
                     "suspended_until": p.suspended_until,
+                    "last_strike_at": last_strike_by_student.get(p.id),
+                    "last_strike_reason": None,
                 }
                 for p in profiles
             ],
@@ -707,16 +798,106 @@ def _serialize_canteen(c: PublicCanteen) -> dict[str, Any]:
 
 class DjangoCanteenRepository:
     def list_by_tenant(self, tenant_id: UUID) -> list[dict[str, Any]]:
-        canteens = PublicCanteen.objects.filter(tenant_id=tenant_id).order_by("name")
-        return [_serialize_canteen(c) for c in canteens]
+        canteens = list(PublicCanteen.objects.filter(tenant_id=tenant_id).order_by("name"))
+        if not canteens:
+            return []
+
+        canteen_ids = [c.id for c in canteens]
+        existing_tables = set(connection.introspection.table_names())
+
+        active_orders_by_canteen: dict[UUID, int] = {}
+        if "orders" in existing_tables:
+            for row in (
+                PublicOrder.objects.filter(
+                    canteen_id__in=canteen_ids,
+                    status__in=ACTIVE_ORDER_STATUSES,
+                )
+                .values("canteen_id")
+                .annotate(total=Count("id"))
+            ):
+                active_orders_by_canteen[row["canteen_id"]] = row["total"]
+
+        admins_by_canteen: dict[UUID, dict[str, Any]] = {}
+        admin_profiles = list(
+            PublicProfile.objects.filter(
+                tenant_id=tenant_id,
+                role=CANTEEN_ADMIN_ROLE,
+                canteen_id__in=canteen_ids,
+            ).order_by("name")
+        )
+        admin_emails = _fetch_auth_emails([str(p.id) for p in admin_profiles])
+        for p in admin_profiles:
+            if p.canteen_id and p.canteen_id not in admins_by_canteen:
+                admins_by_canteen[p.canteen_id] = {
+                    "id": p.id,
+                    "name": p.name,
+                    "email": admin_emails.get(str(p.id), ""),
+                }
+
+        created_at_by_canteen: dict[str, Any] = {}
+        with connection.cursor() as cursor:
+            canteen_cols = {
+                col.name
+                for col in connection.introspection.get_table_description(cursor, "canteens")
+            }
+            if "created_at" in canteen_cols:
+                tid = tenant_id.hex if connection.vendor == "sqlite" else str(tenant_id)
+                cursor.execute("SELECT id, created_at FROM canteens WHERE tenant_id = %s", [tid])
+                for cid, created_val in cursor.fetchall():
+                    created_at_by_canteen[str(cid)] = created_val
+
+        return [
+            {
+                **_serialize_canteen(c),
+                "assigned_canteen_admin": admins_by_canteen.get(c.id),
+                "active_orders_count": active_orders_by_canteen.get(c.id, 0),
+                "created_at": created_at_by_canteen.get(str(c.id))
+                or created_at_by_canteen.get(c.id.hex),
+            }
+            for c in canteens
+        ]
 
     def get_by_id(self, canteen_id: UUID, *, for_update: bool = False) -> dict[str, Any] | None:
-        qs = PublicCanteen.objects.select_for_update() if for_update else PublicCanteen.objects
+        qs = _lock_qs(PublicCanteen.objects, for_update)
         c = qs.filter(id=canteen_id).first()
         return _serialize_canteen(c) if c is not None else None
 
-    def name_exists(self, *, tenant_id: UUID, name: str) -> bool:
-        return PublicCanteen.objects.filter(tenant_id=tenant_id, name__iexact=name).exists()
+    def name_exists(
+        self,
+        *,
+        tenant_id: UUID,
+        name: str,
+        exclude_canteen_id: UUID | None = None,
+    ) -> bool:
+        qs = PublicCanteen.objects.filter(tenant_id=tenant_id, name__iexact=name)
+        if exclude_canteen_id is not None:
+            qs = qs.exclude(id=exclude_canteen_id)
+        return qs.exists()
+
+    def update_canteen(
+        self,
+        *,
+        canteen_id: UUID,
+        name: str | None = None,
+        code: str | None = None,
+        is_active: bool | None = None,
+    ) -> dict[str, Any]:
+        updates: dict[str, Any] = {}
+        if name is not None:
+            updates["name"] = name
+        if code is not None:
+            updates["code"] = code or None
+        if is_active is not None:
+            updates["is_active"] = is_active
+        if updates:
+            PublicCanteen.objects.filter(id=canteen_id).update(**updates)
+        canteen = PublicCanteen.objects.get(id=canteen_id)
+        enriched = [
+            item
+            for item in self.list_by_tenant(canteen.tenant_id)
+            if str(item["id"]) == str(canteen_id)
+        ]
+        return enriched[0] if enriched else _serialize_canteen(canteen)
 
     def create_canteen_with_defaults(
         self,
@@ -737,6 +918,7 @@ class DjangoCanteenRepository:
             tenant_id=tenant_id,
             canteen_id=canteen.id,
             slot_mode="FIXED",
+            max_items_per_order=5,
         )
         PublicCanteenTaxConfig.objects.create(
             id=uuid.uuid4(),
@@ -754,8 +936,16 @@ class DjangoCanteenRepository:
             status__in=ACTIVE_ORDER_STATUSES,
         ).count()
 
+    def list_canteen_user_ids(self, canteen_id: UUID) -> list[UUID]:
+        return list(
+            PublicProfile.objects.filter(
+                canteen_id=canteen_id,
+                role__in=[CANTEEN_ADMIN_ROLE, STAFF_ROLE],
+            ).values_list("id", flat=True)
+        )
+
     def delete_canteen(self, canteen_id: UUID) -> None:
-        """FK-safe teardown across canteen-scoped tables after active-order guard."""
+        """FK-safe teardown across canteen-scoped tables and associated admin/staff accounts."""
         existing_tables = set(connection.introspection.table_names())
         cid = canteen_id.hex if connection.vendor == "sqlite" else str(canteen_id)
         teardown_steps: tuple[tuple[str, str], ...] = (
@@ -784,6 +974,10 @@ class DjangoCanteenRepository:
             ),
             ("orders", "DELETE FROM orders WHERE canteen_id = %s"),
             ("user_favorites", "DELETE FROM user_favorites WHERE canteen_id = %s"),
+            (
+                "user_favorites",
+                "DELETE FROM user_favorites WHERE user_id IN (SELECT id FROM profiles WHERE canteen_id = %s AND role IN ('CANTEEN_ADMIN', 'STAFF'))",
+            ),
             ("menu_items", "DELETE FROM menu_items WHERE canteen_id = %s"),
             ("inv_transactions", "DELETE FROM inv_transactions WHERE canteen_id = %s"),
             (
@@ -798,7 +992,25 @@ class DjangoCanteenRepository:
             ("canteen_tax_configs", "DELETE FROM canteen_tax_configs WHERE canteen_id = %s"),
             (
                 "admin_provisioning_audit_log",
+                "UPDATE admin_provisioning_audit_log SET actor_id = NULL "
+                "WHERE actor_id IN (SELECT id FROM profiles WHERE canteen_id = %s AND role IN ('CANTEEN_ADMIN', 'STAFF'))",
+            ),
+            (
+                "admin_provisioning_audit_log",
+                "UPDATE admin_provisioning_audit_log SET target_user_id = NULL "
+                "WHERE target_user_id IN (SELECT id FROM profiles WHERE canteen_id = %s AND role IN ('CANTEEN_ADMIN', 'STAFF'))",
+            ),
+            (
+                "admin_provisioning_audit_log",
                 "UPDATE admin_provisioning_audit_log SET canteen_id = NULL WHERE canteen_id = %s",
+            ),
+            (
+                "user_devices",
+                "DELETE FROM user_devices WHERE user_id IN (SELECT id FROM profiles WHERE canteen_id = %s AND role IN ('CANTEEN_ADMIN', 'STAFF'))",
+            ),
+            (
+                "profiles",
+                "DELETE FROM profiles WHERE canteen_id = %s AND role IN ('CANTEEN_ADMIN', 'STAFF')",
             ),
             ("profiles", "UPDATE profiles SET canteen_id = NULL WHERE canteen_id = %s"),
             ("canteens", "DELETE FROM canteens WHERE id = %s"),
@@ -845,6 +1057,7 @@ class DjangoCanteenRepository:
                 "min_notice_minutes": config.min_notice_minutes,
                 "order_cutoff_minutes": config.order_cutoff_minutes,
                 "kitchen_parallelism": config.kitchen_parallelism,
+                "max_items_per_order": config.max_items_per_order,
                 "updated_at": timezone.now(),
             },
         )
@@ -1058,32 +1271,76 @@ class DjangoAuditLogRepository:
         student_id: UUID | None,
         page: int,
         page_size: int,
+        query: str | None = None,
+        action: str | None = None,
     ) -> dict[str, Any]:
         qs = PublicStrikeAudit.objects.order_by("-created_at")
         if tenant_id is not None:
             qs = qs.filter(tenant_id=tenant_id)
         if student_id is not None:
             qs = qs.filter(student_id=student_id)
+        if action:
+            cleaned_action = action.strip()
+            if cleaned_action == "STRIKE_ADDED":
+                qs = qs.filter(action__in=("NO_SHOW_STRIKE", "STRIKE_ADDED"))
+            else:
+                qs = qs.filter(action=cleaned_action)
+        if query:
+            q_val = query.strip()
+            matching_student_ids = list(
+                PublicProfile.objects.filter(
+                    Q(name__icontains=q_val) | Q(id_number__icontains=q_val)
+                ).values_list("id", flat=True)
+            )
+            qs = qs.filter(student_id__in=matching_student_ids)
+
         total, items = _paginate_queryset(qs, page, page_size)
+        profile_ids = {item.student_id for item in items} | {
+            item.actor_id for item in items if item.actor_id is not None
+        }
+        profiles_map = {
+            p.id: p for p in PublicProfile.objects.filter(id__in=profile_ids)
+        }
+
+        results = []
+        for item in items:
+            student = profiles_map.get(item.student_id)
+            actor = profiles_map.get(item.actor_id)
+            before = item.strikes_before or 0
+            after = item.strikes_after or 0
+            delta = after - before
+            reason = (
+                "No-show strike applied"
+                if item.action in ("NO_SHOW_STRIKE", "STRIKE_ADDED")
+                else "Strikes reset by admin"
+            )
+            results.append(
+                {
+                    "id": item.id,
+                    "tenant_id": item.tenant_id,
+                    "user_id": item.student_id,
+                    "student_id": item.student_id,
+                    "user_name": student.name if student else str(item.student_id),
+                    "id_number": (student.id_number or "") if student else "",
+                    "actor_id": item.actor_id,
+                    "actor_name": actor.name if actor else None,
+                    "order_id": item.order_id,
+                    "action": item.action,
+                    "delta": delta,
+                    "previous_strikes": item.strikes_before,
+                    "new_strikes": item.strikes_after,
+                    "strikes_after": item.strikes_after,
+                    "reason": reason,
+                    "suspended_until_after": item.suspended_until_after,
+                    "created_at": item.created_at,
+                }
+            )
+
         return {
             "count": total,
             "page": page,
             "page_size": page_size,
-            "results": [
-                {
-                    "id": item.id,
-                    "tenant_id": item.tenant_id,
-                    "student_id": item.student_id,
-                    "actor_id": item.actor_id,
-                    "order_id": item.order_id,
-                    "action": item.action,
-                    "previous_strikes": item.strikes_before,
-                    "new_strikes": item.strikes_after,
-                    "suspended_until_after": item.suspended_until_after,
-                    "created_at": item.created_at,
-                }
-                for item in items
-            ],
+            "results": results,
         }
 
     def record_security_event(
@@ -1132,6 +1389,7 @@ def _serialize_lunch_config(obj: PublicLunchSlotConfig) -> dict[str, Any]:
         "min_notice_minutes": obj.min_notice_minutes,
         "order_cutoff_minutes": obj.order_cutoff_minutes,
         "kitchen_parallelism": obj.kitchen_parallelism,
+        "max_items_per_order": obj.max_items_per_order,
     }
 
 
@@ -1147,6 +1405,7 @@ def _serialize_menu_item(obj: PublicMenuItem) -> dict[str, Any]:
         "tenant_id": obj.tenant_id,
         "canteen_id": obj.canteen_id,
         "name": obj.name,
+        "short_description": obj.short_description,
         "price": str(obj.price),
         "veg_non_veg": obj.veg_non_veg,
         "category": obj.category,
@@ -1177,12 +1436,155 @@ def _serialize_inv_product(obj: PublicInvProduct) -> dict[str, Any]:
     }
 
 
-def _serialize_order(obj: PublicOrder, items: list[PublicOrderItem]) -> dict[str, Any]:
+def fetch_orders_payment_details(
+    order_ids: list[UUID],
+) -> dict[UUID, tuple[str | None, str | None]]:
+    """Batch-fetch (payment_status, transaction_reference_number) for orders without N+1 queries."""
+    if not order_ids:
+        return {}
+
+    result: dict[UUID, tuple[str | None, str | None]] = {oid: (None, None) for oid in order_ids}
+    existing_tables = set(connection.introspection.table_names())
+    if "orders" not in existing_tables:
+        return result
+
+    is_sqlite = connection.vendor == "sqlite"
+    db_order_ids = [oid.hex if is_sqlite else str(oid) for oid in order_ids]
+    placeholders = ", ".join(["%s"] * len(db_order_ids))
+
+    payment_statuses: dict[UUID, str | None] = {}
+    intent_ids_by_order: dict[UUID, UUID] = {}
+    payment_ids_by_order: dict[UUID, UUID] = {}
+
+    with connection.cursor() as cursor:
+        order_cols = {
+            col.name for col in connection.introspection.get_table_description(cursor, "orders")
+        }
+        select_cols = ["id"]
+        for col_name in ("payment_status", "payment_intent_id", "payment_id"):
+            if col_name in order_cols:
+                select_cols.append(col_name)
+
+        if len(select_cols) > 1:
+            cursor.execute(
+                f"SELECT {', '.join(select_cols)} FROM orders WHERE id IN ({placeholders})",
+                db_order_ids,
+            )
+            for row in cursor.fetchall():
+                mapping = dict(zip(select_cols, row))
+                oid = UUID(str(mapping["id"]))
+                if "payment_status" in mapping and mapping["payment_status"] is not None:
+                    payment_statuses[oid] = str(mapping["payment_status"])
+                if mapping.get("payment_intent_id") is not None:
+                    intent_ids_by_order[oid] = UUID(str(mapping["payment_intent_id"]))
+                if mapping.get("payment_id") is not None:
+                    payment_ids_by_order[oid] = UUID(str(mapping["payment_id"]))
+
+        tx_refs_by_order: dict[UUID, str | None] = {}
+        tx_refs_by_intent: dict[UUID, str | None] = {}
+        intent_statuses_by_order: dict[UUID, str | None] = {}
+        intent_statuses_by_intent: dict[UUID, str | None] = {}
+
+        if "payment_intents" in existing_tables:
+            pi_cols = {
+                col.name
+                for col in connection.introspection.get_table_description(cursor, "payment_intents")
+            }
+            pi_select = ["id"]
+            for col_name in ("order_id", "transaction_reference_number", "status"):
+                if col_name in pi_cols:
+                    pi_select.append(col_name)
+
+            where_clauses: list[str] = []
+            params: list[str] = []
+            if "order_id" in pi_cols:
+                where_clauses.append(f"order_id IN ({placeholders})")
+                params.extend(db_order_ids)
+            if intent_ids_by_order:
+                unique_intents = list(dict.fromkeys(intent_ids_by_order.values()))
+                db_intent_ids = [iid.hex if is_sqlite else str(iid) for iid in unique_intents]
+                pi_placeholders = ", ".join(["%s"] * len(db_intent_ids))
+                where_clauses.append(f"id IN ({pi_placeholders})")
+                params.extend(db_intent_ids)
+
+            if where_clauses and len(pi_select) > 1:
+                cursor.execute(
+                    f"SELECT {', '.join(pi_select)} FROM payment_intents WHERE {' OR '.join(where_clauses)}",
+                    params,
+                )
+                for row in cursor.fetchall():
+                    mapping = dict(zip(pi_select, row))
+                    iid = UUID(str(mapping["id"]))
+                    tx_ref_raw = mapping.get("transaction_reference_number")
+                    tx_ref = str(tx_ref_raw) if tx_ref_raw is not None else None
+                    pi_status_raw = mapping.get("status")
+                    pi_status = str(pi_status_raw) if pi_status_raw is not None else None
+
+                    tx_refs_by_intent[iid] = tx_ref
+                    intent_statuses_by_intent[iid] = pi_status
+                    if mapping.get("order_id") is not None:
+                        linked_oid = UUID(str(mapping["order_id"]))
+                        tx_refs_by_order[linked_oid] = tx_ref
+                        intent_statuses_by_order[linked_oid] = pi_status
+
+        if "payments" in existing_tables and payment_ids_by_order:
+            missing_status_pids = [
+                pid
+                for oid, pid in payment_ids_by_order.items()
+                if oid not in payment_statuses
+            ]
+            if missing_status_pids:
+                pay_cols = {
+                    col.name
+                    for col in connection.introspection.get_table_description(cursor, "payments")
+                }
+                if "status" in pay_cols:
+                    unique_pids = list(dict.fromkeys(missing_status_pids))
+                    db_pids = [pid.hex if is_sqlite else str(pid) for pid in unique_pids]
+                    pay_placeholders = ", ".join(["%s"] * len(db_pids))
+                    cursor.execute(
+                        f"SELECT id, status FROM payments WHERE id IN ({pay_placeholders})",
+                        db_pids,
+                    )
+                    pay_status_map = {
+                        UUID(str(r[0])): (str(r[1]) if r[1] is not None else None)
+                        for r in cursor.fetchall()
+                    }
+                    for oid, pid in payment_ids_by_order.items():
+                        if oid not in payment_statuses and pid in pay_status_map:
+                            payment_statuses[oid] = pay_status_map[pid]
+
+    for oid in order_ids:
+        linked_iid = intent_ids_by_order.get(oid)
+        p_status = payment_statuses.get(oid)
+        if p_status is None:
+            p_status = (
+                intent_statuses_by_order.get(oid)
+                or (intent_statuses_by_intent.get(linked_iid) if linked_iid else None)
+            )
+        tx_ref = tx_refs_by_order.get(oid)
+        if tx_ref is None and linked_iid is not None:
+            tx_ref = tx_refs_by_intent.get(linked_iid)
+        result[oid] = (p_status, tx_ref)
+
+    return result
+
+
+def _serialize_order(
+    obj: PublicOrder,
+    items: list[PublicOrderItem],
+    *,
+    payment_status: str | None = None,
+    transaction_reference_number: str | None = None,
+) -> dict[str, Any]:
     return {
         "id": obj.id,
         "tenant_id": obj.tenant_id,
         "canteen_id": obj.canteen_id,
         "user_id": obj.user_id,
+        "payment_id": obj.payment_id,
+        "payment_status": payment_status,
+        "transaction_reference_number": transaction_reference_number,
         "order_number": obj.order_number,
         "status": obj.status,
         "pickup_time": obj.pickup_time,
@@ -1230,10 +1632,13 @@ class DjangoMenuRepository:
         item_id: UUID | None,
         entity: MenuItemEntity,
     ) -> dict[str, Any]:
+        if not PublicCanteen.objects.filter(id=canteen_id, tenant_id=tenant_id).exists():
+            raise NotFoundDomainException("Canteen not found.", code="CANTEEN_NOT_FOUND")
         defaults = {
             "tenant_id": tenant_id,
             "canteen_id": canteen_id,
             "name": entity.name,
+            "short_description": entity.short_description,
             "price": entity.price,
             "veg_non_veg": entity.veg_non_veg,
             "category": entity.category,
@@ -1245,8 +1650,14 @@ class DjangoMenuRepository:
             "updated_at": timezone.now(),
         }
         if item_id is not None:
-            PublicMenuItem.objects.filter(id=item_id, canteen_id=canteen_id).update(**defaults)
-            obj = PublicMenuItem.objects.get(id=item_id)
+            updated = PublicMenuItem.objects.filter(
+                id=item_id,
+                canteen_id=canteen_id,
+                tenant_id=tenant_id,
+            ).update(**defaults)
+            if not updated:
+                raise NotFoundDomainException("Menu item not found.", code="MENU_ITEM_NOT_FOUND")
+            obj = PublicMenuItem.objects.get(id=item_id, canteen_id=canteen_id, tenant_id=tenant_id)
         else:
             obj = PublicMenuItem.objects.create(id=uuid.uuid4(), created_at=timezone.now(), **defaults)
         return _serialize_menu_item(obj)
@@ -1257,23 +1668,42 @@ class DjangoMenuRepository:
         canteen_id: UUID,
         item_id: UUID,
         updates: dict[str, Any],
+        tenant_id: UUID | None = None,
     ) -> dict[str, Any] | None:
-        updated = PublicMenuItem.objects.filter(id=item_id, canteen_id=canteen_id).update(
+        filters: dict[str, Any] = {"id": item_id, "canteen_id": canteen_id}
+        if tenant_id is not None:
+            if not PublicCanteen.objects.filter(id=canteen_id, tenant_id=tenant_id).exists():
+                return None
+            filters["tenant_id"] = tenant_id
+        updated = PublicMenuItem.objects.filter(**filters).update(
             **updates,
             updated_at=timezone.now(),
         )
         if not updated:
             return None
-        return _serialize_menu_item(PublicMenuItem.objects.get(id=item_id))
+        return _serialize_menu_item(PublicMenuItem.objects.get(**filters))
 
-    def delete_menu_item(self, *, canteen_id: UUID, item_id: UUID) -> bool:
+    def delete_menu_item(
+        self,
+        *,
+        canteen_id: UUID,
+        item_id: UUID,
+        tenant_id: UUID | None = None,
+    ) -> bool:
+        filters: dict[str, Any] = {"id": item_id, "canteen_id": canteen_id}
+        if tenant_id is not None:
+            if not PublicCanteen.objects.filter(id=canteen_id, tenant_id=tenant_id).exists():
+                return False
+            filters["tenant_id"] = tenant_id
+        if not PublicMenuItem.objects.filter(**filters).exists():
+            return False
         if PublicOrderItem.objects.filter(menu_item_id=item_id).exists():
             raise ConflictDomainException(
                 "Cannot delete a menu item that appears in existing orders. Mark it sold out instead.",
                 code="MENU_ITEM_IN_USE",
             )
         try:
-            deleted, _ = PublicMenuItem.objects.filter(id=item_id, canteen_id=canteen_id).delete()
+            deleted, _ = PublicMenuItem.objects.filter(**filters).delete()
         except IntegrityError as exc:
             raise ConflictDomainException(
                 "Cannot delete a menu item referenced by existing records.",
@@ -1343,6 +1773,7 @@ class DjangoInventoryRepository:
         quantity: int,
         notes: str,
         created_by: UUID,
+        reference_id: UUID | None = None,
     ) -> dict[str, Any]:
         obj = PublicInvTransaction.objects.create(
             id=uuid.uuid4(),
@@ -1351,6 +1782,7 @@ class DjangoInventoryRepository:
             product_id=product_id,
             transaction_type=transaction_type,
             quantity=quantity,
+            reference_id=reference_id,
             notes=notes,
             created_by=created_by,
             created_at=timezone.now(),
@@ -1360,6 +1792,7 @@ class DjangoInventoryRepository:
             "product_id": obj.product_id,
             "transaction_type": obj.transaction_type,
             "quantity": obj.quantity,
+            "reference_id": obj.reference_id,
             "notes": obj.notes,
             "created_by": obj.created_by,
             "created_at": obj.created_at,
@@ -1589,7 +2022,16 @@ class DjangoOrderRepository:
         items_by_order: dict[UUID, list[PublicOrderItem]] = {}
         for it in PublicOrderItem.objects.filter(order_id__in=order_ids):
             items_by_order.setdefault(it.order_id, []).append(it)
-        return [_serialize_order(o, items_by_order.get(o.id, [])) for o in orders]
+        payment_details = fetch_orders_payment_details(order_ids)
+        return [
+            _serialize_order(
+                o,
+                items_by_order.get(o.id, []),
+                payment_status=payment_details.get(o.id, (None, None))[0],
+                transaction_reference_number=payment_details.get(o.id, (None, None))[1],
+            )
+            for o in orders
+        ]
 
     def list_active_orders_for_user(self, *, tenant_id: UUID, user_id: UUID) -> list[dict[str, Any]]:
         return self._list_orders_for_user_by_statuses(
@@ -1625,6 +2067,7 @@ class DjangoOrderRepository:
         orders.sort(key=lambda o: (o.target_ready_by_time or o.created_at, o.created_at))
 
         order_ids = [o.id for o in orders]
+        payment_details = fetch_orders_payment_details(order_ids)
         order_items = list(PublicOrderItem.objects.filter(order_id__in=order_ids))
         items_by_order: dict[UUID, list[PublicOrderItem]] = {}
         menu_item_ids: set[UUID] = set()
@@ -1658,11 +2101,14 @@ class DjangoOrderRepository:
                         "unit_price": str(it.unit_price) if it.unit_price is not None else "0.00",
                     }
                 )
+            p_status, tx_ref = payment_details.get(order.id, (None, None))
             cards.append(
                 {
                     "id": order.id,
                     "order_number": order.order_number,
                     "status": order.status,
+                    "payment_status": p_status,
+                    "transaction_reference_number": tx_ref,
                     "pickup_time": order.pickup_time,
                     "requested_pickup_time": order.requested_pickup_time,
                     "target_ready_by_time": order.target_ready_by_time,
@@ -1710,6 +2156,9 @@ class DjangoOrderRepository:
         total_tax_amount: Decimal,
         total_amount: Decimal,
         items: list[dict[str, Any]],
+        payment_id: UUID | None = None,
+        payment_intent_id: UUID | None = None,
+        payment_status: str = "PENDING",
     ) -> dict[str, Any]:
         now = timezone.now()
         order = PublicOrder.objects.create(
@@ -1717,6 +2166,9 @@ class DjangoOrderRepository:
             tenant_id=tenant_id,
             canteen_id=canteen_id,
             user_id=user_id,
+            payment_id=payment_id,
+            payment_intent_id=payment_intent_id,
+            payment_status=payment_status,
             order_number=order_number,
             status="PLACED",
             pickup_time=pickup_time,
@@ -1742,6 +2194,49 @@ class DjangoOrderRepository:
         result["subtotal_amount"] = str(subtotal_amount)
         result["total_amount"] = str(total_amount)
         return result
+
+    def create_order_for_payment_intent(
+        self,
+        *,
+        intent_id: UUID,
+        tenant_id: UUID,
+        canteen_id: UUID,
+        user_id: UUID,
+        pickup_slot: datetime,
+        pickup_time: str,
+        subtotal_amount: Decimal,
+        total_tax_amount: Decimal,
+        total_amount: Decimal,
+        items: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        existing = PublicOrder.objects.filter(payment_intent_id=intent_id).first()
+        if existing is not None:
+            order_items = list(PublicOrderItem.objects.filter(order_id=existing.id))
+            return _serialize_order(existing, order_items)
+
+        pickup_time_ist = pickup_slot.astimezone(IST)
+        order_number = self.next_daily_order_number(
+            canteen_id=canteen_id,
+            order_date=pickup_time_ist.date(),
+        )
+        return self.create_order_with_items(
+            tenant_id=tenant_id,
+            canteen_id=canteen_id,
+            user_id=user_id,
+            order_number=order_number,
+            pickup_time=pickup_time,
+            requested_pickup_time=pickup_slot.isoformat(),
+            target_ready_by_time=pickup_slot,
+            prep_time_minutes=10,
+            is_takeaway=False,
+            idempotency_key=str(intent_id),
+            subtotal_amount=subtotal_amount,
+            total_tax_amount=total_tax_amount,
+            total_amount=total_amount,
+            items=items,
+            payment_intent_id=intent_id,
+            payment_status="PAID",
+        )
 
     def update_order_status(
         self,
@@ -2014,3 +2509,177 @@ class DjangoNotificationRepository:
         return list(
             PublicUserDevice.objects.filter(user_id=user_id, is_active=True).values_list("push_token", flat=True)
         )
+
+
+def _serialize_payment_intent(obj: V2PaymentIntentModel) -> dict[str, Any]:
+    return {
+        "id": obj.id,
+        "tenant_id": obj.tenant_id,
+        "canteen_id": obj.canteen_id,
+        "user_id": obj.user_id,
+        "order_id": obj.order_id,
+        "provider": obj.provider,
+        "provider_order_id": obj.provider_order_id,
+        "amount_paise": int(obj.amount_paise),
+        "currency": obj.currency,
+        "status": obj.status,
+        "cart_snapshot": dict(obj.cart_snapshot) if isinstance(obj.cart_snapshot, dict) else {},
+        "pickup_slot": obj.pickup_slot,
+        "expires_at": obj.expires_at,
+        "created_at": obj.created_at,
+    }
+
+
+class DjangoPaymentIntentRepository:
+    def lock_expired_unpaid_intents(
+        self,
+        *,
+        now_utc: datetime,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        qs = _lock_qs_skip_locked(
+            V2PaymentIntentModel.objects.filter(
+                status__in=["CREATED", "PENDING"],
+                order_id__isnull=True,
+                expires_at__lte=now_utc,
+            ).order_by("expires_at", "id"),
+            for_update=True,
+        )[:limit]
+        return [_serialize_payment_intent(obj) for obj in qs]
+
+    def mark_intent_expired(
+        self,
+        *,
+        intent_id: UUID,
+        cart_snapshot: dict[str, Any],
+        updated_at: datetime,
+    ) -> dict[str, Any]:
+        V2PaymentIntentModel.objects.filter(id=intent_id).update(
+            status="EXPIRED",
+            cart_snapshot=cart_snapshot,
+        )
+        return _serialize_payment_intent(V2PaymentIntentModel.objects.get(id=intent_id))
+
+
+def _serialize_auth_orphan(obj: PublicAuthOrphanAuditLog) -> dict[str, Any]:
+    return {
+        "id": str(obj.id),
+        "auth_user_id": str(obj.auth_user_id),
+        "tenant_id": str(obj.tenant_id),
+        "operation": obj.operation,
+        "status": obj.status,
+        "failure_reason": obj.failure_reason,
+        "attempt_count": int(obj.attempt_count),
+        "created_at": obj.created_at.isoformat() if obj.created_at else None,
+        "last_attempted_at": obj.last_attempted_at.isoformat() if obj.last_attempted_at else None,
+        "resolved_at": obj.resolved_at.isoformat() if obj.resolved_at else None,
+    }
+
+
+class DjangoAuthOrphanAuditRepository:
+    def record_orphan(
+        self,
+        *,
+        auth_user_id: UUID,
+        tenant_id: UUID,
+        operation: str,
+        failure_reason: str,
+        attempted_at: datetime,
+    ) -> dict[str, Any]:
+        with transaction.atomic():
+            existing = _lock_qs(
+                PublicAuthOrphanAuditLog.objects.filter(
+                    auth_user_id=auth_user_id,
+                    operation=operation,
+                ).exclude(status="RESOLVED"),
+                True,
+            ).first()
+            if existing is not None:
+                existing.status = "FAILED"
+                existing.failure_reason = failure_reason
+                existing.attempt_count = int(existing.attempt_count) + 1
+                existing.last_attempted_at = attempted_at
+                existing.save(
+                    update_fields=[
+                        "status",
+                        "failure_reason",
+                        "attempt_count",
+                        "last_attempted_at",
+                    ]
+                )
+                return _serialize_auth_orphan(existing)
+
+            created = PublicAuthOrphanAuditLog.objects.create(
+                auth_user_id=auth_user_id,
+                tenant_id=tenant_id,
+                operation=operation,
+                status="FAILED",
+                failure_reason=failure_reason,
+                attempt_count=1,
+                created_at=attempted_at,
+                last_attempted_at=attempted_at,
+            )
+            return _serialize_auth_orphan(created)
+
+    def list_orphans(
+        self,
+        *,
+        tenant_id: UUID | None = None,
+        status: str | None = None,
+        page: int = 1,
+        page_size: int = 25,
+    ) -> dict[str, Any]:
+        qs = PublicAuthOrphanAuditLog.objects.all().order_by("-last_attempted_at", "-created_at")
+        if tenant_id is not None:
+            qs = qs.filter(tenant_id=tenant_id)
+        if status:
+            qs = qs.filter(status=status)
+        total, items = _paginate_queryset(qs, page, page_size)
+        return {
+            "count": total,
+            "page": page,
+            "page_size": page_size,
+            "results": [_serialize_auth_orphan(obj) for obj in items],
+        }
+
+    def get_for_update(self, orphan_id: UUID) -> dict[str, Any] | None:
+        obj = _lock_qs(
+            PublicAuthOrphanAuditLog.objects.filter(id=orphan_id),
+            True,
+        ).first()
+        return _serialize_auth_orphan(obj) if obj is not None else None
+
+    def claim_for_retry(self, orphan_id: UUID) -> dict[str, Any]:
+        obj = PublicAuthOrphanAuditLog.objects.get(id=orphan_id)
+        obj.status = "PENDING"
+        obj.save(update_fields=["status"])
+        return _serialize_auth_orphan(obj)
+
+    def mark_resolved(
+        self,
+        *,
+        orphan_id: UUID,
+        resolved_at: datetime,
+    ) -> dict[str, Any]:
+        obj = PublicAuthOrphanAuditLog.objects.get(id=orphan_id)
+        obj.status = "RESOLVED"
+        obj.resolved_at = resolved_at
+        obj.last_attempted_at = resolved_at
+        obj.attempt_count = int(obj.attempt_count) + 1
+        obj.save(update_fields=["status", "resolved_at", "last_attempted_at", "attempt_count"])
+        return _serialize_auth_orphan(obj)
+
+    def mark_retry_failed(
+        self,
+        *,
+        orphan_id: UUID,
+        failure_reason: str,
+        attempted_at: datetime,
+    ) -> dict[str, Any]:
+        obj = PublicAuthOrphanAuditLog.objects.get(id=orphan_id)
+        obj.status = "FAILED"
+        obj.failure_reason = failure_reason
+        obj.last_attempted_at = attempted_at
+        obj.attempt_count = int(obj.attempt_count) + 1
+        obj.save(update_fields=["status", "failure_reason", "last_attempted_at", "attempt_count"])
+        return _serialize_auth_orphan(obj)

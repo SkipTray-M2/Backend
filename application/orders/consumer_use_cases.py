@@ -10,6 +10,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 from application.canteens.consumer_use_cases import (
     config_entity_from_row,
+    enforce_canteen_max_order_items,
     verify_canteen_in_tenant,
 )
 from application.common.uow import UnitOfWork
@@ -107,7 +108,11 @@ class PlaceOrderUseCase:
 
         aggregated_qty: dict[UUID, int] = {}
         for entry in cmd.items:
-            if entry.quantity <= 0:
+            if (
+                isinstance(entry.quantity, bool)
+                or not isinstance(entry.quantity, int)
+                or entry.quantity <= 0
+            ):
                 raise ValidationDomainException("Item quantity must be >= 1.", code="INVALID_QUANTITY")
             aggregated_qty[entry.menu_item_id] = aggregated_qty.get(entry.menu_item_id, 0) + entry.quantity
 
@@ -144,6 +149,10 @@ class PlaceOrderUseCase:
 
             config_row = self._canteen_repo.get_lunch_slot_config(cmd.canteen_id, for_update=True)
             config = config_entity_from_row(config_row)
+            enforce_canteen_max_order_items(
+                (entry.quantity for entry in cmd.items),
+                config_row=config_row,
+            )
 
             locked_items = self._menu_repo.get_menu_items_by_ids(sorted_item_ids, for_update=True)
             items_by_id = {item["id"]: item for item in locked_items}

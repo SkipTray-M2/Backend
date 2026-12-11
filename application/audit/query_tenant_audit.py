@@ -49,6 +49,8 @@ class QueryTenantAuditUseCase:
         actor_tenant_id: UUID | None,
         resolved_tenant_id: UUID,
         student_id: UUID | None = None,
+        query: str | None = None,
+        action: str | None = None,
         page: int = 1,
         page_size: int = 20,
     ) -> dict[str, Any]:
@@ -58,6 +60,8 @@ class QueryTenantAuditUseCase:
         return self._audit_repo.list_strike_logs(
             tenant_id=resolved_tenant_id,
             student_id=student_id,
+            query=query,
+            action=action,
             page=page,
             page_size=page_size,
         )

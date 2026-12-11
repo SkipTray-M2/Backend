@@ -28,6 +28,9 @@ def _to_decimal_2dp(value: Decimal | str | int | float, *, field_name: str) -> D
     return dec.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
+SHORT_DESCRIPTION_MAX_LENGTH = 200
+
+
 @dataclass(frozen=True)
 class MenuItemEntity:
     """Validated canteen menu item aggregate."""
@@ -43,6 +46,7 @@ class MenuItemEntity:
     inv_product_id: UUID | None = None
     is_sold_out: bool = False
     is_available: bool = True
+    short_description: str | None = None
 
     def __post_init__(self) -> None:
         cleaned_name = (self.name or "").strip()
@@ -84,6 +88,19 @@ class MenuItemEntity:
             )
 
         object.__setattr__(self, "description", (self.description or "").strip()[:500])
+        if self.short_description is not None:
+            if not isinstance(self.short_description, str):
+                raise ValidationDomainException(
+                    "short_description must be a string.",
+                    code="INVALID_SHORT_DESCRIPTION",
+                )
+            trimmed_short = self.short_description.strip()
+            if len(trimmed_short) > SHORT_DESCRIPTION_MAX_LENGTH:
+                raise ValidationDomainException(
+                    f"short_description must be at most {SHORT_DESCRIPTION_MAX_LENGTH} characters.",
+                    code="INVALID_SHORT_DESCRIPTION",
+                )
+            object.__setattr__(self, "short_description", trimmed_short or None)
 
         if self.gst_rate_percent is not None:
             gst_dec = _to_decimal_2dp(self.gst_rate_percent, field_name="gst_rate_percent")

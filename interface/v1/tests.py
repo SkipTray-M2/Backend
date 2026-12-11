@@ -62,6 +62,8 @@ def _build_ddl_statements(is_postgres: bool) -> list[str]:
             id {uuid_type} PRIMARY KEY,
             name TEXT NOT NULL,
             id_number TEXT NULL,
+            department TEXT NULL,
+            phone_number TEXT NULL,
             role TEXT NOT NULL DEFAULT 'STUDENT',
             strike_count INTEGER NOT NULL DEFAULT 0,
             suspended_until {dt_type} NULL,
@@ -87,6 +89,8 @@ def _build_ddl_statements(is_postgres: bool) -> list[str]:
             canteen_id {uuid_type} NOT NULL,
             user_id {uuid_type} NOT NULL,
             payment_id {uuid_type} NULL,
+            payment_intent_id {uuid_type} NULL,
+            payment_status TEXT NOT NULL DEFAULT 'PENDING',
             status TEXT NOT NULL DEFAULT 'PLACED',
             order_number INTEGER NOT NULL DEFAULT 1,
             pickup_time TEXT NOT NULL DEFAULT '12:00',
@@ -126,6 +130,7 @@ def _build_ddl_statements(is_postgres: bool) -> list[str]:
             max_concurrent_orders INTEGER DEFAULT 15,
             order_cutoff_minutes INTEGER DEFAULT 15,
             kitchen_parallelism INTEGER NOT NULL DEFAULT 3,
+            max_items_per_order INTEGER NOT NULL DEFAULT 5,
             slot_mode TEXT NOT NULL DEFAULT 'FIXED',
             created_at {dt_type} NULL,
             updated_at {dt_type} NULL
@@ -203,6 +208,7 @@ def _build_ddl_statements(is_postgres: bool) -> list[str]:
             tenant_id {uuid_type} NOT NULL,
             canteen_id {uuid_type} NOT NULL,
             name TEXT NOT NULL,
+            short_description TEXT NULL,
             veg_non_veg TEXT NOT NULL DEFAULT 'VEG',
             is_sold_out BOOLEAN NOT NULL DEFAULT FALSE,
             price {num_type} NOT NULL DEFAULT 0,
@@ -313,7 +319,7 @@ def _build_ddl_statements(is_postgres: bool) -> list[str]:
         CREATE TABLE IF NOT EXISTS admin_provisioning_audit_log (
             id {uuid_type} PRIMARY KEY,
             tenant_id {uuid_type} NOT NULL,
-            actor_id {uuid_type} NOT NULL,
+            actor_id {uuid_type} NULL,
             target_user_id {uuid_type} NULL,
             canteen_id {uuid_type} NULL,
             action TEXT NOT NULL,
@@ -472,9 +478,13 @@ class SuperAdminControlPlaneV1Tests(APITestCase):
         self.assertEqual(resp.status_code, status.HTTP_401_UNAUTHORIZED)
         self.assertEqual(resp.data["code"], "UNAUTHORIZED")
 
-        # UNI_ADMIN -> 403
+        # UNI_ADMIN -> /accounts/me resolves tenant_slug from user.tenant_id; platform metrics -> 403
         self._auth(self.uni_token)
-        resp = self.client.get("/api/v1/accounts/me")
+        me_uni = self.client.get("/api/v1/accounts/me")
+        self.assertEqual(me_uni.status_code, status.HTTP_200_OK)
+        self.assertEqual(me_uni.data["tenant_slug"], "anna-univ")
+
+        resp = self.client.get("/api/v1/platform/metrics")
         self.assertEqual(resp.status_code, status.HTTP_403_FORBIDDEN)
         self.assertEqual(resp.data["code"], "FORBIDDEN")
 

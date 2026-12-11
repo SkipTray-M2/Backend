@@ -13,7 +13,11 @@ from domain.accounts.policies import (
     SUPER_ADMIN_ROLE,
     UNI_ADMIN_ROLE,
 )
-from domain.common.exceptions import PasswordSetupRequiredException, TenantSuspendedException
+from domain.common.exceptions import (
+    PasswordSetupRequiredException,
+    TenantAccessDeniedException,
+    TenantSuspendedException,
+)
 from infrastructure.persistence.models import PublicTenant
 
 
@@ -37,18 +41,18 @@ class IsCanteenAdmin(BasePermission):
 
     def has_permission(self, request, view) -> bool:
         user = getattr(request, "user", None)
-        tenant = getattr(request, "tenant", None)
-        if tenant is None:
-            tenant_slug = (request.headers.get("X-Tenant-Slug") or "").strip()
-            if tenant_slug:
-                tenant = PublicTenant.objects.filter(slug=tenant_slug, is_active=True).first()
         if not user or not getattr(user, "is_authenticated", False):
             return False
         if getattr(user, "must_change_password", False):
             return False
         if getattr(user, "role", None) != CANTEEN_ADMIN_ROLE:
             return False
-        if tenant is None or getattr(user, "tenant_id", None) is None:
+        if getattr(user, "tenant_id", None) is None:
+            return False
+        tenant = getattr(request, "tenant", None)
+        if tenant is None:
+            tenant = PublicTenant.objects.filter(id=user.tenant_id, is_active=True).first()
+        if tenant is None:
             return False
         if str(user.tenant_id) != str(tenant.id):
             return False
@@ -108,13 +112,17 @@ class ResolveTenantPermission(BasePermission):
         if header_tid:
             try:
                 if UUID(header_tid.strip()) != tenant.id:
-                    return False
-            except ValueError:
-                return False
+                    raise TenantAccessDeniedException()
+            except ValueError as exc:
+                raise TenantAccessDeniedException() from exc
 
         header_slug = request.headers.get("X-Tenant-Slug")
         if header_slug and header_slug.strip().lower() != tenant.slug:
-            return False
+            raise TenantAccessDeniedException()
+
+        query_slug = request.GET.get("tenant")
+        if query_slug and query_slug.strip().lower() != tenant.slug:
+            raise TenantAccessDeniedException()
 
         request.tenant = tenant
         return True

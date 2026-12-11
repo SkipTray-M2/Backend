@@ -431,6 +431,36 @@ class StrikeAuditLogView(BaseSuperAdminAPIView):
         return Response(data, status=status.HTTP_200_OK)
 
 
+class AuthOrphanAuditLogView(BaseSuperAdminAPIView):
+    def get(self, request):
+        uc = build_use_cases()["list_auth_orphans"]
+        data = uc.execute(
+            actor_role=request.user.role,
+            tenant_id=_parse_optional_uuid(request.GET.get("tenant_id"), "tenant_id"),
+            status=request.GET.get("status"),
+            page=_parse_int(request.GET.get("page"), 1, "page"),
+            page_size=_parse_int(request.GET.get("page_size"), 25, "page_size"),
+            actor_must_change_password=_actor_must_change_password(request),
+        )
+        return Response(data, status=status.HTTP_200_OK)
+
+
+class RetryAuthOrphanView(BaseSuperAdminAPIView):
+    def post(self, request, orphan_id: str):
+        uc = build_use_cases()["retry_auth_orphan"]
+        data = uc.execute(
+            actor_role=request.user.role,
+            orphan_id=_parse_uuid(orphan_id, "orphan_id"),
+            actor_must_change_password=_actor_must_change_password(request),
+        )
+        http_status = (
+            status.HTTP_200_OK
+            if data.get("status") == "RESOLVED"
+            else status.HTTP_502_BAD_GATEWAY
+        )
+        return Response(data, status=http_status)
+
+
 # --- PRD 1B (Consumer) Views ---
 
 
@@ -567,6 +597,8 @@ class CancelOrderView(BaseConsumerAPIView):
 
 
 class RequestCollectionOTPView(BaseConsumerAPIView):
+    throttle_scope = "pickup_verify"
+
     def post(self, request, order_id: str):
         uc = build_use_cases()["request_collection_otp"]
         data = uc.execute(
@@ -647,6 +679,7 @@ class CanteenMenuItemDetailView(BaseCanteenAdminAPIView):
     def delete(self, request, canteen_id: str, item_id: str):
         uc = build_use_cases()["delete_menu_item"]
         uc.execute(
+            tenant_id=request.tenant.id,
             canteen_id=_parse_uuid(canteen_id, "canteen_id"),
             item_id=_parse_uuid(item_id, "item_id"),
         )
@@ -717,13 +750,20 @@ class CanteenScheduleView(BaseCanteenAdminAPIView):
         return Response(data, status=status.HTTP_200_OK)
 
     def put(self, request, canteen_id: str):
-        serializer = LunchSlotConfigSerializer(data=request.data)
+        return self._update(request, canteen_id, partial=False)
+
+    def patch(self, request, canteen_id: str):
+        return self._update(request, canteen_id, partial=True)
+
+    def _update(self, request, canteen_id: str, *, partial: bool):
+        serializer = LunchSlotConfigSerializer(data=request.data, partial=partial)
         serializer.is_valid(raise_exception=True)
         uc = build_use_cases()["update_canteen_schedule"]
         updated = uc.execute(
             tenant_id=request.tenant.id,
             canteen_id=_parse_uuid(canteen_id, "canteen_id"),
             payload=serializer.validated_data,
+            partial=partial,
         )
         return Response(updated, status=status.HTTP_200_OK)
 
@@ -805,6 +845,7 @@ class ReviewReplyView(BaseCanteenAdminAPIView):
         serializer.is_valid(raise_exception=True)
         uc = build_use_cases()["reply_to_review"]
         updated = uc.execute(
+            tenant_id=request.tenant.id,
             actor_canteen_id=request.user.canteen_id,
             review_id=_parse_uuid(review_id, "review_id"),
             admin_reply=serializer.validated_data["admin_reply"],

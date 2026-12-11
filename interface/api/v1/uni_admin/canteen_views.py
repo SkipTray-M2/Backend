@@ -7,6 +7,7 @@ from rest_framework.response import Response
 
 from application.canteens.create_canteen import CreateCanteenCommand
 from application.canteens.delete_canteen import DeleteCanteenCommand
+from application.canteens.update_canteen import UpdateCanteenCommand
 from infrastructure.auth.permissions import (
     IsUniAdmin,
     MustChangePasswordCompleted,
@@ -17,7 +18,10 @@ from interface.api.v1.uni_admin.base import (
     BaseUniAdminAPIView,
     resolve_request_tenant,
 )
-from interface.api.v1.uni_admin.serializers import CreateCanteenSerializer
+from interface.api.v1.uni_admin.serializers import (
+    CreateCanteenSerializer,
+    UpdateCanteenSerializer,
+)
 from interface.v1.container import build_use_cases
 from interface.v1.views import _client_ip, _parse_uuid
 
@@ -29,14 +33,10 @@ class CanteenListCreateView(BaseAuthenticatedV1APIView):
         return [IsUniAdmin(), MustChangePasswordCompleted()]
 
     def get(self, request):
-        if request.headers.get("X-Tenant-Slug") or request.GET.get("tenant"):
-            resolved_tenant_id = resolve_request_tenant(request)["id"]
-        else:
-            resolved_tenant_id = request.tenant.id
         canteens = build_use_cases()["uni_list_canteens"].execute(
             actor_role=request.user.role,
             actor_tenant_id=request.user.tenant_id,
-            resolved_tenant_id=resolved_tenant_id,
+            resolved_tenant_id=request.tenant.id,
         )
         return Response({"results": canteens}, status=status.HTTP_200_OK)
 
@@ -59,6 +59,31 @@ class CanteenListCreateView(BaseAuthenticatedV1APIView):
 
 
 class CanteenDeleteView(BaseUniAdminAPIView):
+    def _update(self, request, canteen_id):
+        tenant = resolve_request_tenant(request)
+        cid = _parse_uuid(canteen_id, "canteen_id")
+        serializer = UpdateCanteenSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        cmd = UpdateCanteenCommand(
+            actor_id=request.user.id,
+            actor_role=request.user.role,
+            actor_tenant_id=request.user.tenant_id,
+            resolved_tenant_id=tenant["id"],
+            canteen_id=cid,
+            name=serializer.validated_data.get("name"),
+            code=serializer.validated_data.get("code"),
+            is_active=serializer.validated_data.get("is_active"),
+            ip_address=_client_ip(request),
+        )
+        updated = build_use_cases()["uni_update_canteen"].execute(cmd)
+        return Response(updated, status=status.HTTP_200_OK)
+
+    def patch(self, request, canteen_id):
+        return self._update(request, canteen_id)
+
+    def put(self, request, canteen_id):
+        return self._update(request, canteen_id)
+
     def delete(self, request, canteen_id):
         tenant = resolve_request_tenant(request)
         cid = _parse_uuid(canteen_id, "canteen_id")
@@ -72,3 +97,6 @@ class CanteenDeleteView(BaseUniAdminAPIView):
         )
         build_use_cases()["uni_delete_canteen"].execute(cmd)
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+CanteenDetailView = CanteenDeleteView

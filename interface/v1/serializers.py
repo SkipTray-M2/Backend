@@ -4,6 +4,26 @@ from __future__ import annotations
 
 from rest_framework import serializers
 
+from domain.canteens.entities import SHORT_DESCRIPTION_MAX_LENGTH
+
+
+class StrictOptionalCharField(serializers.CharField):
+    """CharField that rejects non-string values rather than coercing scalars."""
+
+    def to_internal_value(self, data):
+        if not isinstance(data, str):
+            self.fail("invalid")
+        return super().to_internal_value(data)
+
+
+class StrictPositiveIntField(serializers.IntegerField):
+    """IntegerField that rejects booleans and floats."""
+
+    def to_internal_value(self, data):
+        if isinstance(data, (bool, float)):
+            self.fail("invalid")
+        return super().to_internal_value(data)
+
 
 # --- PRD 5B ---
 
@@ -67,7 +87,7 @@ class SuperAdminCreateTenantSerializer(serializers.Serializer):
 
 class _PartialTenantSettingsSerializer(serializers.Serializer):
     display_name = serializers.CharField(max_length=150, required=False)
-    logo_url = serializers.CharField(required=False, allow_blank=True)
+    logo_url = serializers.CharField(required=False, allow_blank=True, allow_null=True)
     primary_color = serializers.CharField(required=False)
     timezone = serializers.CharField(required=False)
 
@@ -78,7 +98,7 @@ class SuperAdminUpdateTenantSerializer(serializers.Serializer):
     code = serializers.CharField(max_length=40, required=False)
     is_active = serializers.BooleanField(required=False)
     display_name = serializers.CharField(max_length=150, required=False)
-    logo_url = serializers.CharField(required=False, allow_blank=True)
+    logo_url = serializers.CharField(required=False, allow_blank=True, allow_null=True)
     primary_color = serializers.CharField(required=False)
     timezone = serializers.CharField(required=False)
     settings = _PartialTenantSettingsSerializer(required=False)
@@ -92,6 +112,8 @@ class SuperAdminUpdateTenantSerializer(serializers.Serializer):
             for key in ("display_name", "logo_url", "primary_color", "timezone"):
                 if key in nested_settings and key not in attrs:
                     attrs[key] = nested_settings[key]
+        if "logo_url" in attrs and attrs["logo_url"] is None:
+            attrs["logo_url"] = ""
         return attrs
 
 
@@ -180,6 +202,12 @@ class RegisterDeviceSerializer(serializers.Serializer):
 
 class MenuItemSerializer(serializers.Serializer):
     name = serializers.CharField(max_length=100)
+    short_description = StrictOptionalCharField(
+        max_length=SHORT_DESCRIPTION_MAX_LENGTH,
+        required=False,
+        allow_null=True,
+        allow_blank=True,
+    )
     description = serializers.CharField(required=False, allow_blank=True, default="")
     price = serializers.DecimalField(max_digits=10, decimal_places=2)
     veg_non_veg = serializers.ChoiceField(choices=["VEG", "NON_VEG", "EGG"])
@@ -243,6 +271,7 @@ class LunchSlotConfigSerializer(serializers.Serializer):
     min_notice_minutes = serializers.IntegerField(min_value=0, default=10)
     order_cutoff_minutes = serializers.IntegerField(min_value=0, default=5)
     kitchen_parallelism = serializers.IntegerField(min_value=1, default=3)
+    max_items_per_order = StrictPositiveIntField(min_value=1, required=False)
 
 
 class CanteenTaxConfigSerializer(serializers.Serializer):

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from django.http import JsonResponse
-from django.urls import re_path
+from django.urls import include, re_path
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 
@@ -37,6 +37,10 @@ from interface.api.v1.uni_admin.canteen_views import (
     CanteenDeleteView,
     CanteenListCreateView,
 )
+from interface.api.v1.uni_admin.student_provisioning_views import (
+    StudentProvisioningImportView,
+    StudentProvisioningTemplateView,
+)
 from interface.api.v1.uni_admin.tenant_settings_views import CurrentTenantSettingsView
 from interface.v1.canteens.quick_menu_views import (
     ItemSoldOutToggleView,
@@ -47,6 +51,7 @@ from interface.v1.orders.handover_views import (
     ResetOTPView,
     VerifyPickupView,
 )
+from interface.v1.orders.views import OrderPlaceView
 from interface.v1.views import (
     ActiveOrdersView,
     CancelOrderView,
@@ -63,17 +68,18 @@ from interface.v1.views import (
     CanteenTaxConfigView,
     MarkOrderNoShowView,
     OrderHistoryView,
-    OrderPlaceView,
     PlatformMetricsView,
     ProvisionCanteenStaffView,
     ProvisioningAuditLogView,
     ProvisionUniAdminView,
     ReorderExecuteView,
     ReorderPreviewView,
+    RetryAuthOrphanView,
     ReviewReplyView,
     ReviewsView,
     SecurityAuditLogView,
     StrikeAuditLogView,
+    AuthOrphanAuditLogView,
     SuperAdminOverviewView,
     SuperAdminTenantDetailView,
     SuperAdminTenantsView,
@@ -94,6 +100,7 @@ _REVIEW_UUID = r"(?P<review_id>[0-9a-fA-F-]{36})"
 _ORDER_UUID = r"(?P<order_id>[0-9a-fA-F-]{36})"
 _USER_UUID = r"(?P<user_id>[0-9a-fA-F-]{36})"
 _FAV_UUID = r"(?P<favorite_id>[0-9a-fA-F-]{36})"
+_ORPHAN_UUID = r"(?P<orphan_id>[0-9a-fA-F-]{36})"
 
 
 @csrf_exempt
@@ -116,6 +123,8 @@ urlpatterns = [
     re_path(r"^platform/audit/provisioning/?$", ProvisioningAuditLogView.as_view(), name="platform-audit-provisioning"),
     re_path(r"^platform/audit/strikes/?$", StrikeAuditLogView.as_view(), name="platform-audit-strikes"),
     re_path(r"^platform/audit/security/?$", SecurityAuditLogView.as_view(), name="platform-audit-security"),
+    re_path(r"^platform/audit/auth-orphans/?$", AuthOrphanAuditLogView.as_view(), name="platform-audit-auth-orphans"),
+    re_path(rf"^platform/audit/auth-orphans/{_ORPHAN_UUID}/retry/?$", RetryAuthOrphanView.as_view(), name="platform-audit-auth-orphan-retry"),
     re_path(r"^tenants/?$", TenantListCreateView.as_view(), name="tenants-list-create"),
     re_path(rf"^tenants/{_UUID}/settings/?$", TenantSettingsUpdateView.as_view(), name="tenant-settings"),
     re_path(rf"^tenants/{_UUID}/status/?$", TenantStatusToggleView.as_view(), name="tenant-status"),
@@ -164,6 +173,16 @@ urlpatterns = [
     re_path(r"^audit/provisioning/?$", UnifiedProvisioningAuditView.as_view(), name="audit-provisioning"),
     re_path(r"^audit/strikes/?$", UniStrikeAuditView.as_view(), name="audit-strikes"),
     re_path(r"^audit/security/?$", UnifiedSecurityAuditView.as_view(), name="audit-security"),
+    re_path(
+        r"^uni-admin/students/provisioning/template/?$",
+        StudentProvisioningTemplateView.as_view(),
+        name="uni-admin-student-provisioning-template",
+    ),
+    re_path(
+        r"^uni-admin/students/provisioning/import/?$",
+        StudentProvisioningImportView.as_view(),
+        name="uni-admin-student-provisioning-import",
+    ),
     # PRD 1B Consumer Backend
     re_path(r"^accounts/devices/?$", RegisterDeviceView.as_view(), name="accounts-devices"),
     re_path(rf"^canteens/{_CANTEEN_UUID}/slots/?$", CanteenSlotsView.as_view(), name="canteen-slots"),
@@ -177,4 +196,6 @@ urlpatterns = [
     re_path(rf"^orders/{_ORDER_UUID}/cancel/?$", CancelOrderView.as_view(), name="order-cancel"),
     re_path(rf"^orders/{_ORDER_UUID}/request-otp/?$", RequestCollectionOTPView.as_view(), name="order-request-otp"),
     re_path(r"^orders/?$", OrderPlaceView.as_view(), name="orders-place"),
+    # PRD 6B - BE 1: Payment Intents & Status APIs
+    re_path(r"^payments/", include("interface.v1.payments.urls")),
 ]

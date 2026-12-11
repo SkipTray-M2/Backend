@@ -3,17 +3,39 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import UTC, datetime
+import logging
 from typing import Any, Callable
 from uuid import UUID
 
 from application.common.uow import UnitOfWork
-from application.ports import AuditLogRepository, SupabaseAuthGateway, TenantRepository
+from application.ports import (
+    AuditLogRepository,
+    AuthOrphanAuditRepository,
+    SupabaseAuthGateway,
+    TenantRepository,
+)
 from domain.accounts.policies import verify_super_admin_access
 from domain.common.exceptions import (
+    ConflictDomainException,
     NotFoundDomainException,
     SlugExistsException,
     ValidationDomainException,
 )
+
+logger = logging.getLogger(__name__)
+
+_VALID_ORPHAN_STATUSES = frozenset({"PENDING", "FAILED", "RESOLVED"})
+
+
+def _format_safe_error(exc: Exception) -> str:
+    msg = str(exc).strip()
+    for sensitive in ("Bearer ", "apikey", "service_role", "eyJ"):
+        if sensitive in msg:
+            msg = "Redacted upstream auth error."
+            break
+    summary = f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
+    return summary[:300]
 from domain.tenants.entities import (
     TenantEntity,
     TenantSettingsEntity,
@@ -421,12 +443,14 @@ class DeleteTenantCascadeUseCase:
         uow_factory: Callable[[], UnitOfWork],
         tenant_repo: TenantRepository,
         auth_gateway: SupabaseAuthGateway,
+        orphan_audit_repo: AuthOrphanAuditRepository | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._tenant_repo = tenant_repo
         self._auth_gateway = auth_gateway
+        self._orphan_audit_repo = orphan_audit_repo
 
-    def execute(self, cmd: DeleteTenantCommand) -> None:
+    def execute(self, cmd: DeleteTenantCommand) -> dict[str, Any]:
         verify_super_admin_access(
             cmd.actor_role,
             must_change_password=cmd.actor_must_change_password,
@@ -445,9 +469,141 @@ class DeleteTenantCascadeUseCase:
             self._tenant_repo.delete_tenant_cascade(cmd.tenant_id)
 
         # Best-effort Supabase Auth cleanup after DB transaction commits.
+        orphan_user_ids: list[str] = []
         for user_id in deleted_user_ids:
             try:
                 self._auth_gateway.delete_user(user_id)
-            except Exception:
-                # Non-fatal after DB teardown; logged in gateway.
-                continue
+            except Exception as exc:
+                reason = _format_safe_error(exc)
+                attempted_at = datetime.now(UTC)
+                orphan_user_ids.append(str(user_id))
+                logger.warning(
+                    "Supabase Auth user cleanup failed after tenant delete: tenant_id=%s auth_user_id=%s error=%s",
+                    cmd.tenant_id,
+                    user_id,
+                    type(exc).__name__,
+                )
+                if self._orphan_audit_repo is not None:
+                    try:
+                        self._orphan_audit_repo.record_orphan(
+                            auth_user_id=user_id,
+                            tenant_id=cmd.tenant_id,
+                            operation="TENANT_DELETE_AUTH_CLEANUP",
+                            failure_reason=reason,
+                            attempted_at=attempted_at,
+                        )
+                    except Exception as audit_exc:
+                        logger.error(
+                            "Failed to persist Supabase Auth orphan audit record: "
+                            "tenant_id=%s auth_user_id=%s auth_error=%s audit_error=%s",
+                            cmd.tenant_id,
+                            user_id,
+                            type(exc).__name__,
+                            type(audit_exc).__name__,
+                        )
+
+        return {
+            "deleted_user_count": len(deleted_user_ids),
+            "orphan_user_ids": orphan_user_ids,
+        }
+
+
+class ListAuthOrphanAuditsUseCase:
+    def __init__(self, orphan_audit_repo: AuthOrphanAuditRepository) -> None:
+        self._orphan_audit_repo = orphan_audit_repo
+
+    def execute(
+        self,
+        *,
+        actor_role: str,
+        tenant_id: UUID | None = None,
+        status: str | None = None,
+        page: int = 1,
+        page_size: int = 25,
+        actor_must_change_password: bool = False,
+    ) -> dict[str, Any]:
+        verify_super_admin_access(
+            actor_role,
+            must_change_password=actor_must_change_password,
+        )
+        normalized_status: str | None = None
+        if status is not None and status.strip():
+            normalized_status = status.strip().upper()
+            if normalized_status not in _VALID_ORPHAN_STATUSES:
+                raise ValidationDomainException(
+                    "Invalid orphan audit status.",
+                    code="INVALID_STATUS",
+                )
+        if page < 1 or page_size < 1 or page_size > 100:
+            raise ValidationDomainException(
+                "Invalid pagination parameters.",
+                code="INVALID_PAGINATION",
+            )
+        return self._orphan_audit_repo.list_orphans(
+            tenant_id=tenant_id,
+            status=normalized_status,
+            page=page,
+            page_size=page_size,
+        )
+
+
+class RetryAuthOrphanCleanupUseCase:
+    def __init__(
+        self,
+        uow_factory: Callable[[], UnitOfWork],
+        orphan_audit_repo: AuthOrphanAuditRepository,
+        auth_gateway: SupabaseAuthGateway,
+    ) -> None:
+        self._uow_factory = uow_factory
+        self._orphan_audit_repo = orphan_audit_repo
+        self._auth_gateway = auth_gateway
+
+    def execute(
+        self,
+        *,
+        actor_role: str,
+        orphan_id: UUID,
+        actor_must_change_password: bool = False,
+    ) -> dict[str, Any]:
+        verify_super_admin_access(
+            actor_role,
+            must_change_password=actor_must_change_password,
+        )
+
+        with self._uow_factory():
+            orphan = self._orphan_audit_repo.get_for_update(orphan_id)
+            if orphan is None:
+                raise NotFoundDomainException(
+                    "Auth orphan audit record not found.",
+                    code="AUTH_ORPHAN_NOT_FOUND",
+                )
+            if orphan["status"] == "RESOLVED":
+                raise ConflictDomainException(
+                    "Auth orphan audit record is already resolved.",
+                    code="ALREADY_RESOLVED",
+                )
+            if orphan["status"] == "PENDING":
+                raise ConflictDomainException(
+                    "Auth orphan cleanup retry is already in progress.",
+                    code="RETRY_IN_PROGRESS",
+                )
+            self._orphan_audit_repo.claim_for_retry(orphan_id)
+            auth_user_id = UUID(str(orphan["auth_user_id"]))
+
+        now_utc = datetime.now(UTC)
+        try:
+            self._auth_gateway.delete_user(auth_user_id)
+        except Exception as exc:
+            reason = _format_safe_error(exc)
+            with self._uow_factory():
+                return self._orphan_audit_repo.mark_retry_failed(
+                    orphan_id=orphan_id,
+                    failure_reason=reason,
+                    attempted_at=now_utc,
+                )
+
+        with self._uow_factory():
+            return self._orphan_audit_repo.mark_resolved(
+                orphan_id=orphan_id,
+                resolved_at=now_utc,
+            )

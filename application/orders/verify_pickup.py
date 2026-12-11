@@ -70,6 +70,10 @@ class OrderHandoverRepository(Protocol):
         self, order_id: UUID
     ) -> OtpChallengeSnapshot | None: ...
 
+    def list_ready_challenges_for_canteen(
+        self, *, canteen_id: UUID, tenant_id: UUID
+    ) -> list[OtpChallengeSnapshot]: ...
+
     def mark_order_collected(
         self,
         order_id: UUID,
@@ -141,17 +145,18 @@ def assert_order_canteen_access(order: OrderSnapshot, actor: HandoverActor) -> N
 
 @dataclass(frozen=True)
 class VerifyPickupCommand:
-    order_id: UUID
+    order_id: UUID | None
     otp_code: str
     actor: HandoverActor
+    preview_only: bool = False
 
 
 @dataclass(frozen=True)
 class VerifyPickupResult:
     order_id: UUID
     status: str
-    collected_at: datetime
-    otp_used_at: datetime
+    collected_at: datetime | None = None
+    otp_used_at: datetime | None = None
 
 
 class VerifyPickup:
@@ -178,17 +183,72 @@ class VerifyPickup:
         self._secret_key = secret_key
         self._clock = clock or (lambda: datetime.now(UTC))
 
+    def _resolve_order_by_otp(self, cmd: VerifyPickupCommand, now_utc: datetime) -> UUID:
+        if cmd.actor.canteen_id is None:
+            raise HandoverError(
+                "FORBIDDEN_CANTEEN_ACCESS",
+                "You do not have permission to manage orders for this canteen.",
+                http_status=403,
+            )
+
+        candidates = self._repo.list_ready_challenges_for_canteen(
+            canteen_id=cmd.actor.canteen_id,
+            tenant_id=cmd.actor.tenant_id,
+        )
+        active_matches: list[OtpChallengeSnapshot] = []
+        expired_match = False
+
+        for candidate in candidates:
+            max_attempts = candidate.max_attempts or self.LOCKOUT_THRESHOLD
+            if candidate.status != "ACTIVE" or candidate.attempts >= max_attempts:
+                continue
+            if verify_otp_hmac(
+                secret_key=self._secret_key,
+                stored_otp_hash=candidate.otp_hash,
+                order_id=candidate.order_id,
+                submitted_otp=cmd.otp_code,
+            ):
+                if now_utc > ensure_utc(candidate.expires_at):
+                    expired_match = True
+                else:
+                    active_matches.append(candidate)
+
+        if len(active_matches) > 1:
+            raise HandoverError(
+                "AMBIGUOUS_OTP",
+                "Multiple ready orders match this OTP. Select the order from Ready at Counter or scan its QR code.",
+                http_status=409,
+            )
+        if not active_matches:
+            if expired_match:
+                raise HandoverError(
+                    "OTP_EXPIRED",
+                    "This OTP has expired. Ask the customer to request a new code.",
+                    http_status=410,
+                )
+            raise HandoverError(
+                "INVALID_OTP",
+                "No ready order matched this 6-digit OTP.",
+                http_status=422,
+            )
+        return active_matches[0].order_id
+
     def execute(self, cmd: VerifyPickupCommand) -> VerifyPickupResult:
         now_utc = ensure_utc(self._clock())
         post_commit_error: HandoverError | None = None
         result: VerifyPickupResult | None = None
 
         with self._uow_factory():
-            order = self._repo.get_order_for_update(cmd.order_id)
+            target_order_id = (
+                cmd.order_id
+                if cmd.order_id is not None
+                else self._resolve_order_by_otp(cmd, now_utc)
+            )
+            order = self._repo.get_order_for_update(target_order_id)
             if order is None:
                 raise HandoverError(
                     "ORDER_NOT_FOUND",
-                    f"Order {cmd.order_id} was not found.",
+                    f"Order {target_order_id} was not found.",
                     http_status=404,
                 )
 
@@ -239,33 +299,39 @@ class VerifyPickup:
             )
 
             if is_valid:
-                updated_order = self._repo.mark_order_collected(
-                    order.id,
-                    collected_at=now_utc,
-                    otp_used_at=now_utc,
-                )
-                self._repo.mark_challenge_verified(
-                    challenge.id,
-                    verified_at=now_utc,
-                    verified_by=cmd.actor.user_id,
-                )
-                self._repo.log_security_audit(
-                    order_id=order.id,
-                    tenant_id=order.tenant_id,
-                    canteen_id=order.canteen_id,
-                    actor_id=cmd.actor.user_id,
-                    action_type="VERIFICATION_SUCCESS",
-                    attempt_count=challenge.attempts,
-                    ip_address=cmd.actor.ip_address,
-                    metadata={"challenge_id": str(challenge.id)},
-                    created_at=now_utc,
-                )
-                result = VerifyPickupResult(
-                    order_id=updated_order.id,
-                    status=updated_order.status,
-                    collected_at=now_utc,
-                    otp_used_at=now_utc,
-                )
+                if cmd.preview_only:
+                    result = VerifyPickupResult(
+                        order_id=order.id,
+                        status=order.status,
+                    )
+                else:
+                    updated_order = self._repo.mark_order_collected(
+                        order.id,
+                        collected_at=now_utc,
+                        otp_used_at=now_utc,
+                    )
+                    self._repo.mark_challenge_verified(
+                        challenge.id,
+                        verified_at=now_utc,
+                        verified_by=cmd.actor.user_id,
+                    )
+                    self._repo.log_security_audit(
+                        order_id=order.id,
+                        tenant_id=order.tenant_id,
+                        canteen_id=order.canteen_id,
+                        actor_id=cmd.actor.user_id,
+                        action_type="VERIFICATION_SUCCESS",
+                        attempt_count=challenge.attempts,
+                        ip_address=cmd.actor.ip_address,
+                        metadata={"challenge_id": str(challenge.id)},
+                        created_at=now_utc,
+                    )
+                    result = VerifyPickupResult(
+                        order_id=updated_order.id,
+                        status=updated_order.status,
+                        collected_at=now_utc,
+                        otp_used_at=now_utc,
+                    )
             else:
                 new_attempts = challenge.attempts + 1
                 is_now_locked = new_attempts >= max_attempts

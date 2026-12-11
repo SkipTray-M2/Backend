@@ -43,6 +43,8 @@ class PublicProfile(models.Model):
     id = models.UUIDField(primary_key=True)
     name = models.CharField(max_length=150)
     id_number = models.CharField(max_length=64, null=True, blank=True)
+    department = models.CharField(max_length=120, null=True, blank=True)
+    phone_number = models.CharField(max_length=32, null=True, blank=True)
     role = models.CharField(max_length=32, default="STUDENT")
     strike_count = models.IntegerField(default=0)
     suspended_until = models.DateTimeField(null=True, blank=True)
@@ -86,6 +88,7 @@ class PublicLunchSlotConfig(models.Model):
     max_concurrent_orders = models.IntegerField(default=15)
     order_cutoff_minutes = models.IntegerField(default=15)
     kitchen_parallelism = models.IntegerField(default=3)
+    max_items_per_order = models.IntegerField(default=5)
     slot_mode = models.CharField(max_length=16, default="FIXED")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -170,6 +173,7 @@ class PublicMenuItem(models.Model):
     tenant_id = models.UUIDField()
     canteen_id = models.UUIDField()
     name = models.CharField(max_length=100)
+    short_description = models.CharField(max_length=200, null=True, blank=True)
     veg_non_veg = models.CharField(max_length=16, default="VEG")
     is_sold_out = models.BooleanField(default=False)
     price = models.DecimalField(max_digits=10, decimal_places=2)
@@ -189,12 +193,30 @@ class PublicMenuItem(models.Model):
         db_table = "menu_items"
 
 
+class PublicPayment(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4)
+    tenant_id = models.UUIDField(null=True, blank=True)
+    user_id = models.UUIDField()
+    provider_order_id = models.TextField()
+    provider_payment_id = models.TextField(null=True, blank=True, unique=True)
+    amount = models.DecimalField(max_digits=10, decimal_places=2)
+    status = models.CharField(max_length=24, default="PENDING")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        managed = False
+        db_table = "payments"
+
+
 class PublicOrder(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4)
     tenant_id = models.UUIDField()
     canteen_id = models.UUIDField()
     user_id = models.UUIDField()
     payment_id = models.UUIDField(null=True, blank=True)
+    payment_intent_id = models.UUIDField(null=True, blank=True)
+    payment_status = models.CharField(max_length=32, default="PENDING")
     status = models.CharField(max_length=32, default="PLACED")
     order_number = models.IntegerField(default=1)
     pickup_time = models.CharField(max_length=32, default="12:00")
@@ -315,7 +337,7 @@ class PublicUserDevice(models.Model):
 class PublicAdminProvisioningAuditLog(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4)
     tenant_id = models.UUIDField()
-    actor_id = models.UUIDField()
+    actor_id = models.UUIDField(null=True, blank=True)
     target_user_id = models.UUIDField(null=True, blank=True)
     canteen_id = models.UUIDField(null=True, blank=True)
     action = models.CharField(max_length=64)
@@ -456,3 +478,20 @@ class PublicOrderDelayLog(models.Model):
     class Meta:
         managed = False
         db_table = "order_delay_logs"
+
+
+class PublicAuthOrphanAuditLog(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4)
+    auth_user_id = models.UUIDField()
+    tenant_id = models.UUIDField()
+    operation = models.CharField(max_length=64, default="TENANT_DELETE_AUTH_CLEANUP")
+    status = models.CharField(max_length=24, default="FAILED")
+    failure_reason = models.TextField(default="", blank=True)
+    attempt_count = models.IntegerField(default=1)
+    created_at = models.DateTimeField(auto_now_add=True)
+    last_attempted_at = models.DateTimeField(auto_now=True)
+    resolved_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        managed = False
+        db_table = "auth_orphan_audit_log"
