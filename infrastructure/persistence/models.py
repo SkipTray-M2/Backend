@@ -43,6 +43,8 @@ class PublicProfile(models.Model):
     id = models.UUIDField(primary_key=True)
     name = models.CharField(max_length=150)
     id_number = models.CharField(max_length=64, null=True, blank=True)
+    department = models.CharField(max_length=120, null=True, blank=True)
+    phone_number = models.CharField(max_length=32, null=True, blank=True)
     role = models.CharField(max_length=32, default="STUDENT")
     strike_count = models.IntegerField(default=0)
     suspended_until = models.DateTimeField(null=True, blank=True)

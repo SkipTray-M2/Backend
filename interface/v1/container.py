@@ -11,6 +11,10 @@ from application.accounts.provision_canteen_admin import (
     ListCanteenAdminsUseCase,
     ProvisionCanteenAdminUseCase,
 )
+from application.accounts.provision_students_csv import (
+    BulkImportStudentsUseCase,
+    GetStudentProvisioningTemplateUseCase,
+)
 from application.accounts.reset_strikes import (
     ListStudentStrikesUseCase,
     ResetStudentStrikesUseCase,
@@ -215,6 +219,14 @@ def build_use_cases(auth_gateway=None, push_gateway=None):
         "uni_provision_canteen_admin": ProvisionCanteenAdminUseCase(
             DjangoUnitOfWork,
             canteen_repo,
+            account_repo,
+            audit_repo,
+            gateway,
+        ),
+        "uni_student_provisioning_template": GetStudentProvisioningTemplateUseCase(),
+        "uni_bulk_import_students": BulkImportStudentsUseCase(
+            DjangoUnitOfWork,
+            tenant_repo,
             account_repo,
             audit_repo,
             gateway,

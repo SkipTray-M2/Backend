@@ -37,6 +37,10 @@ from interface.api.v1.uni_admin.canteen_views import (
     CanteenDeleteView,
     CanteenListCreateView,
 )
+from interface.api.v1.uni_admin.student_provisioning_views import (
+    StudentProvisioningImportView,
+    StudentProvisioningTemplateView,
+)
 from interface.api.v1.uni_admin.tenant_settings_views import CurrentTenantSettingsView
 from interface.v1.canteens.quick_menu_views import (
     ItemSoldOutToggleView,
@@ -169,6 +173,16 @@ urlpatterns = [
     re_path(r"^audit/provisioning/?$", UnifiedProvisioningAuditView.as_view(), name="audit-provisioning"),
     re_path(r"^audit/strikes/?$", UniStrikeAuditView.as_view(), name="audit-strikes"),
     re_path(r"^audit/security/?$", UnifiedSecurityAuditView.as_view(), name="audit-security"),
+    re_path(
+        r"^uni-admin/students/provisioning/template/?$",
+        StudentProvisioningTemplateView.as_view(),
+        name="uni-admin-student-provisioning-template",
+    ),
+    re_path(
+        r"^uni-admin/students/provisioning/import/?$",
+        StudentProvisioningImportView.as_view(),
+        name="uni-admin-student-provisioning-import",
+    ),
     # PRD 1B Consumer Backend
     re_path(r"^accounts/devices/?$", RegisterDeviceView.as_view(), name="accounts-devices"),
     re_path(rf"^canteens/{_CANTEEN_UUID}/slots/?$", CanteenSlotsView.as_view(), name="canteen-slots"),
