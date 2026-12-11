@@ -26,7 +26,11 @@ from domain.canteens.entities import (
     resolve_effective_special,
 )
 from domain.canteens.scheduling import IST, LunchSlotConfigEntity
-from domain.common.exceptions import ConflictDomainException, SlugExistsException
+from domain.common.exceptions import (
+    ConflictDomainException,
+    NotFoundDomainException,
+    SlugExistsException,
+)
 from domain.orders.state_machine import HISTORY_ORDER_STATUSES
 from domain.tenants.entities import (
     ACTIVE_ORDER_STATUSES,
@@ -1628,6 +1632,8 @@ class DjangoMenuRepository:
         item_id: UUID | None,
         entity: MenuItemEntity,
     ) -> dict[str, Any]:
+        if not PublicCanteen.objects.filter(id=canteen_id, tenant_id=tenant_id).exists():
+            raise NotFoundDomainException("Canteen not found.", code="CANTEEN_NOT_FOUND")
         defaults = {
             "tenant_id": tenant_id,
             "canteen_id": canteen_id,
@@ -1644,8 +1650,14 @@ class DjangoMenuRepository:
             "updated_at": timezone.now(),
         }
         if item_id is not None:
-            PublicMenuItem.objects.filter(id=item_id, canteen_id=canteen_id).update(**defaults)
-            obj = PublicMenuItem.objects.get(id=item_id)
+            updated = PublicMenuItem.objects.filter(
+                id=item_id,
+                canteen_id=canteen_id,
+                tenant_id=tenant_id,
+            ).update(**defaults)
+            if not updated:
+                raise NotFoundDomainException("Menu item not found.", code="MENU_ITEM_NOT_FOUND")
+            obj = PublicMenuItem.objects.get(id=item_id, canteen_id=canteen_id, tenant_id=tenant_id)
         else:
             obj = PublicMenuItem.objects.create(id=uuid.uuid4(), created_at=timezone.now(), **defaults)
         return _serialize_menu_item(obj)
@@ -1656,23 +1668,42 @@ class DjangoMenuRepository:
         canteen_id: UUID,
         item_id: UUID,
         updates: dict[str, Any],
+        tenant_id: UUID | None = None,
     ) -> dict[str, Any] | None:
-        updated = PublicMenuItem.objects.filter(id=item_id, canteen_id=canteen_id).update(
+        filters: dict[str, Any] = {"id": item_id, "canteen_id": canteen_id}
+        if tenant_id is not None:
+            if not PublicCanteen.objects.filter(id=canteen_id, tenant_id=tenant_id).exists():
+                return None
+            filters["tenant_id"] = tenant_id
+        updated = PublicMenuItem.objects.filter(**filters).update(
             **updates,
             updated_at=timezone.now(),
         )
         if not updated:
             return None
-        return _serialize_menu_item(PublicMenuItem.objects.get(id=item_id))
+        return _serialize_menu_item(PublicMenuItem.objects.get(**filters))
 
-    def delete_menu_item(self, *, canteen_id: UUID, item_id: UUID) -> bool:
+    def delete_menu_item(
+        self,
+        *,
+        canteen_id: UUID,
+        item_id: UUID,
+        tenant_id: UUID | None = None,
+    ) -> bool:
+        filters: dict[str, Any] = {"id": item_id, "canteen_id": canteen_id}
+        if tenant_id is not None:
+            if not PublicCanteen.objects.filter(id=canteen_id, tenant_id=tenant_id).exists():
+                return False
+            filters["tenant_id"] = tenant_id
+        if not PublicMenuItem.objects.filter(**filters).exists():
+            return False
         if PublicOrderItem.objects.filter(menu_item_id=item_id).exists():
             raise ConflictDomainException(
                 "Cannot delete a menu item that appears in existing orders. Mark it sold out instead.",
                 code="MENU_ITEM_IN_USE",
             )
         try:
-            deleted, _ = PublicMenuItem.objects.filter(id=item_id, canteen_id=canteen_id).delete()
+            deleted, _ = PublicMenuItem.objects.filter(**filters).delete()
         except IntegrityError as exc:
             raise ConflictDomainException(
                 "Cannot delete a menu item referenced by existing records.",

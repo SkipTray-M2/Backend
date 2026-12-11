@@ -334,9 +334,16 @@ class MenuRepository(Protocol):
         canteen_id: UUID,
         item_id: UUID,
         updates: dict[str, Any],
+        tenant_id: UUID | None = None,
     ) -> dict[str, Any] | None: ...
 
-    def delete_menu_item(self, *, canteen_id: UUID, item_id: UUID) -> bool: ...
+    def delete_menu_item(
+        self,
+        *,
+        canteen_id: UUID,
+        item_id: UUID,
+        tenant_id: UUID | None = None,
+    ) -> bool: ...
 
     def sync_sold_out_for_product(self, *, product_id: UUID, is_sold_out: bool) -> None: ...
 

@@ -72,7 +72,7 @@ class UpsertMenuItemUseCase:
             existing: dict[str, Any] | None = None
             if item_id is not None:
                 found = self._menu_repo.get_menu_items_by_ids([item_id])
-                if not found or found[0]["canteen_id"] != canteen_id:
+                if not found or found[0]["canteen_id"] != canteen_id or found[0]["tenant_id"] != tenant_id:
                     raise NotFoundDomainException("Menu item not found.", code="MENU_ITEM_NOT_FOUND")
                 existing = found[0]
 
@@ -123,8 +123,12 @@ class DeleteMenuItemUseCase:
     def __init__(self, menu_repo: MenuRepository) -> None:
         self._menu_repo = menu_repo
 
-    def execute(self, *, canteen_id: UUID, item_id: UUID) -> None:
-        deleted = self._menu_repo.delete_menu_item(canteen_id=canteen_id, item_id=item_id)
+    def execute(self, *, canteen_id: UUID, item_id: UUID, tenant_id: UUID | None = None) -> None:
+        deleted = self._menu_repo.delete_menu_item(
+            canteen_id=canteen_id,
+            item_id=item_id,
+            tenant_id=tenant_id,
+        )
         if not deleted:
             raise NotFoundDomainException("Menu item not found.", code="MENU_ITEM_NOT_FOUND")
 

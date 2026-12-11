@@ -33,14 +33,10 @@ class CanteenListCreateView(BaseAuthenticatedV1APIView):
         return [IsUniAdmin(), MustChangePasswordCompleted()]
 
     def get(self, request):
-        if request.headers.get("X-Tenant-Slug") or request.GET.get("tenant"):
-            resolved_tenant_id = resolve_request_tenant(request)["id"]
-        else:
-            resolved_tenant_id = request.tenant.id
         canteens = build_use_cases()["uni_list_canteens"].execute(
             actor_role=request.user.role,
             actor_tenant_id=request.user.tenant_id,
-            resolved_tenant_id=resolved_tenant_id,
+            resolved_tenant_id=request.tenant.id,
         )
         return Response({"results": canteens}, status=status.HTTP_200_OK)
 

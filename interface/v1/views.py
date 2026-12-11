@@ -679,6 +679,7 @@ class CanteenMenuItemDetailView(BaseCanteenAdminAPIView):
     def delete(self, request, canteen_id: str, item_id: str):
         uc = build_use_cases()["delete_menu_item"]
         uc.execute(
+            tenant_id=request.tenant.id,
             canteen_id=_parse_uuid(canteen_id, "canteen_id"),
             item_id=_parse_uuid(item_id, "item_id"),
         )
@@ -844,6 +845,7 @@ class ReviewReplyView(BaseCanteenAdminAPIView):
         serializer.is_valid(raise_exception=True)
         uc = build_use_cases()["reply_to_review"]
         updated = uc.execute(
+            tenant_id=request.tenant.id,
             actor_canteen_id=request.user.canteen_id,
             review_id=_parse_uuid(review_id, "review_id"),
             admin_reply=serializer.validated_data["admin_reply"],
