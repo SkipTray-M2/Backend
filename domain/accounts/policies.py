@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import csv
+from dataclasses import dataclass
 from datetime import datetime, timedelta
+import io
 import re
 import secrets
 import string
@@ -25,7 +28,16 @@ CONSUMER_ROLES: frozenset[str] = frozenset({STUDENT_ROLE, TEACHER_ROLE})
 
 FAVORITE_TYPES: frozenset[str] = frozenset({"ITEM", "PRESET"})
 DEVICE_PLATFORMS: frozenset[str] = frozenset({"IOS", "ANDROID"})
+STUDENT_PROVISIONING_CSV_HEADERS: tuple[str, ...] = (
+    "name",
+    "email",
+    "roll_number",
+    "department",
+    "phone_number",
+)
+MAX_STUDENT_CSV_BYTES = 5 * 1024 * 1024
 _EMAIL_REGEX = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_PHONE_CHARS_REGEX = re.compile(r"^\+?[0-9\-\s().]+$")
 
 
 def verify_super_admin_access(
@@ -119,6 +131,156 @@ def validate_staff_inputs(
                 )
             cleaned_id = stripped
     return normalized_email, cleaned_name, cleaned_id
+
+
+@dataclass(frozen=True)
+class ParsedStudentCsvRow:
+    """Raw CSV row extracted for per-row validation during bulk student provisioning."""
+
+    row_number: int
+    raw_data: dict[str, str]
+    format_error: str | None = None
+
+
+@dataclass(frozen=True)
+class ValidatedStudentRow:
+    """Normalized and validated student attributes ready for account provisioning."""
+
+    name: str
+    email: str
+    roll_number: str | None
+    department: str | None
+    phone_number: str | None
+
+
+def build_student_provisioning_template_csv() -> str:
+    """Render the bulk student provisioning CSV template with exact canonical headers."""
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerow(STUDENT_PROVISIONING_CSV_HEADERS)
+    return buffer.getvalue()
+
+
+def parse_student_provisioning_csv(csv_text: str) -> list[ParsedStudentCsvRow]:
+    """Parse and validate CSV headers and non-empty data rows for student provisioning."""
+    cleaned_text = (csv_text or "").lstrip("\ufeff")
+    if not cleaned_text.strip():
+        raise ValidationDomainException("Uploaded CSV file is empty.", code="EMPTY_CSV")
+
+    reader = csv.reader(io.StringIO(cleaned_text, newline=""))
+    try:
+        header_row = next(reader, None)
+    except csv.Error as exc:
+        raise ValidationDomainException("Invalid CSV file format.", code="INVALID_CSV_FORMAT") from exc
+    if header_row is None or all(not cell.strip() for cell in header_row):
+        raise ValidationDomainException("Uploaded CSV file is empty.", code="EMPTY_CSV")
+
+    normalized_headers = [cell.strip().lower() for cell in header_row]
+    expected_set = set(STUDENT_PROVISIONING_CSV_HEADERS)
+    if (
+        len(normalized_headers) != len(STUDENT_PROVISIONING_CSV_HEADERS)
+        or set(normalized_headers) != expected_set
+    ):
+        expected_str = ",".join(STUDENT_PROVISIONING_CSV_HEADERS)
+        raise ValidationDomainException(
+            f"Invalid CSV headers. Expected columns: {expected_str}.",
+            code="INVALID_CSV_HEADERS",
+        )
+
+    parsed_rows: list[ParsedStudentCsvRow] = []
+    try:
+        for row_number, raw_row in enumerate(reader, start=2):
+            if all(not cell.strip() for cell in raw_row):
+                continue
+            if len(raw_row) > len(normalized_headers):
+                partial = {
+                    header: (raw_row[idx] if idx < len(raw_row) else "")
+                    for idx, header in enumerate(normalized_headers)
+                }
+                parsed_rows.append(
+                    ParsedStudentCsvRow(
+                        row_number=row_number,
+                        raw_data=partial,
+                        format_error="Row contains more columns than the CSV header.",
+                    )
+                )
+                continue
+
+            row_map = {
+                header: (raw_row[idx] if idx < len(raw_row) else "")
+                for idx, header in enumerate(normalized_headers)
+            }
+            parsed_rows.append(ParsedStudentCsvRow(row_number=row_number, raw_data=row_map))
+    except csv.Error as exc:
+        raise ValidationDomainException("Invalid CSV file format.", code="INVALID_CSV_FORMAT") from exc
+
+    if not parsed_rows:
+        raise ValidationDomainException(
+            "Uploaded CSV file contains no student rows.",
+            code="EMPTY_CSV",
+        )
+
+    return parsed_rows
+
+
+def validate_student_csv_row(row_data: dict[str, str]) -> ValidatedStudentRow:
+    """Validate and normalize one student CSV row according to profile invariants."""
+    cleaned_name = (row_data.get("name") or "").strip()
+    if not cleaned_name or len(cleaned_name) > 150:
+        raise ValidationDomainException(
+            "Name must be between 1 and 150 characters.",
+            code="INVALID_NAME",
+        )
+
+    normalized_email = (row_data.get("email") or "").strip().lower()
+    if not _EMAIL_REGEX.fullmatch(normalized_email) or len(normalized_email) > 254:
+        raise ValidationDomainException(
+            "Provide a valid email address.",
+            code="INVALID_EMAIL",
+        )
+
+    raw_roll = (row_data.get("roll_number") or "").strip()
+    cleaned_roll: str | None = None
+    if raw_roll:
+        if len(raw_roll) > 64:
+            raise ValidationDomainException(
+                "Roll number must be at most 64 characters.",
+                code="INVALID_ROLL_NUMBER",
+            )
+        cleaned_roll = raw_roll
+
+    raw_dept = (row_data.get("department") or "").strip()
+    cleaned_dept: str | None = None
+    if raw_dept:
+        if len(raw_dept) > 120:
+            raise ValidationDomainException(
+                "Department must be at most 120 characters.",
+                code="INVALID_DEPARTMENT",
+            )
+        cleaned_dept = raw_dept
+
+    raw_phone = (row_data.get("phone_number") or "").strip()
+    cleaned_phone: str | None = None
+    if raw_phone:
+        digits = "".join(ch for ch in raw_phone if ch.isdigit())
+        if (
+            len(raw_phone) > 32
+            or not _PHONE_CHARS_REGEX.fullmatch(raw_phone)
+            or not (7 <= len(digits) <= 15)
+        ):
+            raise ValidationDomainException(
+                "Provide a valid phone number (7-15 digits).",
+                code="INVALID_PHONE_NUMBER",
+            )
+        cleaned_phone = raw_phone
+
+    return ValidatedStudentRow(
+        name=cleaned_name,
+        email=normalized_email,
+        roll_number=cleaned_roll,
+        department=cleaned_dept,
+        phone_number=cleaned_phone,
+    )
 
 
 class StrikePolicy:

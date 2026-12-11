@@ -62,6 +62,8 @@ def _build_ddl_statements(is_postgres: bool) -> list[str]:
             id {uuid_type} PRIMARY KEY,
             name TEXT NOT NULL,
             id_number TEXT NULL,
+            department TEXT NULL,
+            phone_number TEXT NULL,
             role TEXT NOT NULL DEFAULT 'STUDENT',
             strike_count INTEGER NOT NULL DEFAULT 0,
             suspended_until {dt_type} NULL,

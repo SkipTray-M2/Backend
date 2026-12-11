@@ -15,6 +15,7 @@ from django.utils import timezone
 from domain.accounts.policies import (
     CANTEEN_ADMIN_ROLE,
     STAFF_ROLE,
+    STUDENT_ROLE,
     SUPER_ADMIN_ROLE,
     UNI_ADMIN_ROLE,
 )
@@ -629,6 +630,48 @@ class DjangoAccountRepository:
             "id": profile.id,
             "name": profile.name,
             "id_number": profile.id_number,
+            "role": profile.role,
+            "tenant_id": profile.tenant_id,
+            "canteen_id": profile.canteen_id,
+            "must_change_password": profile.must_change_password,
+        }
+
+    def list_student_id_numbers(self, *, tenant_id: UUID) -> set[str]:
+        rows = (
+            PublicProfile.objects.filter(tenant_id=tenant_id, role=STUDENT_ROLE)
+            .exclude(id_number__isnull=True)
+            .exclude(id_number="")
+            .values_list("id_number", flat=True)
+        )
+        return {str(val).strip().lower() for val in rows if val and str(val).strip()}
+
+    def create_student_profile(
+        self,
+        *,
+        user_id: UUID,
+        name: str,
+        tenant_id: UUID,
+        id_number: str | None = None,
+        department: str | None = None,
+        phone_number: str | None = None,
+    ) -> dict[str, Any]:
+        profile = PublicProfile.objects.create(
+            id=user_id,
+            name=name,
+            id_number=id_number,
+            department=department,
+            phone_number=phone_number,
+            role=STUDENT_ROLE,
+            tenant_id=tenant_id,
+            canteen_id=None,
+            must_change_password=True,
+        )
+        return {
+            "id": profile.id,
+            "name": profile.name,
+            "id_number": profile.id_number,
+            "department": profile.department,
+            "phone_number": profile.phone_number,
             "role": profile.role,
             "tenant_id": profile.tenant_id,
             "canteen_id": profile.canteen_id,

@@ -176,6 +176,19 @@ class AccountRepository(Protocol):
         canteen_id: UUID,
     ) -> dict[str, Any]: ...
 
+    def list_student_id_numbers(self, *, tenant_id: UUID) -> set[str]: ...
+
+    def create_student_profile(
+        self,
+        *,
+        user_id: UUID,
+        name: str,
+        tenant_id: UUID,
+        id_number: str | None = None,
+        department: str | None = None,
+        phone_number: str | None = None,
+    ) -> dict[str, Any]: ...
+
     def complete_password_setup(self, *, user_id: UUID) -> None: ...
 
     def list_student_strikes(
