@@ -116,11 +116,14 @@ class ReplyToItemReviewUseCase:
         actor_canteen_id: UUID,
         review_id: UUID,
         admin_reply: str,
+        tenant_id: UUID | None = None,
     ) -> dict[str, Any]:
         with self._uow_factory():
             review = self._review_repo.get_review_by_id(review_id)
             if review is None:
                 raise NotFoundDomainException("Review not found.", code="REVIEW_NOT_FOUND")
+            if tenant_id is not None and review["tenant_id"] != tenant_id:
+                raise ForbiddenDomainException("Cannot reply to a review belonging to another university.")
             if review["canteen_id"] != actor_canteen_id:
                 raise ForbiddenDomainException("Cannot reply to a review belonging to another canteen.")
 

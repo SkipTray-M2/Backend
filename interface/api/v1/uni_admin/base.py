@@ -4,20 +4,34 @@ from __future__ import annotations
 
 from rest_framework.views import APIView
 
-from application.tenants.resolve_tenant import ResolveTenantUseCase
+from domain.common.exceptions import (
+    NotFoundDomainException,
+    TenantAccessDeniedException,
+    TenantSuspendedException,
+)
 from infrastructure.auth.authentication import SupabaseJWTAuthentication
-from infrastructure.auth.permissions import IsUniAdmin, MustChangePasswordCompleted
+from infrastructure.auth.permissions import (
+    IsUniAdmin,
+    MustChangePasswordCompleted,
+    ResolveTenantPermission,
+)
 from infrastructure.persistence.repositories import DjangoTenantRepository
 from interface.v1.exceptions import v1_exception_handler
 
 
 def resolve_request_tenant(request) -> dict:
-    uc = ResolveTenantUseCase(DjangoTenantRepository())
-    return uc.execute(
-        header_slug=request.headers.get("X-Tenant-Slug"),
-        query_slug=request.GET.get("tenant"),
-        host=request.get_host(),
-    )
+    """Resolve authoritative tenant from authenticated user's profile, rejecting mismatched headers/query."""
+    if not ResolveTenantPermission().has_permission(request, None):
+        raise TenantAccessDeniedException()
+    tenant = DjangoTenantRepository().get_by_id(request.tenant.id)
+    if tenant is None:
+        raise NotFoundDomainException(
+            "University tenant was not found.",
+            code="TENANT_NOT_FOUND",
+        )
+    if not tenant["is_active"]:
+        raise TenantSuspendedException()
+    return tenant
 
 
 class BaseAuthenticatedV1APIView(APIView):
@@ -36,6 +50,6 @@ class BaseAuthenticatedV1APIView(APIView):
 
 
 class BaseUniAdminAPIView(BaseAuthenticatedV1APIView):
-    """Base view enforcing IsUniAdmin and MustChangePasswordCompleted."""
+    """Base view enforcing profile-derived tenant, IsUniAdmin, and MustChangePasswordCompleted."""
 
-    permission_classes = [IsUniAdmin, MustChangePasswordCompleted]
+    permission_classes = [ResolveTenantPermission, IsUniAdmin, MustChangePasswordCompleted]
