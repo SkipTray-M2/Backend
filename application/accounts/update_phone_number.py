@@ -35,7 +35,9 @@ class UpdateAccountPhoneNumberUseCase:
         with self._uow_factory():
             profile = self._account_repo.get_profile(cmd.user_id, for_update=True)
             if profile is None:
-                raise NotFoundDomainException("User profile not found.", code="PROFILE_NOT_FOUND")
+                raise NotFoundDomainException(
+                    "User profile not found.", code="PROFILE_NOT_FOUND"
+                )
             return self._account_repo.update_profile_phone_number(
                 user_id=cmd.user_id,
                 phone_number=normalized_phone,

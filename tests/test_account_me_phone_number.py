@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import ast
-from datetime import UTC, datetime, timedelta
 import pathlib
 import uuid
+from datetime import UTC, datetime, timedelta
 
+import jwt
 from django.db import connection
 from django.test import SimpleTestCase, override_settings
-import jwt
 from rest_framework import status
 from rest_framework.test import APITestCase
 
@@ -41,7 +41,14 @@ class AccountPhoneNumberDomainTests(SimpleTestCase):
         checks = (
             (
                 base_dir / "domain" / "accounts" / "policies.py",
-                {"django", "rest_framework", "supabase", "application", "infrastructure", "interface"},
+                {
+                    "django",
+                    "rest_framework",
+                    "supabase",
+                    "application",
+                    "infrastructure",
+                    "interface",
+                },
             ),
             (
                 base_dir / "application" / "accounts" / "update_phone_number.py",
@@ -54,20 +61,40 @@ class AccountPhoneNumberDomainTests(SimpleTestCase):
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     imported.update(alias.name.split(".")[0] for alias in node.names)
-                elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+                elif (
+                    isinstance(node, ast.ImportFrom) and node.module and node.level == 0
+                ):
                     imported.add(node.module.split(".")[0])
-            self.assertTrue(imported.isdisjoint(forbidden), f"{path}: {imported & forbidden}")
+            self.assertTrue(
+                imported.isdisjoint(forbidden), f"{path}: {imported & forbidden}"
+            )
 
     def test_valid_e164_and_indian_mobile_numbers(self) -> None:
         self.assertIsNone(validate_and_normalize_phone_number(None))
-        self.assertEqual(validate_and_normalize_phone_number("9876543210"), "+919876543210")
-        self.assertEqual(validate_and_normalize_phone_number("6000000000"), "+916000000000")
-        self.assertEqual(validate_and_normalize_phone_number("98765 43210"), "+919876543210")
-        self.assertEqual(validate_and_normalize_phone_number("98765-43210"), "+919876543210")
-        self.assertEqual(validate_and_normalize_phone_number("+919876543210"), "+919876543210")
-        self.assertEqual(validate_and_normalize_phone_number("+91 98765 43210"), "+919876543210")
-        self.assertEqual(validate_and_normalize_phone_number("+14155552671"), "+14155552671")
-        self.assertEqual(validate_and_normalize_phone_number("+44 20 7946 0958"), "+442079460958")
+        self.assertEqual(
+            validate_and_normalize_phone_number("9876543210"), "+919876543210"
+        )
+        self.assertEqual(
+            validate_and_normalize_phone_number("6000000000"), "+916000000000"
+        )
+        self.assertEqual(
+            validate_and_normalize_phone_number("98765 43210"), "+919876543210"
+        )
+        self.assertEqual(
+            validate_and_normalize_phone_number("98765-43210"), "+919876543210"
+        )
+        self.assertEqual(
+            validate_and_normalize_phone_number("+919876543210"), "+919876543210"
+        )
+        self.assertEqual(
+            validate_and_normalize_phone_number("+91 98765 43210"), "+919876543210"
+        )
+        self.assertEqual(
+            validate_and_normalize_phone_number("+14155552671"), "+14155552671"
+        )
+        self.assertEqual(
+            validate_and_normalize_phone_number("+44 20 7946 0958"), "+442079460958"
+        )
 
     def test_malformed_phone_numbers_raise_invalid_phone_number(self) -> None:
         invalid_inputs = (
@@ -170,12 +197,16 @@ class AccountMePhoneNumberAPITests(APITestCase):
             status.HTTP_401_UNAUTHORIZED,
         )
         self.assertEqual(
-            self.client.patch("/api/v1/accounts/me", {"phone_number": "9876543210"}, format="json").status_code,
+            self.client.patch(
+                "/api/v1/accounts/me", {"phone_number": "9876543210"}, format="json"
+            ).status_code,
             status.HTTP_401_UNAUTHORIZED,
         )
 
         # GET initially exposes phone_number: null
-        get_initial = self.client.get("/api/v1/accounts/me", **self._auth(self.student_token))
+        get_initial = self.client.get(
+            "/api/v1/accounts/me", **self._auth(self.student_token)
+        )
         self.assertEqual(get_initial.status_code, status.HTTP_200_OK)
         self.assertIn("phone_number", get_initial.data)
         self.assertIsNone(get_initial.data["phone_number"])
@@ -190,10 +221,14 @@ class AccountMePhoneNumberAPITests(APITestCase):
         self.assertEqual(patch_indian.status_code, status.HTTP_200_OK)
         self.assertEqual(patch_indian.data["phone_number"], "+919876543210")
         self.assertEqual(patch_indian.data["tenant_slug"], "anna-univ")
-        self.assertEqual(PublicProfile.objects.get(id=self.student_id).phone_number, "+919876543210")
+        self.assertEqual(
+            PublicProfile.objects.get(id=self.student_id).phone_number, "+919876543210"
+        )
 
         # Subsequent GET reflects persisted phone_number
-        get_after = self.client.get("/api/v1/accounts/me", **self._auth(self.student_token))
+        get_after = self.client.get(
+            "/api/v1/accounts/me", **self._auth(self.student_token)
+        )
         self.assertEqual(get_after.status_code, status.HTTP_200_OK)
         self.assertEqual(get_after.data["phone_number"], "+919876543210")
 
@@ -227,7 +262,10 @@ class AccountMePhoneNumberAPITests(APITestCase):
                 )
                 self.assertEqual(bad_resp.status_code, status.HTTP_400_BAD_REQUEST)
                 self.assertEqual(bad_resp.data["code"], "INVALID_PHONE_NUMBER")
-                self.assertEqual(PublicProfile.objects.get(id=self.student_id).phone_number, "+14155552671")
+                self.assertEqual(
+                    PublicProfile.objects.get(id=self.student_id).phone_number,
+                    "+14155552671",
+                )
 
         # PATCH with null clears phone_number
         patch_clear = self.client.patch(
@@ -241,7 +279,9 @@ class AccountMePhoneNumberAPITests(APITestCase):
         self.assertIsNone(PublicProfile.objects.get(id=self.student_id).phone_number)
 
         # SUPER_ADMIN without tenant_id also exposes and updates phone_number
-        super_get = self.client.get("/api/v1/accounts/me", **self._auth(self.super_token))
+        super_get = self.client.get(
+            "/api/v1/accounts/me", **self._auth(self.super_token)
+        )
         self.assertEqual(super_get.status_code, status.HTTP_200_OK)
         self.assertEqual(super_get.data["phone_number"], "+919811112222")
         self.assertIsNone(super_get.data["tenant_slug"])
