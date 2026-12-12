@@ -38,6 +38,46 @@ STUDENT_PROVISIONING_CSV_HEADERS: tuple[str, ...] = (
 MAX_STUDENT_CSV_BYTES = 5 * 1024 * 1024
 _EMAIL_REGEX = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _PHONE_CHARS_REGEX = re.compile(r"^\+?[0-9\-\s().]+$")
+_INDIAN_MOBILE_REGEX = re.compile(r"^[6-9]\d{9}$")
+_INDIAN_E164_REGEX = re.compile(r"^\+91[6-9]\d{9}$")
+_E164_REGEX = re.compile(r"^\+[1-9]\d{6,14}$")
+
+
+def validate_and_normalize_phone_number(raw_phone: Any) -> str | None:
+    """Validate and normalize an E.164 or 10-digit Indian mobile number (or None to clear)."""
+    if raw_phone is None:
+        return None
+    if not isinstance(raw_phone, str):
+        raise ValidationDomainException(
+            "Provide a valid E.164 or 10-digit Indian mobile number.",
+            code="INVALID_PHONE_NUMBER",
+        )
+
+    stripped = raw_phone.strip()
+    if not stripped:
+        raise ValidationDomainException(
+            "Provide a valid E.164 or 10-digit Indian mobile number.",
+            code="INVALID_PHONE_NUMBER",
+        )
+
+    compact = re.sub(r"[\s\-()]+", "", stripped)
+    if _INDIAN_MOBILE_REGEX.fullmatch(compact):
+        return f"+91{compact}"
+
+    if compact.startswith("+91"):
+        if not _INDIAN_E164_REGEX.fullmatch(compact):
+            raise ValidationDomainException(
+                "Provide a valid E.164 or 10-digit Indian mobile number.",
+                code="INVALID_PHONE_NUMBER",
+            )
+        return compact
+
+    if not _E164_REGEX.fullmatch(compact):
+        raise ValidationDomainException(
+            "Provide a valid E.164 or 10-digit Indian mobile number.",
+            code="INVALID_PHONE_NUMBER",
+        )
+    return compact
 
 
 def verify_super_admin_access(
