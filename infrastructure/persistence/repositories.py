@@ -545,6 +545,7 @@ class DjangoAccountRepository:
             "id": p.id,
             "name": p.name,
             "id_number": p.id_number,
+            "phone_number": p.phone_number,
             "role": p.role,
             "strike_count": p.strike_count,
             "suspended_until": p.suspended_until,
@@ -684,6 +685,15 @@ class DjangoAccountRepository:
 
     def complete_password_setup(self, *, user_id: UUID) -> None:
         PublicProfile.objects.filter(id=user_id).update(must_change_password=False)
+
+    def update_profile_phone_number(
+        self,
+        *,
+        user_id: UUID,
+        phone_number: str | None,
+    ) -> dict[str, Any]:
+        PublicProfile.objects.filter(id=user_id).update(phone_number=phone_number)
+        return self.get_profile(user_id)  # type: ignore[return-value]
 
     def list_student_strikes(
         self,

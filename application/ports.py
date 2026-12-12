@@ -191,6 +191,13 @@ class AccountRepository(Protocol):
 
     def complete_password_setup(self, *, user_id: UUID) -> None: ...
 
+    def update_profile_phone_number(
+        self,
+        *,
+        user_id: UUID,
+        phone_number: str | None,
+    ) -> dict[str, Any]: ...
+
     def list_student_strikes(
         self,
         *,

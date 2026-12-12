@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import is_dataclass, replace
+
 from rest_framework import status
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -9,9 +11,10 @@ from rest_framework.response import Response
 from application.accounts.complete_password_setup import CompletePasswordSetupCommand
 from application.accounts.provision_canteen_admin import ProvisionCanteenAdminCommand
 from application.accounts.reset_strikes import ResetStudentStrikesCommand
+from application.accounts.update_phone_number import UpdateAccountPhoneNumberCommand
 from application.tenants.resolve_tenant import IGNORED_SUBDOMAINS, verify_tenant_access
 from domain.accounts.policies import SUPER_ADMIN_ROLE
-from domain.common.exceptions import ForbiddenDomainException
+from domain.common.exceptions import ForbiddenDomainException, ValidationDomainException
 from infrastructure.persistence.repositories import DjangoTenantRepository
 from interface.api.v1.uni_admin.base import (
     BaseAuthenticatedV1APIView,
@@ -35,20 +38,48 @@ from interface.v1.views import (
 
 
 class AccountMeView(BaseAuthenticatedV1APIView):
-    """Returns authenticated user profile (plus tenant settings when tenant-bound)."""
+    """Returns or updates authenticated user profile (plus tenant settings when tenant-bound)."""
 
     permission_classes = [IsAuthenticated]
 
+    @staticmethod
+    def _resolve_tenant_data(user):
+        if user.role == SUPER_ADMIN_ROLE:
+            return None
+        if user.tenant_id is None:
+            raise ForbiddenDomainException("Platform access restricted to SUPER_ADMIN.")
+        tenant_data = DjangoTenantRepository().get_by_id(user.tenant_id)
+        if tenant_data is None:
+            raise ForbiddenDomainException("Tenant not found.")
+        return tenant_data
+
     def get(self, request):
         user = request.user
-        tenant_data = None
-        if user.role != SUPER_ADMIN_ROLE:
-            if user.tenant_id is None:
-                raise ForbiddenDomainException("Platform access restricted to SUPER_ADMIN.")
-            tenant_data = DjangoTenantRepository().get_by_id(user.tenant_id)
-            if tenant_data is None:
-                raise ForbiddenDomainException("Tenant not found.")
+        tenant_data = self._resolve_tenant_data(user)
         payload = MeSerializer({"user": user, "tenant_data": tenant_data}).data
+        return Response(payload, status=status.HTTP_200_OK)
+
+    def patch(self, request):
+        user = request.user
+        tenant_data = self._resolve_tenant_data(user)
+        if not isinstance(request.data, dict) or "phone_number" not in request.data:
+            raise ValidationDomainException(
+                "Provide a valid E.164 or 10-digit Indian mobile number.",
+                code="INVALID_PHONE_NUMBER",
+            )
+
+        updated = build_use_cases()["update_account_phone_number"].execute(
+            UpdateAccountPhoneNumberCommand(
+                user_id=user.id,
+                phone_number=request.data.get("phone_number"),
+            )
+        )
+        updated_user = (
+            replace(user, phone_number=updated["phone_number"])
+            if is_dataclass(user)
+            else user
+        )
+        payload = MeSerializer({"user": updated_user, "tenant_data": tenant_data}).data
         return Response(payload, status=status.HTTP_200_OK)
 
 

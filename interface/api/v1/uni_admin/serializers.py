@@ -25,6 +25,7 @@ class MeSerializer(serializers.Serializer):
             "id": str(user.id),
             "email": user.email,
             "name": user.name,
+            "phone_number": getattr(user, "phone_number", None),
             "role": user.role,
             "tenant_id": str(user.tenant_id) if getattr(user, "tenant_id", None) else None,
             "tenant_slug": tenant_slug,

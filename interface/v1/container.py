@@ -19,6 +19,7 @@ from application.accounts.reset_strikes import (
     ListStudentStrikesUseCase,
     ResetStudentStrikesUseCase,
 )
+from application.accounts.update_phone_number import UpdateAccountPhoneNumberUseCase
 from application.accounts.use_cases import (
     ListCanteenStaffUseCase,
     ListUniAdminsUseCase,
@@ -214,6 +215,10 @@ def build_use_cases(auth_gateway=None, push_gateway=None):
             account_repo,
             audit_repo,
             gateway,
+        ),
+        "update_account_phone_number": UpdateAccountPhoneNumberUseCase(
+            DjangoUnitOfWork,
+            account_repo,
         ),
         "uni_list_canteen_admins": ListCanteenAdminsUseCase(account_repo),
         "uni_provision_canteen_admin": ProvisionCanteenAdminUseCase(
