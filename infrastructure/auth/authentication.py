@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from functools import lru_cache
 import logging
 from uuid import UUID
@@ -14,7 +15,7 @@ from jwt import PyJWKClient
 from rest_framework.authentication import BaseAuthentication
 from rest_framework.exceptions import AuthenticationFailed
 
-from domain.accounts.policies import CONSUMER_ROLES, SUPER_ADMIN_ROLE
+from domain.accounts.policies import CONSUMER_ROLES, SUPER_ADMIN_ROLE, ensure_guest_not_expired
 from domain.common.exceptions import TenantSuspendedException
 from infrastructure.persistence.models import PublicProfile, PublicTenant
 
@@ -30,6 +31,7 @@ class AuthenticatedSupabaseUser:
     tenant_id: UUID | None
     canteen_id: UUID | None
     must_change_password: bool
+    guest_expires_at: datetime | None = None
 
     @property
     def is_authenticated(self) -> bool:
@@ -84,6 +86,12 @@ class SupabaseJWTAuthentication(BaseAuthentication):
             if not tenant.is_active:
                 raise TenantSuspendedException()
 
+        ensure_guest_not_expired(
+            role=profile.role,
+            guest_expires_at=profile.guest_expires_at,
+            now_utc=timezone.now(),
+        )
+
         user = AuthenticatedSupabaseUser(
             id=profile.id,
             email=claims.get("email"),
@@ -92,6 +100,7 @@ class SupabaseJWTAuthentication(BaseAuthentication):
             tenant_id=profile.tenant_id,
             canteen_id=profile.canteen_id,
             must_change_password=profile.must_change_password,
+            guest_expires_at=profile.guest_expires_at,
         )
         return (user, claims)
 

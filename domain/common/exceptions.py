@@ -38,6 +38,11 @@ class UnauthorizedDomainException(DomainException):
         super().__init__(message, code="UNAUTHORIZED", http_status=401)
 
 
+class GuestExpiredException(DomainException):
+    def __init__(self, message: str = "Guest account access has expired.") -> None:
+        super().__init__(message, code="GUEST_EXPIRED", http_status=401)
+
+
 class ForbiddenDomainException(DomainException):
     def __init__(self, message: str = "Platform access restricted to SUPER_ADMIN.") -> None:
         super().__init__(message, code="FORBIDDEN", http_status=403)

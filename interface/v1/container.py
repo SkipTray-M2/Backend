@@ -4,6 +4,10 @@ from __future__ import annotations
 
 from django.conf import settings
 
+from application.accounts.auth_sessions import (
+    MobileLoginUseCase,
+    RefreshTokenUseCase,
+)
 from application.accounts.complete_password_setup import (
     CompleteFirstLoginPasswordSetupUseCase,
 )
@@ -18,6 +22,10 @@ from application.accounts.provision_students_csv import (
 from application.accounts.reset_strikes import (
     ListStudentStrikesUseCase,
     ResetStudentStrikesUseCase,
+)
+from application.accounts.uni_users import (
+    ListUniUsersUseCase,
+    ProvisionUniUserUseCase,
 )
 from application.accounts.use_cases import (
     ListCanteenStaffUseCase,
@@ -229,6 +237,25 @@ def build_use_cases(auth_gateway=None, push_gateway=None):
             tenant_repo,
             account_repo,
             audit_repo,
+            gateway,
+        ),
+        "uni_list_users": ListUniUsersUseCase(account_repo),
+        "uni_provision_user": ProvisionUniUserUseCase(
+            DjangoUnitOfWork,
+            account_repo,
+            audit_repo,
+            gateway,
+        ),
+        "mobile_login": MobileLoginUseCase(
+            account_repo,
+            tenant_repo,
+            gateway,
+            gateway,
+        ),
+        "refresh_token": RefreshTokenUseCase(
+            account_repo,
+            tenant_repo,
+            gateway,
             gateway,
         ),
         "uni_list_strikes": ListStudentStrikesUseCase(account_repo),

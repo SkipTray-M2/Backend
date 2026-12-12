@@ -29,12 +29,19 @@ class StrictPositiveIntField(serializers.IntegerField):
 
 
 class CreateTenantSerializer(serializers.Serializer):
-    name = serializers.CharField(max_length=150)
-    slug = serializers.CharField(max_length=40)
+    name = serializers.CharField(max_length=150, required=False, allow_blank=True, default="")
+    slug = serializers.CharField(max_length=40, required=False, allow_null=True, default=None)
     display_name = serializers.CharField(max_length=150)
     logo_url = serializers.CharField(required=False, allow_blank=True, default="")
     primary_color = serializers.CharField(required=False, default="#1B365D")
     timezone = serializers.CharField(required=False, default="Asia/Kolkata")
+
+    def validate(self, attrs: dict) -> dict:
+        if not (attrs.get("name") or "").strip():
+            attrs["name"] = (attrs.get("display_name") or "").strip()
+        if not attrs["name"]:
+            raise serializers.ValidationError({"name": ["Tenant name or display_name is required."]})
+        return attrs
 
 
 class UpdateTenantSettingsSerializer(serializers.Serializer):
@@ -70,18 +77,26 @@ def _resolve_slug_alias(attrs: dict, *, required: bool) -> str | None:
 
 
 class SuperAdminCreateTenantSerializer(serializers.Serializer):
-    name = serializers.CharField(max_length=150)
-    slug = serializers.CharField(max_length=40, required=False)
-    code = serializers.CharField(max_length=40, required=False)
+    name = serializers.CharField(max_length=150, required=False, allow_blank=True, default="")
+    slug = serializers.CharField(max_length=40, required=False, allow_null=True)
+    code = serializers.CharField(max_length=40, required=False, allow_null=True)
     display_name = serializers.CharField(max_length=150, required=False, allow_blank=True, default="")
     logo_url = serializers.CharField(required=False, allow_blank=True, default="")
     primary_color = serializers.CharField(required=False, default="#1B365D")
     timezone = serializers.CharField(required=False, default="Asia/Kolkata")
 
     def validate(self, attrs: dict) -> dict:
-        attrs["slug"] = _resolve_slug_alias(attrs, required=True)
-        if not (attrs.get("display_name") or "").strip():
-            attrs["display_name"] = (attrs.get("name") or "").strip()
+        attrs["slug"] = _resolve_slug_alias(attrs, required=False)
+        cleaned_name = (attrs.get("name") or "").strip()
+        cleaned_display = (attrs.get("display_name") or "").strip()
+        if not cleaned_display:
+            cleaned_display = cleaned_name
+        if not cleaned_name:
+            cleaned_name = cleaned_display
+        if not cleaned_name:
+            raise serializers.ValidationError({"name": ["Tenant name or display_name is required."]})
+        attrs["name"] = cleaned_name
+        attrs["display_name"] = cleaned_display
         return attrs
 
 

@@ -4,15 +4,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import re
+import unicodedata
 from urllib.parse import urlparse
 from zoneinfo import available_timezones
 
 from domain.common.exceptions import ActiveOrdersExistException, ValidationDomainException
 
 TENANT_SLUG_REGEX = re.compile(r"^[a-z0-9][a-z0-9\-]{1,38}[a-z0-9]$")
+TENANT_SLUG_MAX_LENGTH = 40
 HEX_COLOR_REGEX = re.compile(r"^#[0-9A-Fa-f]{6}$")
 ACTIVE_ORDER_STATUSES: tuple[str, ...] = ("PLACED", "ACCEPTED", "PREPARING", "READY")
 _VALID_TIMEZONES = available_timezones()
+_APOSTROPHE_REGEX = re.compile(r"['\u2019`]")
+_NON_ALNUM_REGEX = re.compile(r"[^a-z0-9]+")
 
 
 def validate_tenant_slug(slug: str) -> str:
@@ -24,6 +28,36 @@ def validate_tenant_slug(slug: str) -> str:
             code="INVALID_SLUG",
         )
     return normalized
+
+
+def normalize_tenant_slug_base(display_name: str, *, fallback: str = "tenant") -> str:
+    """Convert display_name into a deterministic lowercase [a-z0-9-] base slug (3-40 chars)."""
+    ascii_text = (
+        unicodedata.normalize("NFKD", display_name or "")
+        .encode("ascii", "ignore")
+        .decode("ascii")
+        .lower()
+    )
+    without_apostrophes = _APOSTROPHE_REGEX.sub("", ascii_text)
+    collapsed = _NON_ALNUM_REGEX.sub("-", without_apostrophes).strip("-")
+    trimmed = collapsed[:TENANT_SLUG_MAX_LENGTH].strip("-")
+    if not trimmed:
+        return validate_tenant_slug(fallback)
+    if len(trimmed) < 3:
+        trimmed = f"{trimmed}-uni"
+    return validate_tenant_slug(trimmed)
+
+
+def build_suffixed_tenant_slug(base_slug: str, attempt: int) -> str:
+    """Build candidate slug for attempt >= 1, adding '-2', '-3', ... on collisions."""
+    if attempt <= 1:
+        return validate_tenant_slug(base_slug)
+    suffix = f"-{attempt}"
+    max_prefix = TENANT_SLUG_MAX_LENGTH - len(suffix)
+    prefix = base_slug[:max_prefix].rstrip("-")
+    if not prefix:
+        prefix = "t"
+    return validate_tenant_slug(f"{prefix}{suffix}")
 
 
 def validate_tenant_name(name: str) -> str:

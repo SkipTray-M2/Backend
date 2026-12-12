@@ -407,6 +407,18 @@ def _fetch_auth_emails(user_ids: list[str]) -> dict[str, str]:
         return {row[0]: row[1] for row in cursor.fetchall()}
 
 
+def _find_auth_user_ids_by_email(query: str) -> list[UUID]:
+    """Resolve matching auth.users IDs for email search on PostgreSQL backends."""
+    if connection.vendor != "postgresql" or not query:
+        return []
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT id FROM auth.users WHERE email ILIKE %s",
+            [f"%{query}%"],
+        )
+        return [row[0] for row in cursor.fetchall()]
+
+
 class DjangoAccountRepository:
     def list_uni_admins(
         self,
@@ -551,6 +563,7 @@ class DjangoAccountRepository:
             "tenant_id": p.tenant_id,
             "canteen_id": p.canteen_id,
             "must_change_password": p.must_change_password,
+            "guest_expires_at": p.guest_expires_at,
         }
 
     def update_profile_strikes(
@@ -680,6 +693,91 @@ class DjangoAccountRepository:
             "tenant_id": profile.tenant_id,
             "canteen_id": profile.canteen_id,
             "must_change_password": profile.must_change_password,
+            "guest_expires_at": profile.guest_expires_at,
+        }
+
+    def create_tenant_user_profile(
+        self,
+        *,
+        user_id: UUID,
+        name: str,
+        role: str,
+        tenant_id: UUID,
+        guest_expires_at: datetime | None = None,
+        id_number: str | None = None,
+        department: str | None = None,
+        phone_number: str | None = None,
+    ) -> dict[str, Any]:
+        profile = PublicProfile.objects.create(
+            id=user_id,
+            name=name,
+            id_number=id_number,
+            department=department,
+            phone_number=phone_number,
+            role=role,
+            tenant_id=tenant_id,
+            canteen_id=None,
+            must_change_password=True,
+            guest_expires_at=guest_expires_at,
+        )
+        return {
+            "id": profile.id,
+            "name": profile.name,
+            "id_number": profile.id_number,
+            "department": profile.department,
+            "phone_number": profile.phone_number,
+            "role": profile.role,
+            "tenant_id": profile.tenant_id,
+            "canteen_id": profile.canteen_id,
+            "must_change_password": profile.must_change_password,
+            "guest_expires_at": profile.guest_expires_at,
+        }
+
+    def list_tenant_users(
+        self,
+        *,
+        tenant_id: UUID,
+        role: str | None = None,
+        query: str | None = None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> dict[str, Any]:
+        qs = PublicProfile.objects.filter(tenant_id=tenant_id).exclude(role=SUPER_ADMIN_ROLE)
+        if role:
+            qs = qs.filter(role=role.strip().upper())
+        if query and query.strip():
+            q = query.strip()
+            email_ids = _find_auth_user_ids_by_email(q)
+            text_filter = Q(name__icontains=q) | Q(id_number__icontains=q)
+            if email_ids:
+                text_filter = text_filter | Q(id__in=email_ids)
+            qs = qs.filter(text_filter)
+        qs = qs.order_by("name", "id")
+
+        total, profiles = _paginate_queryset(qs, page, page_size)
+        auth_emails = _fetch_auth_emails([str(p.id) for p in profiles])
+
+        return {
+            "count": total,
+            "page": page,
+            "page_size": page_size,
+            "results": [
+                {
+                    "id": p.id,
+                    "username": p.id_number,
+                    "name": p.name,
+                    "email": auth_emails.get(str(p.id)),
+                    "id_number": p.id_number,
+                    "department": p.department,
+                    "phone_number": p.phone_number,
+                    "role": p.role,
+                    "tenant_id": p.tenant_id,
+                    "canteen_id": p.canteen_id,
+                    "must_change_password": p.must_change_password,
+                    "guest_expires_at": p.guest_expires_at,
+                }
+                for p in profiles
+            ],
         }
 
     def complete_password_setup(self, *, user_id: UUID) -> None:
@@ -753,6 +851,7 @@ class DjangoAccountRepository:
             "strike_count": profile.strike_count,
             "suspended_until": profile.suspended_until,
             "must_change_password": profile.must_change_password,
+            "guest_expires_at": profile.guest_expires_at,
         }
 
     def reset_student_strikes(self, *, user_id: UUID) -> None:

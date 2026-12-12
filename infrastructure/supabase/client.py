@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from urllib import error as urllib_error
 from urllib import request as urllib_request
 from uuid import UUID
@@ -11,7 +12,11 @@ from uuid import UUID
 from django.conf import settings
 from django.db import connection
 
-from domain.common.exceptions import EmailExistsException, UpstreamAuthException
+from domain.common.exceptions import (
+    EmailExistsException,
+    UnauthorizedDomainException,
+    UpstreamAuthException,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -24,12 +29,22 @@ class SupabaseAdminClient:
         *,
         supabase_url: str | None = None,
         service_role_key: str | None = None,
+        anon_key: str | None = None,
     ) -> None:
         self._base_url = (supabase_url if supabase_url is not None else getattr(settings, "SUPABASE_URL", "")).rstrip("/")
         self._service_role_key = (
             service_role_key
             if service_role_key is not None
             else getattr(settings, "SUPABASE_SERVICE_ROLE_KEY", "")
+        )
+        self._auth_api_key = (
+            anon_key
+            if anon_key is not None
+            else (
+                getattr(settings, "SUPABASE_ANON_KEY", "")
+                or os.getenv("SUPABASE_ANON_KEY", "")
+                or self._service_role_key
+            )
         )
 
     def create_user(self, *, email: str, password: str, name: str) -> UUID:
@@ -149,3 +164,59 @@ class SupabaseAdminClient:
                 "DELETE FROM auth.sessions WHERE user_id = ANY(%s::uuid[])",
                 [str_ids],
             )
+
+    def sign_in_with_password(self, *, email: str, password: str) -> dict[str, object]:
+        """Exchange email and password with Supabase GoTrue for a session payload."""
+        if not self._base_url or not self._auth_api_key:
+            raise UpstreamAuthException("Supabase Auth credentials are not configured.")
+
+        url = f"{self._base_url}/auth/v1/token?grant_type=password"
+        payload = json.dumps({"email": email, "password": password}).encode("utf-8")
+        req = urllib_request.Request(
+            url,
+            data=payload,
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "apikey": self._auth_api_key,
+            },
+        )
+        try:
+            with urllib_request.urlopen(req, timeout=10) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib_error.HTTPError as exc:
+            if exc.code in {400, 401, 403}:
+                raise UnauthorizedDomainException("Invalid email or password.") from exc
+            logger.error("Supabase password sign-in failed with HTTP %s", exc.code)
+            raise UpstreamAuthException("Failed to authenticate with Supabase Auth.") from exc
+        except Exception as exc:
+            logger.error("Supabase password sign-in error: %s", type(exc).__name__)
+            raise UpstreamAuthException("Failed to communicate with Supabase Auth.") from exc
+
+    def refresh_session(self, *, refresh_token: str) -> dict[str, object]:
+        """Exchange a Supabase refresh token for a refreshed session payload."""
+        if not self._base_url or not self._auth_api_key:
+            raise UpstreamAuthException("Supabase Auth credentials are not configured.")
+
+        url = f"{self._base_url}/auth/v1/token?grant_type=refresh_token"
+        payload = json.dumps({"refresh_token": refresh_token}).encode("utf-8")
+        req = urllib_request.Request(
+            url,
+            data=payload,
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "apikey": self._auth_api_key,
+            },
+        )
+        try:
+            with urllib_request.urlopen(req, timeout=10) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib_error.HTTPError as exc:
+            if exc.code in {400, 401, 403}:
+                raise UnauthorizedDomainException("Invalid or expired refresh token.") from exc
+            logger.error("Supabase token refresh failed with HTTP %s", exc.code)
+            raise UpstreamAuthException("Failed to refresh session with Supabase Auth.") from exc
+        except Exception as exc:
+            logger.error("Supabase token refresh error: %s", type(exc).__name__)
+            raise UpstreamAuthException("Failed to communicate with Supabase Auth.") from exc
