@@ -239,7 +239,7 @@ class SessionPersistenceAuthTests(APITestCase):
 
     def test_invalid_signature_returns_401(self) -> None:
         bad_sig_token = _make_custom_jwt(
-            key="wrong-secret-0123456789abcdef0123456789",
+            key=f"{TEST_JWT_SECRET}-wrong",
             algorithm="HS256",
             user_id=self.uni_admin_id,
         )
