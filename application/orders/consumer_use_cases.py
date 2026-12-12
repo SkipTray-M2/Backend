@@ -557,11 +557,13 @@ class CancelOrderUseCase:
         order_repo: OrderRepository,
         menu_repo: MenuRepository,
         inventory_repo: InventoryRepository,
+        refund_use_case: Any | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._order_repo = order_repo
         self._menu_repo = menu_repo
         self._inventory_repo = inventory_repo
+        self._refund_use_case = refund_use_case
 
     def execute(
         self,
@@ -571,6 +573,8 @@ class CancelOrderUseCase:
         order_id: UUID,
         cancellation_reason: str | None = None,
     ) -> dict[str, Any]:
+        refund_intent: dict[str, Any] | None = None
+        cleaned_reason = (cancellation_reason or "").strip() or None
         with self._uow_factory():
             order = self._order_repo.get_order_by_id(order_id, for_update=True)
             if order is None or order["tenant_id"] != tenant_id:
@@ -618,11 +622,23 @@ class CancelOrderUseCase:
                     if new_stock > 0:
                         self._menu_repo.sync_sold_out_for_product(product_id=pid, is_sold_out=False)
 
-            return self._order_repo.update_order_status(
+            updated_order = self._order_repo.update_order_status(
                 order_id=order_id,
                 status="CANCELLED",
-                cancellation_reason=(cancellation_reason or "").strip() or None,
+                cancellation_reason=cleaned_reason,
             )
+            if self._refund_use_case is not None:
+                refund_intent = self._refund_use_case.mark_refund_required_for_order(
+                    order=order,
+                )
+
+        if refund_intent is not None and self._refund_use_case is not None:
+            self._refund_use_case.initiate_and_reconcile_refund(
+                intent_id=refund_intent["id"],
+                order_id=order_id,
+                reason=cleaned_reason or "order_cancelled",
+            )
+        return updated_order
 
 
 class RequestCollectionOTPUseCase:

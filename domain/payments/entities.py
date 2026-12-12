@@ -54,7 +54,7 @@ ALLOWED_PAYMENT_STATUS_TRANSITIONS: dict[PaymentStatus, frozenset[PaymentStatus]
             PaymentStatus.REFUND_REQUIRED,
         }
     ),
-    PaymentStatus.PAID: frozenset({PaymentStatus.REFUNDED}),
+    PaymentStatus.PAID: frozenset({PaymentStatus.REFUND_REQUIRED, PaymentStatus.REFUNDED}),
     PaymentStatus.REFUND_REQUIRED: frozenset({PaymentStatus.REFUNDED}),
     PaymentStatus.FAILED: frozenset(),
     PaymentStatus.EXPIRED: frozenset(),
