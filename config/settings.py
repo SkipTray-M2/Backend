@@ -236,6 +236,9 @@ ZOHO_WEBHOOK_IP_RATE = parse_and_validate_rate(
     var_name="ZOHO_WEBHOOK_IP_RATE",
 )
 THROTTLE_FAIL_OPEN = os.getenv("THROTTLE_FAIL_OPEN", "True").strip().lower() != "false"
+SETTLEMENT_COMMISSION_ROUNDING_POLICY = (
+    os.getenv("SETTLEMENT_COMMISSION_ROUNDING_POLICY", "DAILY").strip().upper() or "DAILY"
+)
 
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": (

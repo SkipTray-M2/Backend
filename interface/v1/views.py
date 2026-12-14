@@ -824,3 +824,25 @@ class MarkOrderNoShowView(BaseCanteenAdminAPIView):
             order_id=_parse_uuid(order_id, "order_id"),
         )
         return Response(result, status=status.HTTP_200_OK)
+
+
+class CanteenSettlementSummaryView(BaseCanteenAdminAPIView):
+    """GET /api/v1/canteen-admin/settlements/summary/"""
+
+    def get(self, request):
+        from application.payments.settlement_summary import GetCanteenSettlementSummaryUseCase
+        from infrastructure.payments.settlement_summary_repository import (
+            DjangoCanteenSettlementReadRepository,
+        )
+
+        uc = GetCanteenSettlementSummaryUseCase(DjangoCanteenSettlementReadRepository())
+        result = uc.execute(
+            tenant_id=request.tenant.id,
+            actor_canteen_id=request.user.canteen_id,
+            start_date_raw=request.GET.get("start_date"),
+            end_date_raw=request.GET.get("end_date"),
+            commission_rounding_policy=getattr(
+                settings, "SETTLEMENT_COMMISSION_ROUNDING_POLICY", "DAILY"
+            ),
+        )
+        return Response(result, status=status.HTTP_200_OK)

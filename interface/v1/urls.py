@@ -58,6 +58,7 @@ from interface.v1.views import (
     CanteenMenuItemsView,
     CanteenQueueStatusView,
     CanteenScheduleView,
+    CanteenSettlementSummaryView,
     CanteenSlotsView,
     CanteenStaffListView,
     CanteenTaxConfigView,
@@ -151,6 +152,11 @@ urlpatterns = [
     re_path(rf"^orders/{_ORDER_UUID}/reset-otp/?$", ResetOTPView.as_view(), name="orders-reset-otp"),
     re_path(rf"^orders/{_ORDER_UUID}/override-collection/?$", OverrideCollectionView.as_view(), name="orders-override-collection"),
     re_path(rf"^orders/{_ORDER_UUID}/no-show/?$", MarkOrderNoShowView.as_view(), name="canteen-order-no-show"),
+    re_path(
+        r"^canteen-admin/settlements/summary/?$",
+        CanteenSettlementSummaryView.as_view(),
+        name="canteen-admin-settlements-summary",
+    ),
     # Shared / PRD 4B University Governance (Unified audit views preserve 5B SUPER_ADMIN + 4B UNI_ADMIN)
     re_path(r"^accounts/me/?$", AccountMeView.as_view(), name="accounts-me"),
     re_path(r"^accounts/complete-password-setup/?$", CompletePasswordSetupView.as_view(), name="complete-password-setup"),
