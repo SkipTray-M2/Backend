@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from functools import lru_cache
+import json
 import logging
 from uuid import UUID
 
@@ -16,7 +17,7 @@ from rest_framework.authentication import BaseAuthentication
 from rest_framework.exceptions import AuthenticationFailed
 
 from domain.accounts.policies import CONSUMER_ROLES, SUPER_ADMIN_ROLE, ensure_guest_not_expired
-from domain.common.exceptions import TenantSuspendedException
+from domain.common.exceptions import TenantSuspendedException, UpstreamAuthException
 from infrastructure.persistence.models import PublicProfile, PublicTenant
 
 logger = logging.getLogger(__name__)
@@ -143,6 +144,18 @@ class SupabaseJWTAuthentication(BaseAuthentication):
             raise AuthenticationFailed("Unsupported JWT algorithm.")
         except jwt.ExpiredSignatureError as exc:
             raise AuthenticationFailed("Authentication token has expired.") from exc
+        except (
+            jwt.PyJWKClientConnectionError,
+            jwt.PyJWKSetError,
+            json.JSONDecodeError,
+        ) as exc:
+            logger.warning("Supabase JWKS retrieval failed: %s", type(exc).__name__)
+            raise UpstreamAuthException(
+                "Failed to verify authentication token with identity provider."
+            ) from exc
+        except jwt.PyJWKClientError as exc:
+            logger.warning("Supabase JWKS key lookup failed: %s", type(exc).__name__)
+            raise AuthenticationFailed("Invalid authentication token.") from exc
         except jwt.InvalidTokenError as exc:
             logger.warning("Supabase JWT validation failed: %s", type(exc).__name__)
             raise AuthenticationFailed("Invalid authentication token.") from exc
