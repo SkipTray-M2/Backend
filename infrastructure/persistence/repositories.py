@@ -612,10 +612,12 @@ class DjangoAccountRepository:
                 role=STAFF_ROLE,
             ).order_by("name")
         )
+        auth_emails = _fetch_auth_emails([str(p.id) for p in profiles])
         return [
             {
                 "id": p.id,
                 "name": p.name,
+                "email": auth_emails.get(str(p.id)),
                 "id_number": p.id_number,
                 "role": p.role,
                 "tenant_id": p.tenant_id,

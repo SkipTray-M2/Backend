@@ -298,7 +298,14 @@ class CanteenTaxConfigSerializer(serializers.Serializer):
 class ProvisionStaffSerializer(serializers.Serializer):
     name = serializers.CharField(max_length=150)
     email = serializers.EmailField(max_length=254)
-    password = serializers.CharField(min_length=8, write_only=True)
+    password = serializers.CharField(
+        min_length=8,
+        write_only=True,
+        required=False,
+        allow_blank=True,
+        allow_null=True,
+        default=None,
+    )
     id_number = serializers.CharField(max_length=64, required=False, allow_null=True, allow_blank=True, default=None)
 
 
