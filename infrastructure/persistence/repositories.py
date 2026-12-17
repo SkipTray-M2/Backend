@@ -1657,12 +1657,23 @@ def fetch_orders_payment_details(
 
     for oid in order_ids:
         linked_iid = intent_ids_by_order.get(oid)
+        intent_status = (
+            intent_statuses_by_order.get(oid)
+            or (intent_statuses_by_intent.get(linked_iid) if linked_iid else None)
+        )
         p_status = payment_statuses.get(oid)
         if p_status is None:
-            p_status = (
-                intent_statuses_by_order.get(oid)
-                or (intent_statuses_by_intent.get(linked_iid) if linked_iid else None)
-            )
+            p_status = intent_status
+        elif p_status == "PENDING" and intent_status in {
+            "PAID",
+            "CONFIRMED",
+            "REFUND_REQUIRED",
+            "REFUNDED",
+            "FAILED",
+        }:
+            p_status = intent_status
+        elif intent_status == "REFUNDED":
+            p_status = "REFUNDED"
         tx_ref = tx_refs_by_order.get(oid)
         if tx_ref is None and linked_iid is not None:
             tx_ref = tx_refs_by_intent.get(linked_iid)
