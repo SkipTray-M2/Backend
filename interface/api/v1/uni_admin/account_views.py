@@ -9,9 +9,10 @@ from rest_framework.response import Response
 from application.accounts.complete_password_setup import CompletePasswordSetupCommand
 from application.accounts.provision_canteen_admin import ProvisionCanteenAdminCommand
 from application.accounts.reset_strikes import ResetStudentStrikesCommand
+from application.accounts.uni_users import ListUniUsersQuery, ProvisionUniUserCommand
 from application.tenants.resolve_tenant import IGNORED_SUBDOMAINS, verify_tenant_access
 from domain.accounts.policies import SUPER_ADMIN_ROLE
-from domain.common.exceptions import ForbiddenDomainException
+from domain.common.exceptions import ForbiddenDomainException, TenantAccessDeniedException
 from infrastructure.persistence.repositories import DjangoTenantRepository
 from interface.api.v1.uni_admin.base import (
     BaseAuthenticatedV1APIView,
@@ -22,6 +23,7 @@ from interface.api.v1.uni_admin.serializers import (
     CompletePasswordSetupSerializer,
     MeSerializer,
     ProvisionCanteenAdminSerializer,
+    ProvisionUniUserSerializer,
     ResetStudentStrikesSerializer,
 )
 from interface.v1.container import build_use_cases
@@ -146,3 +148,88 @@ class ResetStudentStrikesView(BaseUniAdminAPIView):
         )
         data = build_use_cases()["uni_reset_strikes"].execute(cmd)
         return Response(data, status=status.HTTP_200_OK)
+
+
+def _enforce_strict_uni_admin_tenant(
+    request,
+    *,
+    tenant: dict,
+    body_data: object = None,
+) -> None:
+    """Reject cross-university query/header/body tenant overrides against request.user.tenant_id."""
+    user_tid = str(request.user.tenant_id) if request.user.tenant_id is not None else ""
+    tenant_slug = str(tenant.get("slug") or "").strip().lower()
+
+    for header_name in ("X-Tenant-ID",):
+        supplied_tid = (request.headers.get(header_name) or "").strip()
+        if supplied_tid and supplied_tid != user_tid:
+            raise TenantAccessDeniedException(
+                "Cross-university access is forbidden."
+            )
+
+    supplied_hslug = (request.headers.get("X-Tenant-Slug") or "").strip().lower()
+    if supplied_hslug and supplied_hslug != tenant_slug:
+        raise TenantAccessDeniedException("Cross-university access is forbidden.")
+
+    for param_name in ("tenant_id", "university_id"):
+        q_tid = (request.GET.get(param_name) or "").strip()
+        if q_tid and q_tid != user_tid:
+            raise TenantAccessDeniedException("Cross-university access is forbidden.")
+
+    q_slug = (request.GET.get("tenant_slug") or "").strip().lower()
+    if q_slug and q_slug != tenant_slug:
+        raise TenantAccessDeniedException("Cross-university access is forbidden.")
+
+    if isinstance(body_data, dict):
+        for body_key in ("tenant_id", "university_id"):
+            b_tid = body_data.get(body_key)
+            if b_tid is not None and str(b_tid).strip() and str(b_tid).strip() != user_tid:
+                raise TenantAccessDeniedException("Cross-university access is forbidden.")
+        b_slug = body_data.get("tenant_slug")
+        if b_slug is not None and str(b_slug).strip() and str(b_slug).strip().lower() != tenant_slug:
+            raise TenantAccessDeniedException("Cross-university access is forbidden.")
+
+
+class UniAdminUsersView(BaseUniAdminAPIView):
+    """University Admin user directory & provisioning (including temporary GUEST accounts)."""
+
+    def get(self, request):
+        tenant = resolve_request_tenant(request)
+        _enforce_strict_uni_admin_tenant(request, tenant=tenant)
+
+        query = ListUniUsersQuery(
+            actor_role=request.user.role,
+            actor_tenant_id=request.user.tenant_id,
+            resolved_tenant_id=tenant["id"],
+            role=request.GET.get("role"),
+            query=request.GET.get("q") or request.GET.get("search"),
+            page=_parse_int(request.GET.get("page"), 1, "page"),
+            page_size=_parse_int(request.GET.get("page_size"), 20, "page_size"),
+        )
+        data = build_use_cases()["uni_list_users"].execute(query)
+        return Response(data, status=status.HTTP_200_OK)
+
+    def post(self, request):
+        tenant = resolve_request_tenant(request)
+        _enforce_strict_uni_admin_tenant(request, tenant=tenant, body_data=request.data)
+
+        serializer = ProvisionUniUserSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        validated = serializer.validated_data
+
+        cmd = ProvisionUniUserCommand(
+            actor_id=request.user.id,
+            actor_role=request.user.role,
+            actor_tenant_id=request.user.tenant_id,
+            resolved_tenant_id=tenant["id"],
+            email=validated["email"],
+            name=validated["name"],
+            role=validated["role"],
+            guest_expires_at=validated.get("guest_expires_at"),
+            id_number=validated.get("id_number"),
+            department=validated.get("department"),
+            phone_number=validated.get("phone_number"),
+            ip_address=_client_ip(request),
+        )
+        data = build_use_cases()["uni_provision_user"].execute(cmd)
+        return Response(data, status=status.HTTP_201_CREATED)
