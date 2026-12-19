@@ -61,3 +61,10 @@ def sitemap_xml_view(_request) -> HttpResponse:
 
 def json_404_handler(_request, _exception=None) -> JsonResponse:
     return JsonResponse({"error": "Not found.", "code": "NOT_FOUND"}, status=404)
+
+
+def json_500_handler(_request) -> JsonResponse:
+    return JsonResponse(
+        {"error": "An unexpected internal error occurred.", "code": "INTERNAL_ERROR"},
+        status=500,
+    )

@@ -39,10 +39,14 @@ def _format_safe_error(exc: Exception) -> str:
 from domain.tenants.entities import (
     TenantEntity,
     TenantSettingsEntity,
+    build_suffixed_tenant_slug,
     ensure_no_active_orders,
+    normalize_tenant_slug_base,
     validate_tenant_name,
     validate_tenant_slug,
 )
+
+_MAX_AUTO_SLUG_ATTEMPTS = 25
 
 
 @dataclass(frozen=True)
@@ -51,8 +55,8 @@ class CreateTenantCommand:
     actor_role: str
     ip_address: str | None
     name: str
-    slug: str
-    display_name: str
+    slug: str | None = None
+    display_name: str = ""
     logo_url: str = ""
     primary_color: str = "#1B365D"
     timezone: str = "Asia/Kolkata"
@@ -203,7 +207,8 @@ class CreateTenantUseCase:
             cmd.actor_role,
             must_change_password=cmd.actor_must_change_password,
         )
-        tenant = TenantEntity(name=cmd.name, slug=cmd.slug, is_active=True)
+        effective_name = (cmd.name or "").strip() or (cmd.display_name or "").strip()
+        validate_tenant_name(effective_name)
         settings = TenantSettingsEntity(
             display_name=cmd.display_name,
             logo_url=cmd.logo_url,
@@ -211,20 +216,48 @@ class CreateTenantUseCase:
             timezone=cmd.timezone,
         )
 
-        with self._uow_factory():
-            if self._tenant_repo.slug_exists(tenant.slug):
-                raise SlugExistsException(tenant.slug)
-            created = self._tenant_repo.create_tenant_with_settings(
-                tenant=tenant,
-                settings=settings,
-            )
-            self._audit_repo.record_provisioning_event(
-                tenant_id=created["id"],
-                actor_id=cmd.actor_id,
-                action="TENANT_CREATED",
-                ip_address=cmd.ip_address,
-                metadata={"slug": tenant.slug, "name": tenant.name},
-            )
+        if cmd.slug is not None:
+            tenant = TenantEntity(name=effective_name, slug=cmd.slug, is_active=True)
+            with self._uow_factory():
+                if self._tenant_repo.slug_exists(tenant.slug):
+                    raise SlugExistsException(tenant.slug)
+                return self._persist_tenant(cmd=cmd, tenant=tenant, settings=settings)
+
+        base_slug = normalize_tenant_slug_base(settings.display_name)
+        for attempt in range(1, _MAX_AUTO_SLUG_ATTEMPTS + 1):
+            candidate_slug = build_suffixed_tenant_slug(base_slug, attempt)
+            tenant = TenantEntity(name=effective_name, slug=candidate_slug, is_active=True)
+            try:
+                with self._uow_factory():
+                    if self._tenant_repo.slug_exists(tenant.slug):
+                        continue
+                    return self._persist_tenant(cmd=cmd, tenant=tenant, settings=settings)
+            except SlugExistsException:
+                continue
+
+        raise ConflictDomainException(
+            "Unable to generate a unique tenant slug after multiple attempts.",
+            code="SLUG_GENERATION_CONFLICT",
+        )
+
+    def _persist_tenant(
+        self,
+        *,
+        cmd: CreateTenantCommand,
+        tenant: TenantEntity,
+        settings: TenantSettingsEntity,
+    ) -> dict[str, Any]:
+        created = self._tenant_repo.create_tenant_with_settings(
+            tenant=tenant,
+            settings=settings,
+        )
+        self._audit_repo.record_provisioning_event(
+            tenant_id=created["id"],
+            actor_id=cmd.actor_id,
+            action="TENANT_CREATED",
+            ip_address=cmd.ip_address,
+            metadata={"slug": tenant.slug, "name": tenant.name},
+        )
         return created
 
 
