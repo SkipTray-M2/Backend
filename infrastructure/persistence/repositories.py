@@ -2343,6 +2343,7 @@ class DjangoOrderRepository:
         total_tax_amount: Decimal,
         total_amount: Decimal,
         items: list[dict[str, Any]],
+        is_takeaway: bool = False,
     ) -> dict[str, Any]:
         existing = PublicOrder.objects.filter(payment_intent_id=intent_id).first()
         if existing is not None:
@@ -2363,7 +2364,7 @@ class DjangoOrderRepository:
             requested_pickup_time=pickup_slot.isoformat(),
             target_ready_by_time=pickup_slot,
             prep_time_minutes=10,
-            is_takeaway=False,
+            is_takeaway=bool(is_takeaway),
             idempotency_key=str(intent_id),
             subtotal_amount=subtotal_amount,
             total_tax_amount=total_tax_amount,

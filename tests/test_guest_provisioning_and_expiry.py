@@ -644,3 +644,74 @@ class GuestProvisioningAndExpiryAPITests(APITestCase):
             self.assertEqual(student_refresh.status_code, status.HTTP_200_OK)
             self._auth(student_refresh.data["access_token"])
             self.assertEqual(self.client.get("/api/v1/favorites/").status_code, status.HTTP_200_OK)
+
+    def test_uni_admin_users_pagination_empty_errors_and_json_500_handler(self) -> None:
+        from domain.common.exceptions import UpstreamAuthException
+
+        # Unauthenticated rejected -> 401
+        self._auth(None)
+        self.assertEqual(
+            self.client.get("/api/v1/uni-admin/users?page=1").status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+        # Student role rejected -> 403
+        self._auth(_make_supabase_jwt(self.student_a_id, "student@alpha.edu"))
+        self.assertEqual(
+            self.client.get("/api/v1/uni-admin/users?page=1").status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+        # Valid GET with ?page=1 -> 200
+        self._auth(self.admin_a_token)
+        ok_list = self.client.get("/api/v1/uni-admin/users?page=1")
+        self.assertEqual(ok_list.status_code, status.HTTP_200_OK)
+        self.assertEqual(ok_list.data["page"], 1)
+
+        # Empty filtered directory -> 200 with empty results
+        empty_list = self.client.get("/api/v1/uni-admin/users?page=1&q=no-such-user-xyz")
+        self.assertEqual(empty_list.status_code, status.HTTP_200_OK)
+        self.assertEqual(empty_list.data["count"], 0)
+        self.assertEqual(empty_list.data["results"], [])
+
+        # Invalid pagination -> 400 (never 500 Negative indexing)
+        for bad_qs in ("page=0", "page=-1", "page=abc", "page_size=0", "page_size=101"):
+            bad_resp = self.client.get(f"/api/v1/uni-admin/users?{bad_qs}")
+            self.assertEqual(bad_resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Duplicate email on POST -> 409 EMAIL_EXISTS
+        from domain.common.exceptions import EmailExistsException
+
+        with (
+            patch.object(self.gateway, "create_user", side_effect=EmailExistsException("student@alpha.edu")),
+            patch("interface.v1.container.SupabaseAdminClient", return_value=self.gateway),
+        ):
+            dup_resp = self.client.post(
+                "/api/v1/uni-admin/users",
+                {"email": "student@alpha.edu", "name": "Dup Student", "role": "STUDENT"},
+                format="json",
+            )
+        self.assertEqual(dup_resp.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(dup_resp.data["code"], "EMAIL_EXISTS")
+
+        # Supabase Auth failure on POST -> 502 UPSTREAM_AUTH_ERROR, no profile created
+        before_count = PublicProfile.objects.count()
+        with (
+            patch.object(self.gateway, "create_user", side_effect=UpstreamAuthException("Supabase unavailable")),
+            patch("interface.v1.container.SupabaseAdminClient", return_value=self.gateway),
+        ):
+            gw_resp = self.client.post(
+                "/api/v1/uni-admin/users",
+                {"email": "newstudent@alpha.edu", "name": "New Student", "role": "STUDENT"},
+                format="json",
+            )
+        self.assertEqual(gw_resp.status_code, status.HTTP_502_BAD_GATEWAY)
+        self.assertEqual(PublicProfile.objects.count(), before_count)
+
+        # Root handler500 returns JSON instead of HTML 500
+        from django.test import RequestFactory
+        from config.security import json_500_handler
+
+        resp_500 = json_500_handler(RequestFactory().get("/api/v1/uni-admin/users?page=1"))
+        self.assertEqual(resp_500.status_code, 500)
+        self.assertEqual(resp_500["Content-Type"], "application/json")

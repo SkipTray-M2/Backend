@@ -48,7 +48,7 @@ def ensure_max_order_items(
         total += quantity
         if total > limit:
             raise MaxOrderItemsExceeded(
-                f"An order may contain no more than {limit} items.",
+                f"Maximum {limit} items allowed per order.",
                 max_items=limit,
             )
     return total
