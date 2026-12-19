@@ -155,6 +155,7 @@ class CreatePaymentIntentCommand:
     items: list[PaymentIntentItemInput]
     provider: str = "ZOHO_PAY"
     customer_phone: str = "9999999999"
+    is_takeaway: bool = False
     now_utc: datetime | None = None
 
 
@@ -360,6 +361,7 @@ class PaymentIntentOrderPromotionRepository(Protocol):
         total_tax_amount: Decimal,
         total_amount: Decimal,
         items: list[dict[str, Any]],
+        is_takeaway: bool = False,
     ) -> dict[str, Any]: ...
 
 
@@ -374,11 +376,13 @@ def compute_request_hash(
     canteen_id: UUID,
     pickup_slot: str,
     sorted_items: list[tuple[UUID, int]],
+    is_takeaway: bool = False,
 ) -> str:
-    """Compute canonical SHA-256 hash of (canteen_id, pickup_slot, sorted_items)."""
+    """Compute canonical SHA-256 hash of (canteen_id, pickup_slot, sorted_items, is_takeaway)."""
     canonical_payload = {
         "canteen_id": str(canteen_id),
         "pickup_slot": pickup_slot,
+        "is_takeaway": bool(is_takeaway),
         "items": [
             {"menu_item_id": str(menu_item_id), "quantity": int(quantity)}
             for menu_item_id, quantity in sorted_items
@@ -576,6 +580,7 @@ class CreatePaymentIntentUseCase:
             canteen_id=cmd.canteen_id,
             pickup_slot=canonical_slot_for_hash,
             sorted_items=sorted_items,
+            is_takeaway=cmd.is_takeaway,
         )
 
         with self._uow_factory():
@@ -800,6 +805,7 @@ class CreatePaymentIntentUseCase:
                     "gst_rate_percent": gst_rate_str,
                     "gst_amount_paise": gst.gst_amount_paise,
                     "is_tax_inclusive": gst.is_tax_inclusive,
+                    "is_takeaway": bool(cmd.is_takeaway),
                 },
                 pickup_slot=target_ready_utc,
                 subtotal_paise=gst.subtotal_paise,
@@ -1346,12 +1352,15 @@ class PromotePaymentIntentToOrderUseCase:
         if isinstance(snapshot, dict):
             raw_items = snapshot.get("items")
             pickup_time = str(snapshot.get("slot_label") or "")
+            is_takeaway = bool(snapshot.get("is_takeaway", False))
         elif isinstance(snapshot, list):
             raw_items = snapshot
             pickup_time = ""
+            is_takeaway = False
         else:
             raw_items = None
             pickup_time = ""
+            is_takeaway = False
         if not isinstance(raw_items, list) or not raw_items:
             raise ValidationDomainException(
                 "Payment intent has no order items to promote.",
@@ -1423,6 +1432,7 @@ class PromotePaymentIntentToOrderUseCase:
             total_tax_amount=Decimal(int(intent["gst_amount_paise"])) / Decimal(100),
             total_amount=Decimal(int(intent["amount_paise"])) / Decimal(100),
             items=order_items,
+            is_takeaway=is_takeaway,
         )
         return UUID(str(created["id"]))
 

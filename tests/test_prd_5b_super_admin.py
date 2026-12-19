@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 import uuid
@@ -174,6 +175,7 @@ class SuperAdminControlPlanePRD5BTests(APITestCase):
                 role=role,
                 tenant_id=self.tenant.id,
                 must_change_password=False,
+                guest_expires_at=(datetime.now(UTC) + timedelta(days=1) if role == "GUEST" else None),
             )
             self._auth(_make_supabase_jwt(uid, f"{role.lower()}@annauniv.edu"))
             for path in ("/api/v1/super-admin/tenants", "/api/v1/super-admin/overview"):

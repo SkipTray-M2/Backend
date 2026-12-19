@@ -129,6 +129,7 @@ class PaymentIntentCreateView(_BasePaymentConsumerAPIView):
                 idempotency_key=idempotency_key,
                 provider=validated["provider"],
                 customer_phone=validated["customer_phone"],
+                is_takeaway=validated["is_takeaway"],
                 items=[
                     PaymentIntentItemInput(
                         menu_item_id=item["menu_item_id"],
