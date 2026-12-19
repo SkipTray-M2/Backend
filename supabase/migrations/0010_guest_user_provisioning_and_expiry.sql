@@ -7,7 +7,11 @@ ALTER TABLE public.profiles
 
 CREATE INDEX IF NOT EXISTS idx_profiles_tenant_guest_expiry
   ON public.profiles (tenant_id, guest_expires_at)
+<<<<<<< HEAD
   WHERE role = 'GUEST'::public.user_role;
+=======
+  WHERE role::text = 'GUEST';
+>>>>>>> 6ff69b605a059e3840c9e84729de2166dbf4b3c0
 
 DO $$
 BEGIN
