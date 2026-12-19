@@ -235,14 +235,16 @@ class DineInVsTakeawayTests(APITestCase):
 
         with (
             patch("application.payments.use_cases.datetime") as mock_dt,
+            patch("application.orders.consumer_use_cases.datetime") as mock_order_dt,
             patch(
                 "interface.v1.payments.views.build_payment_use_cases",
                 side_effect=lambda **kw: real_build_payment(gateway=_FakeSessionGateway(), **kw),
             ),
         ):
-            mock_dt.now.return_value = fixed_utc
-            mock_dt.fromisoformat = datetime.fromisoformat
-            mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+            for dt_mock in (mock_dt, mock_order_dt):
+                dt_mock.now.return_value = fixed_utc
+                dt_mock.fromisoformat = datetime.fromisoformat
+                dt_mock.side_effect = lambda *a, **kw: datetime(*a, **kw)
 
             for expected_takeaway, slot_label in ((False, "12:00"), (True, "12:30")):
                 resp = self.client.post(
@@ -305,14 +307,16 @@ class DineInVsTakeawayTests(APITestCase):
 
         with (
             patch("application.payments.use_cases.datetime") as mock_dt,
+            patch("application.orders.consumer_use_cases.datetime") as mock_order_dt,
             patch(
                 "interface.v1.payments.views.build_payment_use_cases",
                 side_effect=lambda **kw: real_build_payment(gateway=_FakeSessionGateway(), **kw),
             ),
         ):
-            mock_dt.now.return_value = fixed_utc
-            mock_dt.fromisoformat = datetime.fromisoformat
-            mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+            for dt_mock in (mock_dt, mock_order_dt):
+                dt_mock.now.return_value = fixed_utc
+                dt_mock.fromisoformat = datetime.fromisoformat
+                dt_mock.side_effect = lambda *a, **kw: datetime(*a, **kw)
 
             r_create = self.client.post(
                 "/api/v1/payments/intents",
@@ -382,14 +386,16 @@ class DineInVsTakeawayTests(APITestCase):
         idem_key = str(uuid.uuid4())
         with (
             patch("application.payments.use_cases.datetime") as mock_dt,
+            patch("application.orders.consumer_use_cases.datetime") as mock_order_dt,
             patch(
                 "interface.v1.payments.views.build_payment_use_cases",
                 side_effect=lambda **kw: real_build_payment(gateway=_FakeSessionGateway(), **kw),
             ),
         ):
-            mock_dt.now.return_value = fixed_utc
-            mock_dt.fromisoformat = datetime.fromisoformat
-            mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+            for dt_mock in (mock_dt, mock_order_dt):
+                dt_mock.now.return_value = fixed_utc
+                dt_mock.fromisoformat = datetime.fromisoformat
+                dt_mock.side_effect = lambda *a, **kw: datetime(*a, **kw)
 
             # 1) Create Dine-In intent
             r_dine = self.client.post(

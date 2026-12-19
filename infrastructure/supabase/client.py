@@ -165,7 +165,6 @@ class SupabaseAdminClient:
                 [str_ids],
             )
 
-<<<<<<< HEAD
     def fetch_emails_by_ids(self, user_ids: list[str], *, max_pages: int = 10) -> dict[str, str]:
         """Resolve user emails via Supabase GoTrue Admin API as a fallback when auth.users SQL is unavailable."""
         target_ids = {str(uid) for uid in user_ids if uid}
@@ -207,7 +206,7 @@ class SupabaseAdminClient:
                 break
 
         return resolved
-=======
+
     def sign_in_with_password(self, *, email: str, password: str) -> dict[str, object]:
         """Exchange email and password with Supabase GoTrue for a session payload."""
         if not self._base_url or not self._auth_api_key:
@@ -263,4 +262,3 @@ class SupabaseAdminClient:
         except Exception as exc:
             logger.error("Supabase token refresh error: %s", type(exc).__name__)
             raise UpstreamAuthException("Failed to communicate with Supabase Auth.") from exc
->>>>>>> 6ff69b605a059e3840c9e84729de2166dbf4b3c0

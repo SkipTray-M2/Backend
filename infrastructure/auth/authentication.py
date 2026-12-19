@@ -32,6 +32,7 @@ class AuthenticatedSupabaseUser:
     tenant_id: UUID | None
     canteen_id: UUID | None
     must_change_password: bool
+    phone_number: str | None = None
     guest_expires_at: datetime | None = None
 
     @property
@@ -101,6 +102,7 @@ class SupabaseJWTAuthentication(BaseAuthentication):
             tenant_id=profile.tenant_id,
             canteen_id=profile.canteen_id,
             must_change_password=profile.must_change_password,
+            phone_number=profile.phone_number,
             guest_expires_at=profile.guest_expires_at,
         )
         return (user, claims)
