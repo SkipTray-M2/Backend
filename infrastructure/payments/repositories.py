@@ -7,7 +7,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 from uuid import UUID
 
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, connection, transaction
 from django.db.models import Count, F
 from django.utils import timezone
 
@@ -182,6 +182,21 @@ class DjangoPaymentIntentRepository:
     ) -> dict[str, Any] | None:
         qs = _lock_qs(
             PaymentIntentModel.objects.filter(provider_order_id=provider_order_id),
+            for_update,
+        )
+        obj = qs.first()
+        return _serialize_intent(obj) if obj is not None else None
+
+    def get_by_order_id(
+        self,
+        order_id: UUID,
+        *,
+        for_update: bool = False,
+    ) -> dict[str, Any] | None:
+        if "payment_intents" not in connection.introspection.table_names():
+            return None
+        qs = _lock_qs(
+            PaymentIntentModel.objects.filter(order_id=order_id),
             for_update,
         )
         obj = qs.first()
@@ -537,6 +552,101 @@ class DjangoPaymentIntentRepository:
                 update_fields.append("transaction_reference_number")
             obj.save(update_fields=update_fields)
             return _serialize_intent(obj)
+
+    def record_refund_ledger_entry(
+        self,
+        *,
+        intent: dict[str, Any],
+        order_id: UUID | None,
+        now_utc: datetime,
+    ) -> None:
+        """Idempotently sync order payment_status and order_ledger on refund confirmation."""
+        resolved_order_id = order_id or intent.get("order_id")
+        if resolved_order_id is None:
+            return
+        with transaction.atomic():
+            PublicOrder.objects.filter(id=resolved_order_id).update(
+                payment_status=PaymentStatus.REFUNDED.value
+            )
+            if "order_ledger" not in connection.introspection.table_names():
+                return
+            db_order_id = (
+                resolved_order_id.hex
+                if connection.vendor == "sqlite"
+                else str(resolved_order_id)
+            )
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT id, payment_status FROM order_ledger WHERE order_id = %s",
+                    [db_order_id],
+                )
+                existing = cursor.fetchone()
+                if existing is not None:
+                    if str(existing[1]).upper() == PaymentStatus.REFUNDED.value:
+                        return
+                    cursor.execute(
+                        "UPDATE order_ledger SET payment_status = %s, updated_at = %s WHERE id = %s",
+                        [PaymentStatus.REFUNDED.value, now_utc, existing[0]],
+                    )
+                    return
+
+                import uuid as _uuid
+
+                ledger_id = _uuid.uuid4()
+                db_ledger_id = (
+                    ledger_id.hex if connection.vendor == "sqlite" else str(ledger_id)
+                )
+                db_tenant_id = (
+                    intent["tenant_id"].hex
+                    if connection.vendor == "sqlite"
+                    else str(intent["tenant_id"])
+                )
+                db_user_id = (
+                    intent["user_id"].hex
+                    if connection.vendor == "sqlite"
+                    else str(intent["user_id"])
+                )
+                db_canteen_id = (
+                    intent["canteen_id"].hex
+                    if connection.vendor == "sqlite"
+                    else str(intent["canteen_id"])
+                )
+                subtotal_dec = Decimal(int(intent.get("subtotal_paise") or 0)) / Decimal("100")
+                gross_dec = Decimal(int(intent.get("amount_paise") or 0)) / Decimal("100")
+                cursor.execute(
+                    """
+                    INSERT INTO order_ledger (
+                        id, tenant_id, order_id, student_id, canteen_id,
+                        payment_status, food_subtotal, commission_fee, target_net,
+                        gross_payable, gateway_fee, gw_deduction, net_settled,
+                        canteen_payable, platform_net, created_at, updated_at
+                    ) VALUES (
+                        %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s,
+                        %s, %s, %s, %s,
+                        %s, %s, %s, %s
+                    )
+                    """,
+                    [
+                        db_ledger_id,
+                        db_tenant_id,
+                        db_order_id,
+                        db_user_id,
+                        db_canteen_id,
+                        PaymentStatus.REFUNDED.value,
+                        str(subtotal_dec),
+                        "0.00",
+                        "0.00",
+                        str(gross_dec),
+                        "0.00",
+                        "0.00",
+                        str(gross_dec),
+                        "0.00",
+                        "0.00",
+                        now_utc,
+                        now_utc,
+                    ],
+                )
 
     def record_webhook_event_if_new(
         self,

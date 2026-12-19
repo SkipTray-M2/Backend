@@ -189,6 +189,29 @@ class AccountRepository(Protocol):
         phone_number: str | None = None,
     ) -> dict[str, Any]: ...
 
+    def create_tenant_user_profile(
+        self,
+        *,
+        user_id: UUID,
+        name: str,
+        role: str,
+        tenant_id: UUID,
+        guest_expires_at: datetime | None = None,
+        id_number: str | None = None,
+        department: str | None = None,
+        phone_number: str | None = None,
+    ) -> dict[str, Any]: ...
+
+    def list_tenant_users(
+        self,
+        *,
+        tenant_id: UUID,
+        role: str | None = None,
+        query: str | None = None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> dict[str, Any]: ...
+
     def complete_password_setup(self, *, user_id: UUID) -> None: ...
 
     def list_student_strikes(
@@ -592,6 +615,12 @@ class SupabaseAuthGateway(Protocol):
     def delete_user(self, user_id: UUID) -> None: ...
 
     def revoke_sessions_for_users(self, user_ids: list[UUID]) -> None: ...
+
+
+class SupabaseSessionAuthGateway(Protocol):
+    def sign_in_with_password(self, *, email: str, password: str) -> dict[str, Any]: ...
+
+    def refresh_session(self, *, refresh_token: str) -> dict[str, Any]: ...
 
 
 class CanteenStaffRepository(Protocol):

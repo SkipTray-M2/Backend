@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import csv
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import io
 import re
 import secrets
@@ -14,6 +14,7 @@ from uuid import UUID
 
 from domain.common.exceptions import (
     ForbiddenDomainException,
+    GuestExpiredException,
     UserSuspendedException,
     ValidationDomainException,
 )
@@ -24,7 +25,9 @@ CANTEEN_ADMIN_ROLE = "CANTEEN_ADMIN"
 STAFF_ROLE = "STAFF"
 STUDENT_ROLE = "STUDENT"
 TEACHER_ROLE = "TEACHER"
-CONSUMER_ROLES: frozenset[str] = frozenset({STUDENT_ROLE, TEACHER_ROLE})
+GUEST_ROLE = "GUEST"
+CONSUMER_ROLES: frozenset[str] = frozenset({STUDENT_ROLE, TEACHER_ROLE, GUEST_ROLE})
+PROVISIONABLE_UNI_USER_ROLES: frozenset[str] = frozenset({STUDENT_ROLE, TEACHER_ROLE, GUEST_ROLE})
 
 FAVORITE_TYPES: frozenset[str] = frozenset({"ITEM", "PRESET"})
 DEVICE_PLATFORMS: frozenset[str] = frozenset({"IOS", "ANDROID"})
@@ -280,6 +283,157 @@ def validate_student_csv_row(row_data: dict[str, str]) -> ValidatedStudentRow:
         roll_number=cleaned_roll,
         department=cleaned_dept,
         phone_number=cleaned_phone,
+    )
+
+
+def parse_and_validate_guest_expiry(
+    value: datetime | str | None,
+    *,
+    now_utc: datetime,
+) -> datetime:
+    """Parse an ISO-8601 timezone-aware timestamp and require it to be strictly in the future."""
+    if value is None:
+        raise ValidationDomainException(
+            "guest_expires_at is required when provisioning a GUEST user.",
+            code="GUEST_EXPIRY_REQUIRED",
+        )
+
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            raise ValidationDomainException(
+                "guest_expires_at is required when provisioning a GUEST user.",
+                code="GUEST_EXPIRY_REQUIRED",
+            )
+        normalized_iso = f"{raw[:-1]}+00:00" if raw.endswith(("Z", "z")) else raw
+        try:
+            parsed = datetime.fromisoformat(normalized_iso)
+        except ValueError as exc:
+            raise ValidationDomainException(
+                "guest_expires_at must be a valid ISO-8601 timestamp with timezone offset.",
+                code="INVALID_GUEST_EXPIRY",
+            ) from exc
+    else:
+        raise ValidationDomainException(
+            "guest_expires_at must be a valid ISO-8601 timestamp with timezone offset.",
+            code="INVALID_GUEST_EXPIRY",
+        )
+
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValidationDomainException(
+            "guest_expires_at must include timezone information (e.g. 'Z' or '+00:00').",
+            code="INVALID_GUEST_EXPIRY",
+        )
+
+    expires_utc = parsed.astimezone(timezone.utc)
+    current_utc = now_utc.replace(tzinfo=timezone.utc) if now_utc.tzinfo is None else now_utc.astimezone(timezone.utc)
+    if expires_utc <= current_utc:
+        raise ValidationDomainException(
+            "guest_expires_at must be a future timestamp.",
+            code="INVALID_GUEST_EXPIRY",
+        )
+    return expires_utc
+
+
+def ensure_guest_not_expired(
+    *,
+    role: str | None,
+    guest_expires_at: datetime | None,
+    now_utc: datetime,
+) -> None:
+    """Enforce authoritative UTC expiry checks for GUEST accounts across auth and sessions."""
+    if role != GUEST_ROLE:
+        return
+    if guest_expires_at is None:
+        raise GuestExpiredException("Guest account is missing an expiry timestamp.")
+
+    expires_utc = (
+        guest_expires_at.replace(tzinfo=timezone.utc)
+        if guest_expires_at.tzinfo is None
+        else guest_expires_at.astimezone(timezone.utc)
+    )
+    current_utc = (
+        now_utc.replace(tzinfo=timezone.utc)
+        if now_utc.tzinfo is None
+        else now_utc.astimezone(timezone.utc)
+    )
+    if current_utc >= expires_utc:
+        raise GuestExpiredException("Guest account access has expired.")
+
+
+def validate_uni_user_provisioning_inputs(
+    *,
+    email: str,
+    name: str,
+    role: str,
+    password: str,
+    guest_expires_at: datetime | str | None,
+    now_utc: datetime,
+    roll_number: str | None = None,
+    department: str | None = None,
+    phone_number: str | None = None,
+) -> tuple[str, str, str, datetime | None, str | None, str | None, str | None]:
+    """Validate university user provisioning inputs for STUDENT, TEACHER, or GUEST roles."""
+    normalized_role = (role or "").strip().upper()
+    if normalized_role not in PROVISIONABLE_UNI_USER_ROLES:
+        raise ValidationDomainException(
+            f"Unsupported role '{role}'. Must be one of: GUEST, STUDENT, TEACHER.",
+            code="INVALID_ROLE",
+        )
+
+    normalized_email, cleaned_name = _validate_account_credentials(
+        email=email,
+        name=name,
+        password=password,
+    )
+
+    cleaned_roll: str | None = None
+    if roll_number is not None:
+        stripped_roll = str(roll_number).strip()
+        if stripped_roll:
+            if len(stripped_roll) > 64:
+                raise ValidationDomainException(
+                    "roll_number/id_number must be 64 characters or fewer.",
+                    code="INVALID_ROLL_NUMBER",
+                )
+            cleaned_roll = stripped_roll
+
+    cleaned_dept: str | None = None
+    if department is not None:
+        stripped_dept = str(department).strip()
+        if stripped_dept:
+            if len(stripped_dept) > 120:
+                raise ValidationDomainException(
+                    "department must be 120 characters or fewer.",
+                    code="INVALID_DEPARTMENT",
+                )
+            cleaned_dept = stripped_dept
+
+    cleaned_phone: str | None = None
+    if phone_number is not None:
+        stripped_phone = str(phone_number).strip()
+        if stripped_phone:
+            if len(stripped_phone) > 32 or not _PHONE_CHARS_REGEX.fullmatch(stripped_phone):
+                raise ValidationDomainException(
+                    "phone_number must be valid and 32 characters or fewer.",
+                    code="INVALID_PHONE_NUMBER",
+                )
+            cleaned_phone = stripped_phone
+
+    expires_utc: datetime | None = None
+    if normalized_role == GUEST_ROLE:
+        expires_utc = parse_and_validate_guest_expiry(guest_expires_at, now_utc=now_utc)
+
+    return (
+        normalized_email,
+        cleaned_name,
+        normalized_role,
+        expires_utc,
+        cleaned_roll,
+        cleaned_dept,
+        cleaned_phone,
     )
 
 

@@ -4,6 +4,10 @@ from __future__ import annotations
 
 from django.conf import settings
 
+from application.accounts.auth_sessions import (
+    MobileLoginUseCase,
+    RefreshTokenUseCase,
+)
 from application.accounts.complete_password_setup import (
     CompleteFirstLoginPasswordSetupUseCase,
 )
@@ -18,6 +22,10 @@ from application.accounts.provision_students_csv import (
 from application.accounts.reset_strikes import (
     ListStudentStrikesUseCase,
     ResetStudentStrikesUseCase,
+)
+from application.accounts.uni_users import (
+    ListUniUsersUseCase,
+    ProvisionUniUserUseCase,
 )
 from application.accounts.use_cases import (
     ListCanteenStaffUseCase,
@@ -88,6 +96,7 @@ from application.orders.reset_otp import ResetOTPAttempts
 from application.orders.transition_status import TransitionOrderStatusUseCase
 from application.orders.verify_pickup import VerifyPickup
 from application.payments.release_expired_stock_holds import ReleaseExpiredStockHoldsUseCase
+from application.payments.use_cases import RefundOrderPaymentUseCase
 from application.reviews.submit_review import SubmitItemReviewsUseCase
 from application.reviews.use_cases import (
     ListCanteenReviewsUseCase,
@@ -107,6 +116,10 @@ from application.tenants.use_cases import (
     UpdateTenantUseCase,
 )
 from infrastructure.notifications.expo_push_adapter import ExpoPushAdapter
+from infrastructure.payments.gateways import ZohoPaymentsAdapter
+from infrastructure.payments.repositories import (
+    DjangoPaymentIntentRepository as DjangoZohoPaymentIntentRepository,
+)
 from infrastructure.persistence.handover_repositories import (
     DjangoMenuItemQuickMenuRepository,
     DjangoOrderHandoverRepository,
@@ -129,7 +142,7 @@ from infrastructure.persistence.uow import DjangoUnitOfWork
 from infrastructure.supabase.client import SupabaseAdminClient
 
 
-def build_use_cases(auth_gateway=None, push_gateway=None):
+def build_use_cases(auth_gateway=None, push_gateway=None, payment_gateway=None):
     tenant_repo = DjangoTenantRepository()
     auth_orphan_repo = DjangoAuthOrphanAuditRepository()
     canteen_repo = DjangoCanteenRepository()
@@ -147,6 +160,12 @@ def build_use_cases(auth_gateway=None, push_gateway=None):
     gateway = auth_gateway or SupabaseAdminClient()
     pusher = push_gateway or ExpoPushAdapter()
     otp_secret = getattr(settings, "OTP_HMAC_SECRET", "") or settings.SECRET_KEY
+
+    refund_use_case = RefundOrderPaymentUseCase(
+        DjangoUnitOfWork,
+        DjangoZohoPaymentIntentRepository(),
+        payment_gateway or {"ZOHO_PAY": ZohoPaymentsAdapter()},
+    )
 
     dispatch_notification = DispatchOrderNotification(
         notification_repo,
@@ -231,6 +250,25 @@ def build_use_cases(auth_gateway=None, push_gateway=None):
             audit_repo,
             gateway,
         ),
+        "uni_list_users": ListUniUsersUseCase(account_repo),
+        "uni_provision_user": ProvisionUniUserUseCase(
+            DjangoUnitOfWork,
+            account_repo,
+            audit_repo,
+            gateway,
+        ),
+        "mobile_login": MobileLoginUseCase(
+            account_repo,
+            tenant_repo,
+            gateway,
+            gateway,
+        ),
+        "refresh_token": RefreshTokenUseCase(
+            account_repo,
+            tenant_repo,
+            gateway,
+            gateway,
+        ),
         "uni_list_strikes": ListStudentStrikesUseCase(account_repo),
         "uni_reset_strikes": ResetStudentStrikesUseCase(
             DjangoUnitOfWork,
@@ -249,7 +287,13 @@ def build_use_cases(auth_gateway=None, push_gateway=None):
         "reorder_execute": OneTapReorderUseCase(order_repo, favorite_repo, menu_repo, canteen_repo, place_order_uc),
         "list_active_orders": ListActiveOrdersUseCase(order_repo),
         "list_order_history": ListOrderHistoryUseCase(order_repo),
-        "cancel_order": CancelOrderUseCase(DjangoUnitOfWork, order_repo, menu_repo, inventory_repo),
+        "cancel_order": CancelOrderUseCase(
+            DjangoUnitOfWork,
+            order_repo,
+            menu_repo,
+            inventory_repo,
+            refund_use_case=refund_use_case,
+        ),
         "request_collection_otp": RequestCollectionOTPUseCase(DjangoUnitOfWork, order_repo, audit_repo, otp_secret),
         "submit_reviews": SubmitItemReviewsUseCase(DjangoUnitOfWork, order_repo, review_repo),
         "register_device": RegisterDeviceTokenUseCase(account_repo),
@@ -285,6 +329,7 @@ def build_use_cases(auth_gateway=None, push_gateway=None):
             menu_repo,
             inventory_repo,
             dispatch_notification,
+            refund_use_case=refund_use_case,
         ),
         "batch_prepare_orders": BatchPrepareOrders(
             DjangoUnitOfWork,
