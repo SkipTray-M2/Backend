@@ -54,12 +54,14 @@ class TransitionOrderStatusUseCase:
         menu_repo: MenuRepository,
         inventory_repo: InventoryRepository,
         dispatch_notification: DispatchOrderNotification,
+        refund_use_case: Any | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._order_repo = order_repo
         self._menu_repo = menu_repo
         self._inventory_repo = inventory_repo
         self._dispatch_notification = dispatch_notification
+        self._refund_use_case = refund_use_case
 
     def execute(
         self,
@@ -81,6 +83,7 @@ class TransitionOrderStatusUseCase:
 
         current_utc = now_utc or datetime.now(timezone.utc)
         cleaned_reason: str | None = None
+        refund_intent: dict[str, Any] | None = None
 
         with self._uow_factory():
             order = self._order_repo.get_order_by_id(order_id, for_update=True)
@@ -108,6 +111,10 @@ class TransitionOrderStatusUseCase:
                     canteen_id=actor_canteen_id,
                     actor_id=actor_id,
                 )
+                if self._refund_use_case is not None:
+                    refund_intent = self._refund_use_case.mark_refund_required_for_order(
+                        order=order,
+                    )
 
             updated_order = self._order_repo.update_order_status(
                 order_id=order_id,
@@ -116,6 +123,18 @@ class TransitionOrderStatusUseCase:
                 accepted_at=current_utc if normalized_target == "ACCEPTED" else None,
                 preparation_started_at=current_utc if normalized_target == "PREPARING" else None,
                 ready_at=current_utc if normalized_target == "READY" else None,
+            )
+
+        if (
+            normalized_target == "REJECTED"
+            and refund_intent is not None
+            and self._refund_use_case is not None
+        ):
+            self._refund_use_case.initiate_and_reconcile_refund(
+                intent_id=refund_intent["id"],
+                order_id=order_id,
+                reason=cleaned_reason or "order_rejected",
+                now_utc=current_utc,
             )
 
         title_tpl, msg_tpl = _STATUS_NOTIFICATIONS[normalized_target]

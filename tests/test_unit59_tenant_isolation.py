@@ -7,13 +7,15 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 from django.db import connection
-from django.test import override_settings
+from django.test import RequestFactory, override_settings
 from rest_framework import status
 from rest_framework.test import APITestCase
 
 from domain.canteens.entities import MenuItemEntity
 from domain.common.exceptions import NotFoundDomainException
 from domain.payments.entities import PaymentProvider, PaymentStatus
+from infrastructure.auth.authentication import AuthenticatedSupabaseUser
+from infrastructure.auth.permissions import ResolveTenantPermission
 from infrastructure.persistence.models import (
     PublicCanteen,
     PublicItemReview,
@@ -245,6 +247,61 @@ class Unit59TenantIsolationTests(APITestCase):
         canteen_ids = {c["id"] for c in r_canteens.json()["results"]}
         self.assertEqual(canteen_ids, {str(self.canteen_a.id)})
 
+    def test_permission_attaches_profile_tenant_and_canteen_and_allows_unbound_super_admin(self) -> None:
+        permission = ResolveTenantPermission()
+        view = type("View", (), {"kwargs": {}})()
+        request_factory = RequestFactory()
+
+        for user_id, name, role in (
+            (self.canteen_admin_a_id, "Canteen Admin A", "CANTEEN_ADMIN"),
+            (self.staff_a_id, "Staff A", "STAFF"),
+        ):
+            user = AuthenticatedSupabaseUser(
+                id=user_id,
+                email=None,
+                name=name,
+                role=role,
+                tenant_id=self.tenant_a.id,
+                canteen_id=self.canteen_a.id,
+                must_change_password=False,
+            )
+            request = request_factory.get("/api/v1/orders/active?tenant=alpha-uni")
+            request.user = user
+            self.assertTrue(permission.has_permission(request, view))
+            self.assertEqual(request.tenant.id, self.tenant_a.id)
+            self.assertEqual(request.canteen.id, self.canteen_a.id)
+
+        mismatched_canteen_user = AuthenticatedSupabaseUser(
+            id=self.staff_a_id,
+            email=None,
+            name="Staff A",
+            role="STAFF",
+            tenant_id=self.tenant_a.id,
+            canteen_id=self.canteen_b.id,
+            must_change_password=False,
+        )
+        mismatched_canteen_request = request_factory.get("/api/v1/orders/active")
+        mismatched_canteen_request.user = mismatched_canteen_user
+        self.assertFalse(permission.has_permission(mismatched_canteen_request, view))
+
+        super_admin = AuthenticatedSupabaseUser(
+            id=self.super_admin_id,
+            email=None,
+            name="Super",
+            role="SUPER_ADMIN",
+            tenant_id=None,
+            canteen_id=None,
+            must_change_password=False,
+        )
+        platform_request = request_factory.get(
+            "/api/v1/platform?tenant=beta-uni",
+            HTTP_X_TENANT_SLUG="beta-uni",
+        )
+        platform_request.user = super_admin
+        self.assertTrue(permission.has_permission(platform_request, view))
+        self.assertIsNone(platform_request.tenant)
+        self.assertIsNone(platform_request.canteen)
+
     def test_forged_slug_query_and_tenant_id_rejected_across_campus_endpoints(self) -> None:
         # 1) UNI_ADMIN forged X-Tenant-Slug, ?tenant=, X-Tenant-ID, and conflicting headers/query
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {self.uni_a_token}")
@@ -277,6 +334,13 @@ class Unit59TenantIsolationTests(APITestCase):
                 self.client.get(endpoint, HTTP_X_TENANT_ID=str(self.tenant_b.id)).status_code,
                 status.HTTP_403_FORBIDDEN,
             )
+
+        self.assertEqual(
+            self.client.get(
+                "/api/v1/tenants/current/settings?tenant=alpha-uni&tenant=beta-uni"
+            ).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
 
         # Empty X-Tenant-Slug falls back safely to authenticated profile (Alpha, never Beta)
         r_empty = self.client.get("/api/v1/tenants/current/settings", HTTP_X_TENANT_SLUG="")
