@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -24,8 +23,6 @@ from application.payments.ports import (
     GatewayStatusResult,
     PaymentGatewayPort,
 )
-
-logger = logging.getLogger(__name__)
 from domain.accounts.policies import StrikePolicy
 from domain.canteens.entities import apply_stock_movement
 from domain.canteens.scheduling import IST, calculate_order_schedule
@@ -155,7 +152,6 @@ class CreatePaymentIntentCommand:
     items: list[PaymentIntentItemInput]
     provider: str = "ZOHO_PAY"
     customer_phone: str = "9999999999"
-    is_takeaway: bool = False
     now_utc: datetime | None = None
 
 
@@ -361,7 +357,6 @@ class PaymentIntentOrderPromotionRepository(Protocol):
         total_tax_amount: Decimal,
         total_amount: Decimal,
         items: list[dict[str, Any]],
-        is_takeaway: bool = False,
     ) -> dict[str, Any]: ...
 
 
@@ -376,13 +371,11 @@ def compute_request_hash(
     canteen_id: UUID,
     pickup_slot: str,
     sorted_items: list[tuple[UUID, int]],
-    is_takeaway: bool = False,
 ) -> str:
-    """Compute canonical SHA-256 hash of (canteen_id, pickup_slot, sorted_items, is_takeaway)."""
+    """Compute canonical SHA-256 hash of (canteen_id, pickup_slot, sorted_items)."""
     canonical_payload = {
         "canteen_id": str(canteen_id),
         "pickup_slot": pickup_slot,
-        "is_takeaway": bool(is_takeaway),
         "items": [
             {"menu_item_id": str(menu_item_id), "quantity": int(quantity)}
             for menu_item_id, quantity in sorted_items
@@ -580,7 +573,6 @@ class CreatePaymentIntentUseCase:
             canteen_id=cmd.canteen_id,
             pickup_slot=canonical_slot_for_hash,
             sorted_items=sorted_items,
-            is_takeaway=cmd.is_takeaway,
         )
 
         with self._uow_factory():
@@ -805,7 +797,6 @@ class CreatePaymentIntentUseCase:
                     "gst_rate_percent": gst_rate_str,
                     "gst_amount_paise": gst.gst_amount_paise,
                     "is_tax_inclusive": gst.is_tax_inclusive,
-                    "is_takeaway": bool(cmd.is_takeaway),
                 },
                 pickup_slot=target_ready_utc,
                 subtotal_paise=gst.subtotal_paise,
@@ -1051,10 +1042,8 @@ def _reconcile_locked_intent(
                 "Currency mismatch on refund confirmation.",
                 code="CURRENCY_MISMATCH",
             )
-        if current_status == INTENT_STATUS_REFUNDED:
-            return locked
         validate_payment_status_transition(current_status, PaymentStatus.REFUNDED)
-        updated = (
+        return (
             intent_repo.update_intent_reconciliation(
                 intent_id=locked["id"],
                 status=INTENT_STATUS_REFUNDED,
@@ -1062,13 +1051,6 @@ def _reconcile_locked_intent(
             )
             or locked
         )
-        if hasattr(intent_repo, "record_refund_ledger_entry"):
-            intent_repo.record_refund_ledger_entry(
-                intent=updated,
-                order_id=updated.get("order_id"),
-                now_utc=now_utc,
-            )
-        return updated
 
     raise ValidationDomainException(
         f"Unsupported reconciliation event '{event_kind}'.",
@@ -1352,15 +1334,12 @@ class PromotePaymentIntentToOrderUseCase:
         if isinstance(snapshot, dict):
             raw_items = snapshot.get("items")
             pickup_time = str(snapshot.get("slot_label") or "")
-            is_takeaway = bool(snapshot.get("is_takeaway", False))
         elif isinstance(snapshot, list):
             raw_items = snapshot
             pickup_time = ""
-            is_takeaway = False
         else:
             raw_items = None
             pickup_time = ""
-            is_takeaway = False
         if not isinstance(raw_items, list) or not raw_items:
             raise ValidationDomainException(
                 "Payment intent has no order items to promote.",
@@ -1432,7 +1411,6 @@ class PromotePaymentIntentToOrderUseCase:
             total_tax_amount=Decimal(int(intent["gst_amount_paise"])) / Decimal(100),
             total_amount=Decimal(int(intent["amount_paise"])) / Decimal(100),
             items=order_items,
-            is_takeaway=is_takeaway,
         )
         return UUID(str(created["id"]))
 
@@ -1619,146 +1597,3 @@ class ConfirmPaymentRefundUseCase:
             "status": updated["status"],
             "order_id": str(updated["order_id"]) if updated.get("order_id") else None,
         }
-
-
-class RefundOrderPaymentUseCase:
-    """Transition PAID order intents to REFUND_REQUIRED, invoke Zoho refund, and reconcile."""
-
-    def __init__(
-        self,
-        uow_factory: Callable[[], UnitOfWork],
-        intent_repo: PaymentIntentRepository,
-        gateway: PaymentGatewayPort | dict[str, PaymentGatewayPort],
-    ) -> None:
-        self._uow_factory = uow_factory
-        self._intent_repo = intent_repo
-        self._gateway = gateway
-
-    def mark_refund_required_for_order(
-        self,
-        *,
-        order: dict[str, Any],
-    ) -> dict[str, Any] | None:
-        """Inside an active UoW, mark an eligible PAID payment intent as REFUND_REQUIRED."""
-        order_id = order["id"]
-        intent: dict[str, Any] | None = None
-        if hasattr(self._intent_repo, "get_by_order_id"):
-            intent = self._intent_repo.get_by_order_id(order_id, for_update=True)
-        if intent is None and order.get("payment_intent_id") is not None:
-            intent = self._intent_repo.get_by_id(
-                order["payment_intent_id"], for_update=True
-            )
-        if intent is None:
-            return None
-
-        if (
-            intent["tenant_id"] != order["tenant_id"]
-            or intent["user_id"] != order["user_id"]
-            or intent["canteen_id"] != order["canteen_id"]
-            or intent.get("order_id") not in (None, order_id)
-        ):
-            logger.warning(
-                "Skipping refund transition due to ownership mismatch for order=%s intent=%s",
-                order_id,
-                intent["id"],
-            )
-            return None
-
-        current_status = intent["status"]
-        if current_status == INTENT_STATUS_REFUND_REQUIRED:
-            return intent
-        if current_status != INTENT_STATUS_PAID:
-            return None
-
-        validate_payment_status_transition(current_status, PaymentStatus.REFUND_REQUIRED)
-        return (
-            self._intent_repo.update_intent_reconciliation(
-                intent_id=intent["id"],
-                status=INTENT_STATUS_REFUND_REQUIRED,
-                order_id=order_id,
-            )
-            or intent
-        )
-
-    def initiate_and_reconcile_refund(
-        self,
-        *,
-        intent_id: UUID,
-        order_id: UUID | None = None,
-        reason: str = "order_cancelled",
-        now_utc: datetime | None = None,
-    ) -> dict[str, Any] | None:
-        """Post-commit: idempotently call gateway initiate_refund and reconcile REFUNDED."""
-        current_utc = _ensure_utc(now_utc or datetime.now(UTC))
-        intent = self._intent_repo.get_by_id(intent_id, for_update=False)
-        if intent is None or intent["status"] != INTENT_STATUS_REFUND_REQUIRED:
-            return intent
-
-        refund_id = f"refund-{intent['id']}"
-        cleaned_reason = (reason or "order_cancelled").strip()[:120] or "order_cancelled"
-        gateway = _resolve_gateway(self._gateway, intent["provider"])
-
-        try:
-            raw_result = gateway.initiate_refund(
-                provider_order_id=intent["provider_order_id"],
-                refund_id=refund_id,
-                amount_paise=int(intent["amount_paise"]),
-                reason=cleaned_reason,
-            )
-        except GatewayAdapterError as exc:
-            logger.warning(
-                "Gateway refund initiation deferred for intent=%s order=%s status_code=%s",
-                intent["id"],
-                order_id or intent.get("order_id"),
-                exc.status_code,
-            )
-            return intent
-        except Exception as exc:
-            logger.warning(
-                "Unexpected refund initiation error for intent=%s order=%s error=%s",
-                intent["id"],
-                order_id or intent.get("order_id"),
-                type(exc).__name__,
-            )
-            return intent
-
-        refund_ref: str = ""
-        if isinstance(raw_result, dict):
-            refund_obj = raw_result.get("refund") if isinstance(raw_result.get("refund"), dict) else raw_result
-            refund_ref = str(
-                refund_obj.get("refund_id") or refund_obj.get("reference_number") or ""
-            ).strip()
-            raw_status = str(refund_obj.get("status") or "").strip().upper()
-            if raw_status:
-                kind = _classify_gateway_event("REFUND", raw_status)
-                if kind != "REFUND_CONFIRMED":
-                    return intent
-        else:
-            refund_ref = str(raw_result or "").strip()
-
-        if not refund_ref:
-            return intent
-
-        with self._uow_factory():
-            locked = self._intent_repo.get_by_id(intent["id"], for_update=True)
-            if locked is None:
-                return None
-            if locked["status"] == INTENT_STATUS_REFUNDED:
-                return locked
-            validate_payment_status_transition(locked["status"], PaymentStatus.REFUNDED)
-            updated = (
-                self._intent_repo.update_intent_reconciliation(
-                    intent_id=locked["id"],
-                    status=INTENT_STATUS_REFUNDED,
-                    order_id=order_id or locked.get("order_id"),
-                    transaction_reference_number=refund_ref,
-                )
-                or locked
-            )
-            if hasattr(self._intent_repo, "record_refund_ledger_entry"):
-                self._intent_repo.record_refund_ledger_entry(
-                    intent=updated,
-                    order_id=order_id or updated.get("order_id"),
-                    now_utc=current_utc,
-                )
-            return updated

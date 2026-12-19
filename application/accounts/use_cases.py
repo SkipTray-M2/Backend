@@ -153,7 +153,7 @@ class ProvisionCanteenStaffCommand:
     ip_address: str | None
     name: str
     email: str
-    password: str | None = None
+    password: str
     id_number: str | None = None
 
 
@@ -179,22 +179,16 @@ class ProvisionCanteenStaffUseCase:
         self._auth_gateway = auth_gateway
 
     def execute(self, cmd: ProvisionCanteenStaffCommand) -> dict[str, Any]:
-        generated_password: str | None = None
-        raw_password = (cmd.password or "").strip() if cmd.password else ""
-        if not raw_password:
-            generated_password = generate_temporary_password()
-            raw_password = generated_password
-
         normalized_email, cleaned_name, cleaned_id_number = validate_staff_inputs(
             email=cmd.email,
             name=cmd.name,
-            password=raw_password,
+            password=cmd.password,
             id_number=cmd.id_number,
         )
 
         auth_user_id = self._auth_gateway.create_user(
             email=normalized_email,
-            password=raw_password,
+            password=cmd.password,
             name=cleaned_name,
         )
 
@@ -225,8 +219,6 @@ class ProvisionCanteenStaffUseCase:
             raise
 
         profile["email"] = normalized_email
-        if generated_password is not None:
-            profile["temporary_password"] = generated_password
         return profile
 
 

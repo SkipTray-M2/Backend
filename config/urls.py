@@ -6,7 +6,6 @@ from django.views.decorators.http import require_http_methods
 from config.security import robots_txt_view, sitemap_xml_view
 
 handler404 = "config.security.json_404_handler"
-handler500 = "config.security.json_500_handler"
 
 
 def root_health_view(request):

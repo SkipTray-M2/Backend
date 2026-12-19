@@ -52,7 +52,6 @@ class PublicProfile(models.Model):
     canteen_id = models.UUIDField(null=True, blank=True)
     avatar_url = models.TextField(null=True, blank=True)
     must_change_password = models.BooleanField(default=False)
-    guest_expires_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         managed = False
