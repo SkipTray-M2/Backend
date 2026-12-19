@@ -46,8 +46,14 @@ CORS_ALLOWED_ORIGINS = [
     for origin in os.getenv("CORS_ALLOWED_ORIGINS", "").split(",")
     if origin.strip()
 ]
-if DEBUG and "http://localhost:5173" not in CORS_ALLOWED_ORIGINS:
-    CORS_ALLOWED_ORIGINS.append("http://localhost:5173")
+if DEBUG:
+    for _dev_origin in (
+        "http://localhost:5173",
+        "http://localhost:8081",
+        "http://127.0.0.1:8081",
+    ):
+        if _dev_origin not in CORS_ALLOWED_ORIGINS:
+            CORS_ALLOWED_ORIGINS.append(_dev_origin)
 if "https://skiptray.com" not in CORS_ALLOWED_ORIGINS:
     CORS_ALLOWED_ORIGINS.append("https://skiptray.com")
 CORS_ALLOWED_ORIGIN_REGEXES = [
@@ -55,7 +61,12 @@ CORS_ALLOWED_ORIGIN_REGEXES = [
     r"^https://[a-z0-9-]+\.vercel\.app$",
 ]
 if DEBUG:
-    CORS_ALLOWED_ORIGIN_REGEXES.append(r"^http://[a-z0-9-]+\.localhost:5173$")
+    CORS_ALLOWED_ORIGIN_REGEXES.extend(
+        [
+            r"^http://[a-z0-9-]+\.localhost:5173$",
+            r"^http://192\.168\.\d{1,3}\.\d{1,3}:8081$",
+        ]
+    )
 CORS_ALLOW_ALL_ORIGINS = False
 CORS_ALLOW_HEADERS = [
     *default_headers,

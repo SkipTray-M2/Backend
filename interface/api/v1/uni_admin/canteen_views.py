@@ -23,7 +23,11 @@ from interface.api.v1.uni_admin.serializers import (
     UpdateCanteenSerializer,
 )
 from interface.v1.container import build_use_cases
-from interface.v1.views import _client_ip, _parse_uuid
+from interface.v1.views import (
+    _assert_actor_canteen_query_scope,
+    _client_ip,
+    _parse_uuid,
+)
 
 
 class CanteenListCreateView(BaseAuthenticatedV1APIView):
@@ -33,10 +37,15 @@ class CanteenListCreateView(BaseAuthenticatedV1APIView):
         return [IsUniAdmin(), MustChangePasswordCompleted()]
 
     def get(self, request):
+        _assert_actor_canteen_query_scope(
+            request,
+            "Cannot access another canteen.",
+        )
         canteens = build_use_cases()["uni_list_canteens"].execute(
             actor_role=request.user.role,
             actor_tenant_id=request.user.tenant_id,
             resolved_tenant_id=request.tenant.id,
+            actor_canteen_id=getattr(request.user, "canteen_id", None),
         )
         return Response({"results": canteens}, status=status.HTTP_200_OK)
 

@@ -31,6 +31,7 @@ class ListCanteensUseCase:
         actor_role: str | None,
         actor_tenant_id: UUID | None,
         resolved_tenant_id: UUID,
+        actor_canteen_id: UUID | None = None,
     ) -> list[dict[str, Any]]:
         if actor_role not in _TENANT_CANTEEN_READ_ROLES:
             raise ForbiddenDomainException("Canteen listing is restricted to authenticated tenant members.")
@@ -39,6 +40,14 @@ class ListCanteensUseCase:
             resolved_tenant_id=resolved_tenant_id,
         )
         canteens = self._canteen_repo.list_by_tenant(resolved_tenant_id)
+        if actor_role in {CANTEEN_ADMIN_ROLE, STAFF_ROLE}:
+            if actor_canteen_id is None:
+                return []
+            return [
+                c
+                for c in canteens
+                if c.get("id") == actor_canteen_id and c.get("is_active", True)
+            ]
         if actor_role != UNI_ADMIN_ROLE:
             return [c for c in canteens if c.get("is_active", True)]
         return canteens

@@ -93,6 +93,18 @@ def _parse_optional_uuid(raw: str | None, field_name: str) -> UUID | None:
     return _parse_uuid(raw, field_name)
 
 
+def _assert_actor_canteen_query_scope(request, message: str) -> None:
+    """Reject explicit ?canteen_id= query overrides targeting another canteen."""
+    requested_canteen_id = _parse_optional_uuid(request.GET.get("canteen_id"), "canteen_id")
+    if requested_canteen_id is None:
+        return
+    role = getattr(request.user, "role", None)
+    if role in {CANTEEN_ADMIN_ROLE, STAFF_ROLE}:
+        actor_canteen_id = getattr(request.user, "canteen_id", None)
+        if actor_canteen_id is None or str(actor_canteen_id) != str(requested_canteen_id):
+            raise ForbiddenDomainException(message)
+
+
 def _parse_optional_bool(raw: str | None, field_name: str) -> bool | None:
     if raw is None or not raw.strip():
         return None
@@ -788,6 +800,10 @@ class CanteenTaxConfigView(BaseCanteenAdminAPIView):
 
 class CanteenStaffListView(BaseCanteenAdminAPIView):
     def get(self, request):
+        _assert_actor_canteen_query_scope(
+            request,
+            "Cannot access staff for another canteen.",
+        )
         uc = build_use_cases()["list_canteen_staff"]
         data = uc.execute(
             tenant_id=request.tenant.id,
@@ -822,6 +838,10 @@ class ReviewsView(_BaseV1APIView):
         return [ResolveTenantPermission(), HasCompletedPasswordSetup(), IsCanteenAdmin()]
 
     def get(self, request):
+        _assert_actor_canteen_query_scope(
+            request,
+            "Cannot access reviews for another canteen.",
+        )
         unanswered_only = _parse_optional_bool(request.GET.get("unanswered_only"), "unanswered_only") or False
         uc = build_use_cases()["list_canteen_reviews"]
         data = uc.execute(canteen_id=request.user.canteen_id, unanswered_only=unanswered_only)

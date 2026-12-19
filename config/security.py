@@ -59,5 +59,5 @@ def sitemap_xml_view(_request) -> HttpResponse:
     )
 
 
-def json_404_handler(_request, _exception=None) -> JsonResponse:
+def json_404_handler(_request, exception=None) -> JsonResponse:
     return JsonResponse({"error": "Not found.", "code": "NOT_FOUND"}, status=404)

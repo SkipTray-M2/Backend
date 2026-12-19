@@ -6,7 +6,11 @@ from rest_framework import serializers, status
 from rest_framework.response import Response
 
 from interface.v1.container import build_use_cases
-from interface.v1.views import BaseCanteenStaffOrAdminAPIView, _parse_uuid
+from interface.v1.views import (
+    BaseCanteenStaffOrAdminAPIView,
+    _assert_actor_canteen_query_scope,
+    _parse_uuid,
+)
 
 
 class OrderStatusTransitionSerializer(serializers.Serializer):
@@ -43,6 +47,10 @@ class KitchenQueueView(BaseCanteenStaffOrAdminAPIView):
     """GET /api/v1/orders/kitchen-queue."""
 
     def get(self, request):
+        _assert_actor_canteen_query_scope(
+            request,
+            "Cannot access kitchen queue for another canteen.",
+        )
         uc = build_use_cases()["get_kitchen_queue"]
         data = uc.execute(
             tenant_id=request.tenant.id,
