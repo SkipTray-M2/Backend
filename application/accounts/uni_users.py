@@ -190,6 +190,12 @@ class ListUniUsersUseCase:
                 )
             normalized_role = candidate_role
 
+        if q.page < 1 or q.page_size < 1 or q.page_size > 100:
+            raise ValidationDomainException(
+                "page must be >= 1 and page_size must be between 1 and 100.",
+                code="INVALID_PAGINATION",
+            )
+
         return self._account_repo.list_tenant_users(
             tenant_id=q.actor_tenant_id,
             role=normalized_role,
