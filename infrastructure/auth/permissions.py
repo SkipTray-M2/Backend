@@ -18,7 +18,7 @@ from domain.common.exceptions import (
     TenantAccessDeniedException,
     TenantSuspendedException,
 )
-from infrastructure.persistence.models import PublicTenant
+from infrastructure.persistence.models import PublicCanteen, PublicTenant
 
 
 class IsSuperAdmin(BasePermission):
@@ -90,7 +90,7 @@ class MustChangePasswordCompleted(BasePermission):
 
 
 class ResolveTenantPermission(BasePermission):
-    """Binds request.tenant from user.tenant_id and validates optional X-Tenant-ID / X-Tenant-Slug headers."""
+    """Binds request scope from the authenticated user's profile."""
 
     message = "Valid active university tenant context is required."
 
@@ -98,9 +98,14 @@ class ResolveTenantPermission(BasePermission):
         user = getattr(request, "user", None)
         if not user or not getattr(user, "is_authenticated", False):
             return False
+
         tenant_id = getattr(user, "tenant_id", None)
         if tenant_id is None:
-            return False
+            if getattr(user, "role", None) != SUPER_ADMIN_ROLE:
+                return False
+            request.tenant = None
+            request.canteen = None
+            return True
 
         tenant = PublicTenant.objects.filter(id=tenant_id).first()
         if tenant is None:
@@ -116,15 +121,26 @@ class ResolveTenantPermission(BasePermission):
             except ValueError as exc:
                 raise TenantAccessDeniedException() from exc
 
-        header_slug = request.headers.get("X-Tenant-Slug")
-        if header_slug and header_slug.strip().lower() != tenant.slug:
-            raise TenantAccessDeniedException()
+        if getattr(user, "role", None) != SUPER_ADMIN_ROLE:
+            header_slug = request.headers.get("X-Tenant-Slug")
+            if header_slug and header_slug.strip().lower() != tenant.slug:
+                raise TenantAccessDeniedException()
 
-        query_slug = request.GET.get("tenant")
-        if query_slug and query_slug.strip().lower() != tenant.slug:
-            raise TenantAccessDeniedException()
+            query_slugs = request.GET.getlist("tenant")
+            if any(slug.strip().lower() != tenant.slug for slug in query_slugs):
+                raise TenantAccessDeniedException()
+
+        canteen = None
+        if getattr(user, "role", None) in {CANTEEN_ADMIN_ROLE, STAFF_ROLE}:
+            canteen_id = getattr(user, "canteen_id", None)
+            if canteen_id is None:
+                return False
+            canteen = PublicCanteen.objects.filter(id=canteen_id, tenant_id=tenant.id).first()
+            if canteen is None:
+                return False
 
         request.tenant = tenant
+        request.canteen = canteen
         return True
 
 

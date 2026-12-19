@@ -44,11 +44,13 @@ class VerifyPickupRequestSerializer(serializers.Serializer):
             if qr_token.startswith("{"):
                 try:
                     payload = json.loads(qr_token)
-                    if isinstance(payload, dict):
-                        parsed_order_id = payload.get("order_id") or payload.get("orderId")
-                        parsed_otp = str(payload.get("otp_code") or payload.get("otp") or "").strip()
-                except ValueError:
-                    pass
+                except ValueError as exc:
+                    raise serializers.ValidationError({"qr_token": "Invalid QR payload."}) from exc
+                if not isinstance(payload, dict):
+                    raise serializers.ValidationError({"qr_token": "Invalid QR payload."})
+                parsed_order_id = payload.get("order_id") or payload.get("orderId")
+                raw_otp = payload.get("otp_code") or payload.get("otp") or payload.get("otpCode")
+                parsed_otp = str(raw_otp).strip() if raw_otp is not None else ""
             elif ":" in qr_token:
                 left, right = qr_token.split(":", 1)
                 parsed_order_id = left.strip()

@@ -27,6 +27,7 @@ from interface.api.v1.uni_admin.account_views import (
     ProvisionCanteenAdminView,
     ResetStudentStrikesView,
     StudentStrikeListView,
+    UniAdminUsersView,
 )
 from interface.api.v1.uni_admin.audit_views import (
     UnifiedProvisioningAuditView,
@@ -42,6 +43,10 @@ from interface.api.v1.uni_admin.student_provisioning_views import (
     StudentProvisioningTemplateView,
 )
 from interface.api.v1.uni_admin.tenant_settings_views import CurrentTenantSettingsView
+from interface.v1.auth_views import (
+    MobileLoginView,
+    TokenRefreshView,
+)
 from interface.v1.canteens.quick_menu_views import (
     ItemSoldOutToggleView,
     ItemSpecialUpdateView,
@@ -182,6 +187,21 @@ urlpatterns = [
         r"^uni-admin/students/provisioning/import/?$",
         StudentProvisioningImportView.as_view(),
         name="uni-admin-student-provisioning-import",
+    ),
+    re_path(
+        r"^uni-admin/users/?$",
+        UniAdminUsersView.as_view(),
+        name="uni-admin-users",
+    ),
+    re_path(
+        r"^auth/login/?$",
+        MobileLoginView.as_view(),
+        name="auth-login",
+    ),
+    re_path(
+        r"^auth/refresh/?$",
+        TokenRefreshView.as_view(),
+        name="auth-refresh",
     ),
     # PRD 1B Consumer Backend
     re_path(r"^accounts/devices/?$", RegisterDeviceView.as_view(), name="accounts-devices"),

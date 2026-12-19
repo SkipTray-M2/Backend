@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+import logging
 from typing import Any
 from uuid import UUID
 import uuid
 
-from django.db import IntegrityError, connection, transaction
+from django.db import DatabaseError, IntegrityError, connection, transaction
 from django.db.models import Count, Q
 from django.utils import timezone
 
@@ -65,6 +66,11 @@ from infrastructure.persistence.models import (
     PublicUserFavorite,
     PublicUserNotification,
 )
+
+
+from infrastructure.supabase.client import SupabaseAdminClient
+
+logger = logging.getLogger(__name__)
 
 
 def _lock_qs(queryset, for_update: bool):
@@ -396,15 +402,44 @@ class DjangoTenantRepository:
 
 
 def _fetch_auth_emails(user_ids: list[str]) -> dict[str, str]:
-    """Resolve user email addresses from Supabase auth.users for PostgreSQL backends."""
+    """Resolve user email addresses from Supabase auth.users, falling back to Admin API on DB errors."""
     if connection.vendor != "postgresql" or not user_ids:
         return {}
+    str_ids = [str(uid) for uid in user_ids if uid]
+    if not str_ids:
+        return {}
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT id::text, email FROM auth.users WHERE id::text = ANY(%s)",
+                [str_ids],
+            )
+            return {row[0]: row[1] for row in cursor.fetchall()}
+    except (DatabaseError, Exception) as exc:
+        logger.warning(
+            "Direct auth.users email lookup failed (%s); falling back to Supabase Admin API.",
+            type(exc).__name__,
+        )
+        try:
+            return SupabaseAdminClient().fetch_emails_by_ids(str_ids)
+        except Exception as fallback_exc:
+            logger.warning(
+                "Supabase Admin email fallback failed (%s); returning empty map.",
+                type(fallback_exc).__name__,
+            )
+            return {}
+
+
+def _find_auth_user_ids_by_email(query: str) -> list[UUID]:
+    """Resolve matching auth.users IDs for email search on PostgreSQL backends."""
+    if connection.vendor != "postgresql" or not query:
+        return []
     with connection.cursor() as cursor:
         cursor.execute(
-            "SELECT id::text, email FROM auth.users WHERE id = ANY(%s::uuid[])",
-            [user_ids],
+            "SELECT id FROM auth.users WHERE email ILIKE %s",
+            [f"%{query}%"],
         )
-        return {row[0]: row[1] for row in cursor.fetchall()}
+        return [row[0] for row in cursor.fetchall()]
 
 
 class DjangoAccountRepository:
@@ -545,12 +580,14 @@ class DjangoAccountRepository:
             "id": p.id,
             "name": p.name,
             "id_number": p.id_number,
+            "phone_number": p.phone_number,
             "role": p.role,
             "strike_count": p.strike_count,
             "suspended_until": p.suspended_until,
             "tenant_id": p.tenant_id,
             "canteen_id": p.canteen_id,
             "must_change_password": p.must_change_password,
+            "guest_expires_at": p.guest_expires_at,
         }
 
     def update_profile_strikes(
@@ -599,10 +636,12 @@ class DjangoAccountRepository:
                 role=STAFF_ROLE,
             ).order_by("name")
         )
+        auth_emails = _fetch_auth_emails([str(p.id) for p in profiles])
         return [
             {
                 "id": p.id,
                 "name": p.name,
+                "email": auth_emails.get(str(p.id)),
                 "id_number": p.id_number,
                 "role": p.role,
                 "tenant_id": p.tenant_id,
@@ -680,10 +719,104 @@ class DjangoAccountRepository:
             "tenant_id": profile.tenant_id,
             "canteen_id": profile.canteen_id,
             "must_change_password": profile.must_change_password,
+            "guest_expires_at": profile.guest_expires_at,
+        }
+
+    def create_tenant_user_profile(
+        self,
+        *,
+        user_id: UUID,
+        name: str,
+        role: str,
+        tenant_id: UUID,
+        guest_expires_at: datetime | None = None,
+        id_number: str | None = None,
+        department: str | None = None,
+        phone_number: str | None = None,
+    ) -> dict[str, Any]:
+        profile = PublicProfile.objects.create(
+            id=user_id,
+            name=name,
+            id_number=id_number,
+            department=department,
+            phone_number=phone_number,
+            role=role,
+            tenant_id=tenant_id,
+            canteen_id=None,
+            must_change_password=True,
+            guest_expires_at=guest_expires_at,
+        )
+        return {
+            "id": profile.id,
+            "name": profile.name,
+            "id_number": profile.id_number,
+            "department": profile.department,
+            "phone_number": profile.phone_number,
+            "role": profile.role,
+            "tenant_id": profile.tenant_id,
+            "canteen_id": profile.canteen_id,
+            "must_change_password": profile.must_change_password,
+            "guest_expires_at": profile.guest_expires_at,
+        }
+
+    def list_tenant_users(
+        self,
+        *,
+        tenant_id: UUID,
+        role: str | None = None,
+        query: str | None = None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> dict[str, Any]:
+        qs = PublicProfile.objects.filter(tenant_id=tenant_id).exclude(role=SUPER_ADMIN_ROLE)
+        if role:
+            qs = qs.filter(role=role.strip().upper())
+        if query and query.strip():
+            q = query.strip()
+            email_ids = _find_auth_user_ids_by_email(q)
+            text_filter = Q(name__icontains=q) | Q(id_number__icontains=q)
+            if email_ids:
+                text_filter = text_filter | Q(id__in=email_ids)
+            qs = qs.filter(text_filter)
+        qs = qs.order_by("name", "id")
+
+        total, profiles = _paginate_queryset(qs, page, page_size)
+        auth_emails = _fetch_auth_emails([str(p.id) for p in profiles])
+
+        return {
+            "count": total,
+            "page": page,
+            "page_size": page_size,
+            "results": [
+                {
+                    "id": p.id,
+                    "username": p.id_number,
+                    "name": p.name,
+                    "email": auth_emails.get(str(p.id)),
+                    "id_number": p.id_number,
+                    "department": p.department,
+                    "phone_number": p.phone_number,
+                    "role": p.role,
+                    "tenant_id": p.tenant_id,
+                    "canteen_id": p.canteen_id,
+                    "must_change_password": p.must_change_password,
+                    "guest_expires_at": p.guest_expires_at,
+                }
+                for p in profiles
+            ],
         }
 
     def complete_password_setup(self, *, user_id: UUID) -> None:
         PublicProfile.objects.filter(id=user_id).update(must_change_password=False)
+
+    def update_profile_phone_number(
+        self,
+        *,
+        user_id: UUID,
+        phone_number: str | None,
+    ) -> dict[str, Any]:
+        PublicProfile.objects.filter(id=user_id).update(phone_number=phone_number)
+        return self.get_profile(user_id)  # type: ignore[return-value]
 
     def list_student_strikes(
         self,
@@ -753,6 +886,7 @@ class DjangoAccountRepository:
             "strike_count": profile.strike_count,
             "suspended_until": profile.suspended_until,
             "must_change_password": profile.must_change_password,
+            "guest_expires_at": profile.guest_expires_at,
         }
 
     def reset_student_strikes(self, *, user_id: UUID) -> None:
@@ -1556,12 +1690,23 @@ def fetch_orders_payment_details(
 
     for oid in order_ids:
         linked_iid = intent_ids_by_order.get(oid)
+        intent_status = (
+            intent_statuses_by_order.get(oid)
+            or (intent_statuses_by_intent.get(linked_iid) if linked_iid else None)
+        )
         p_status = payment_statuses.get(oid)
         if p_status is None:
-            p_status = (
-                intent_statuses_by_order.get(oid)
-                or (intent_statuses_by_intent.get(linked_iid) if linked_iid else None)
-            )
+            p_status = intent_status
+        elif p_status == "PENDING" and intent_status in {
+            "PAID",
+            "CONFIRMED",
+            "REFUND_REQUIRED",
+            "REFUNDED",
+            "FAILED",
+        }:
+            p_status = intent_status
+        elif intent_status == "REFUNDED":
+            p_status = "REFUNDED"
         tx_ref = tx_refs_by_order.get(oid)
         if tx_ref is None and linked_iid is not None:
             tx_ref = tx_refs_by_intent.get(linked_iid)
@@ -2208,6 +2353,7 @@ class DjangoOrderRepository:
         total_tax_amount: Decimal,
         total_amount: Decimal,
         items: list[dict[str, Any]],
+        is_takeaway: bool = False,
     ) -> dict[str, Any]:
         existing = PublicOrder.objects.filter(payment_intent_id=intent_id).first()
         if existing is not None:
@@ -2228,7 +2374,7 @@ class DjangoOrderRepository:
             requested_pickup_time=pickup_slot.isoformat(),
             target_ready_by_time=pickup_slot,
             prep_time_minutes=10,
-            is_takeaway=False,
+            is_takeaway=bool(is_takeaway),
             idempotency_key=str(intent_id),
             subtotal_amount=subtotal_amount,
             total_tax_amount=total_tax_amount,
