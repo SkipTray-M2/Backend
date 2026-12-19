@@ -149,3 +149,45 @@ class SupabaseAdminClient:
                 "DELETE FROM auth.sessions WHERE user_id = ANY(%s::uuid[])",
                 [str_ids],
             )
+
+    def fetch_emails_by_ids(self, user_ids: list[str], *, max_pages: int = 10) -> dict[str, str]:
+        """Resolve user emails via Supabase GoTrue Admin API as a fallback when auth.users SQL is unavailable."""
+        target_ids = {str(uid) for uid in user_ids if uid}
+        if not target_ids or not self._base_url or not self._service_role_key:
+            return {}
+
+        resolved: dict[str, str] = {}
+        per_page = 1000
+        for page in range(1, max_pages + 1):
+            url = f"{self._base_url}/auth/v1/admin/users?page={page}&per_page={per_page}"
+            req = urllib_request.Request(
+                url,
+                method="GET",
+                headers={
+                    "apikey": self._service_role_key,
+                    "Authorization": f"Bearer {self._service_role_key}",
+                },
+            )
+            try:
+                with urllib_request.urlopen(req, timeout=10) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+            except Exception as exc:
+                logger.warning("Supabase Admin fetch_emails_by_ids failed on page %s: %s", page, type(exc).__name__)
+                break
+
+            users = payload.get("users") if isinstance(payload, dict) else None
+            if not isinstance(users, list) or not users:
+                break
+
+            for user in users:
+                if not isinstance(user, dict):
+                    continue
+                uid = user.get("id")
+                email = user.get("email")
+                if uid and str(uid) in target_ids and email:
+                    resolved[str(uid)] = str(email)
+
+            if len(resolved) >= len(target_ids) or len(users) < per_page:
+                break
+
+        return resolved

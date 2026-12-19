@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+import logging
 from typing import Any
 from uuid import UUID
 import uuid
 
-from django.db import IntegrityError, connection, transaction
+from django.db import DatabaseError, IntegrityError, connection, transaction
 from django.db.models import Count, Q
 from django.utils import timezone
 
@@ -65,6 +66,11 @@ from infrastructure.persistence.models import (
     PublicUserFavorite,
     PublicUserNotification,
 )
+
+
+from infrastructure.supabase.client import SupabaseAdminClient
+
+logger = logging.getLogger(__name__)
 
 
 def _lock_qs(queryset, for_update: bool):
@@ -396,15 +402,32 @@ class DjangoTenantRepository:
 
 
 def _fetch_auth_emails(user_ids: list[str]) -> dict[str, str]:
-    """Resolve user email addresses from Supabase auth.users for PostgreSQL backends."""
+    """Resolve user email addresses from Supabase auth.users, falling back to Admin API on DB errors."""
     if connection.vendor != "postgresql" or not user_ids:
         return {}
-    with connection.cursor() as cursor:
-        cursor.execute(
-            "SELECT id::text, email FROM auth.users WHERE id = ANY(%s::uuid[])",
-            [user_ids],
+    str_ids = [str(uid) for uid in user_ids if uid]
+    if not str_ids:
+        return {}
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT id::text, email FROM auth.users WHERE id::text = ANY(%s)",
+                [str_ids],
+            )
+            return {row[0]: row[1] for row in cursor.fetchall()}
+    except (DatabaseError, Exception) as exc:
+        logger.warning(
+            "Direct auth.users email lookup failed (%s); falling back to Supabase Admin API.",
+            type(exc).__name__,
         )
-        return {row[0]: row[1] for row in cursor.fetchall()}
+        try:
+            return SupabaseAdminClient().fetch_emails_by_ids(str_ids)
+        except Exception as fallback_exc:
+            logger.warning(
+                "Supabase Admin email fallback failed (%s); returning empty map.",
+                type(fallback_exc).__name__,
+            )
+            return {}
 
 
 class DjangoAccountRepository:
