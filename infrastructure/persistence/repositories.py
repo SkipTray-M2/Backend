@@ -685,6 +685,80 @@ class DjangoAccountRepository:
     def complete_password_setup(self, *, user_id: UUID) -> None:
         PublicProfile.objects.filter(id=user_id).update(must_change_password=False)
 
+    def list_campus_users(
+        self,
+        *,
+        tenant_id: UUID,
+        query: str | None = None,
+        role: str | None = None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> dict[str, Any]:
+        qs = PublicProfile.objects.filter(tenant_id=tenant_id).order_by("name")
+        if role:
+            qs = qs.filter(role=role)
+        if query:
+            q = query.strip()
+            qs = qs.filter(Q(name__icontains=q) | Q(id_number__icontains=q) | Q(department__icontains=q))
+        total, profiles = _paginate_queryset(qs, page, page_size)
+        auth_emails = _fetch_auth_emails([str(p.id) for p in profiles])
+        has_next = page * page_size < total
+        has_prev = page > 1
+        return {
+            "count": total,
+            "page": page,
+            "page_size": page_size,
+            "next": page + 1 if has_next else None,
+            "previous": page - 1 if has_prev else None,
+            "results": [
+                {
+                    "id": p.id,
+                    "name": p.name,
+                    "full_name": p.name,
+                    "email": auth_emails.get(str(p.id)),
+                    "role": p.role,
+                    "tenant_id": p.tenant_id,
+                    "canteen_id": p.canteen_id,
+                    "id_number": p.id_number,
+                    "department": p.department,
+                    "phone_number": p.phone_number,
+                    "must_change_password": p.must_change_password,
+                    "guest_expires_at": p.guest_expires_at,
+                }
+                for p in profiles
+            ],
+        }
+
+    def create_campus_user_profile(
+        self,
+        *,
+        user_id: UUID,
+        name: str,
+        role: str,
+        tenant_id: UUID,
+        canteen_id: UUID | None = None,
+        guest_expires_at: datetime | None = None,
+    ) -> dict[str, Any]:
+        profile = PublicProfile.objects.create(
+            id=user_id,
+            name=name,
+            role=role,
+            tenant_id=tenant_id,
+            canteen_id=canteen_id,
+            must_change_password=True,
+            guest_expires_at=guest_expires_at,
+        )
+        return {
+            "id": profile.id,
+            "name": profile.name,
+            "full_name": profile.name,
+            "role": profile.role,
+            "tenant_id": profile.tenant_id,
+            "canteen_id": profile.canteen_id,
+            "must_change_password": profile.must_change_password,
+            "guest_expires_at": profile.guest_expires_at,
+        }
+
     def list_student_strikes(
         self,
         *,

@@ -189,6 +189,27 @@ class AccountRepository(Protocol):
         phone_number: str | None = None,
     ) -> dict[str, Any]: ...
 
+    def list_campus_users(
+        self,
+        *,
+        tenant_id: UUID,
+        query: str | None = None,
+        role: str | None = None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> dict[str, Any]: ...
+
+    def create_campus_user_profile(
+        self,
+        *,
+        user_id: UUID,
+        name: str,
+        role: str,
+        tenant_id: UUID,
+        canteen_id: UUID | None = None,
+        guest_expires_at: datetime | None = None,
+    ) -> dict[str, Any]: ...
+
     def complete_password_setup(self, *, user_id: UUID) -> None: ...
 
     def list_student_strikes(

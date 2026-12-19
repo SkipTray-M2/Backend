@@ -15,7 +15,7 @@ from jwt import PyJWKClient
 from rest_framework.authentication import BaseAuthentication
 from rest_framework.exceptions import AuthenticationFailed
 
-from domain.accounts.policies import CONSUMER_ROLES, SUPER_ADMIN_ROLE
+from domain.accounts.policies import CONSUMER_ROLES, SUPER_ADMIN_ROLE, is_guest_expired
 from domain.common.exceptions import TenantSuspendedException, UpstreamAuthException
 from infrastructure.persistence.models import PublicProfile, PublicTenant
 
@@ -77,6 +77,9 @@ class SupabaseJWTAuthentication(BaseAuthentication):
             and profile.suspended_until > timezone.now()
         ):
             raise AuthenticationFailed("Account is currently suspended.")
+
+        if is_guest_expired(profile.role, profile.guest_expires_at, now=timezone.now()):
+            raise AuthenticationFailed("Guest account has expired.")
 
         if profile.role != SUPER_ADMIN_ROLE and profile.tenant_id is not None:
             tenant = PublicTenant.objects.filter(id=profile.tenant_id).first()

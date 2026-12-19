@@ -81,3 +81,27 @@ class ProvisionCanteenAdminSerializer(serializers.Serializer):
 
 class ResetStudentStrikesSerializer(serializers.Serializer):
     reason = serializers.CharField(max_length=500)
+
+
+class ProvisionCampusUserSerializer(serializers.Serializer):
+    name = serializers.CharField(max_length=150, required=False, allow_blank=True)
+    full_name = serializers.CharField(max_length=150, required=False, allow_blank=True)
+    email = serializers.EmailField(max_length=254)
+    role = serializers.CharField(max_length=32)
+    canteen_id = serializers.UUIDField(required=False, allow_null=True, default=None)
+    guest_expires_at = serializers.DateTimeField(required=False, allow_null=True, default=None)
+    password = serializers.CharField(
+        min_length=8,
+        write_only=True,
+        required=False,
+        allow_blank=True,
+        allow_null=True,
+        default=None,
+    )
+
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        resolved_name = (attrs.get("full_name") or attrs.get("name") or "").strip()
+        if not resolved_name:
+            raise serializers.ValidationError({"full_name": ["Full name is required."]})
+        attrs["resolved_name"] = resolved_name
+        return attrs

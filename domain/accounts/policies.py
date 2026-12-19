@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import csv
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 import io
 import re
 import secrets
@@ -24,7 +24,11 @@ CANTEEN_ADMIN_ROLE = "CANTEEN_ADMIN"
 STAFF_ROLE = "STAFF"
 STUDENT_ROLE = "STUDENT"
 TEACHER_ROLE = "TEACHER"
-CONSUMER_ROLES: frozenset[str] = frozenset({STUDENT_ROLE, TEACHER_ROLE})
+GUEST_ROLE = "GUEST"
+CONSUMER_ROLES: frozenset[str] = frozenset({STUDENT_ROLE, TEACHER_ROLE, GUEST_ROLE})
+CAMPUS_USER_PROVISIONING_ROLES: frozenset[str] = frozenset(
+    {STUDENT_ROLE, TEACHER_ROLE, GUEST_ROLE, STAFF_ROLE, CANTEEN_ADMIN_ROLE}
+)
 
 FAVORITE_TYPES: frozenset[str] = frozenset({"ITEM", "PRESET"})
 DEVICE_PLATFORMS: frozenset[str] = frozenset({"IOS", "ANDROID"})
@@ -376,3 +380,76 @@ def validate_favorite_invariants(
                 )
 
     return normalized_type
+
+
+def is_guest_expired(
+    role: str | None,
+    guest_expires_at: datetime | None,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    """Return True when a GUEST account has passed its guest_expires_at timestamp."""
+    if role != GUEST_ROLE or guest_expires_at is None:
+        return False
+    ref_now = now or datetime.now(UTC)
+    if guest_expires_at.tzinfo is None:
+        guest_dt = guest_expires_at.replace(tzinfo=UTC)
+    else:
+        guest_dt = guest_expires_at.astimezone(UTC)
+    return guest_dt <= ref_now
+
+
+def validate_campus_user_inputs(
+    *,
+    email: str,
+    name: str,
+    password: str,
+    role: str,
+    canteen_id: UUID | None = None,
+    guest_expires_at: datetime | None = None,
+    now: datetime | None = None,
+) -> tuple[str, str, str, datetime | None]:
+    """Validate UNI_ADMIN campus user provisioning inputs for STUDENT, TEACHER, GUEST, STAFF, or CANTEEN_ADMIN."""
+    normalized_email, cleaned_name = _validate_account_credentials(
+        email=email,
+        name=name,
+        password=password,
+    )
+    normalized_role = (role or "").strip().upper()
+    if normalized_role not in CAMPUS_USER_PROVISIONING_ROLES:
+        raise ValidationDomainException(
+            "Role must be one of STUDENT, TEACHER, GUEST, STAFF, or CANTEEN_ADMIN.",
+            code="INVALID_ROLE",
+        )
+
+    if normalized_role in {STAFF_ROLE, CANTEEN_ADMIN_ROLE} and canteen_id is None:
+        raise ValidationDomainException(
+            f"canteen_id is required when provisioning {normalized_role} accounts.",
+            code="CANTEEN_REQUIRED",
+        )
+
+    normalized_expiry: datetime | None = None
+    if normalized_role == GUEST_ROLE:
+        if guest_expires_at is None:
+            raise ValidationDomainException(
+                "Guest accounts require a valid future guest_expires_at timestamp.",
+                code="GUEST_EXPIRY_REQUIRED",
+            )
+        ref_now = now or datetime.now(UTC)
+        normalized_expiry = (
+            guest_expires_at.replace(tzinfo=UTC)
+            if guest_expires_at.tzinfo is None
+            else guest_expires_at.astimezone(UTC)
+        )
+        if normalized_expiry <= ref_now:
+            raise ValidationDomainException(
+                "guest_expires_at must be in the future.",
+                code="INVALID_GUEST_EXPIRY",
+            )
+    elif guest_expires_at is not None:
+        raise ValidationDomainException(
+            "guest_expires_at is only allowed for GUEST accounts.",
+            code="GUEST_EXPIRY_NOT_ALLOWED",
+        )
+
+    return normalized_email, cleaned_name, normalized_role, normalized_expiry

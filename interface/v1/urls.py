@@ -22,6 +22,7 @@ from interface.api.v1.orders.reorder_otp_views import RequestCollectionOTPView
 from interface.api.v1.reviews.consumer_views import ConsumerReviewsView
 from interface.api.v1.uni_admin.account_views import (
     AccountMeView,
+    CampusUsersView,
     CanteenAdminListView,
     CompletePasswordSetupView,
     ProvisionCanteenAdminView,
@@ -173,6 +174,11 @@ urlpatterns = [
     re_path(r"^audit/provisioning/?$", UnifiedProvisioningAuditView.as_view(), name="audit-provisioning"),
     re_path(r"^audit/strikes/?$", UniStrikeAuditView.as_view(), name="audit-strikes"),
     re_path(r"^audit/security/?$", UnifiedSecurityAuditView.as_view(), name="audit-security"),
+    re_path(
+        r"^uni-admin/users/?$",
+        CampusUsersView.as_view(),
+        name="uni-admin-users",
+    ),
     re_path(
         r"^uni-admin/students/provisioning/template/?$",
         StudentProvisioningTemplateView.as_view(),
